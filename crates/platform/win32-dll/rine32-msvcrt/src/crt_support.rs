@@ -99,7 +99,7 @@ pub unsafe extern "C" fn __C_specific_handler(
 /// In a production implementation, this would be a properly implemented variable that controls CRT behavior.
 /// Currently, this is just a stub that returns a pointer to a variable that is not actually used.
 #[rine_dlls::implemented]
-#[cfg_attr(not(rust_analyzer), rine_dlls::data_export)]
+#[rine_dlls::data_export]
 pub unsafe extern "C" fn _commode() -> *mut i32 {
     common::commode_ptr()
 }
@@ -119,7 +119,7 @@ pub unsafe extern "C" fn _commode() -> *mut i32 {
 /// In a production implementation, this would be a properly implemented variable that controls CRT behavior.
 /// Currently, this is just a stub that returns a pointer to a variable that is not actually used.
 #[rine_dlls::implemented]
-#[cfg_attr(not(rust_analyzer), rine_dlls::data_export)]
+#[rine_dlls::data_export]
 pub unsafe extern "C" fn _fmode() -> *mut i32 {
     common::fmode_ptr()
 }
@@ -134,7 +134,7 @@ pub unsafe extern "C" fn _fmode() -> *mut i32 {
 /// A pointer to an array of three FILE structures expected by the CRT for standard I/O operations.
 /// The CRT expects this to be exported as `_iob` and used by functions like `printf` and `fprintf`.
 #[rine_dlls::implemented]
-#[cfg_attr(not(rust_analyzer), rine_dlls::data_export)]
+#[rine_dlls::data_export]
 pub unsafe extern "C" fn _iob() -> *mut u8 {
     common::fake_iob_32_ptr()
 }
@@ -154,7 +154,7 @@ pub unsafe extern "C" fn _iob() -> *mut u8 {
 /// since we provide the real environment via `__getmainargs`.
 /// This should return a pointer to the actual environment variables.
 #[rine_dlls::implemented]
-#[cfg_attr(not(rust_analyzer), rine_dlls::data_export)]
+#[rine_dlls::data_export]
 pub unsafe extern "C" fn __initenv() -> *mut usize {
     common::initenv_ptr()
 }
@@ -175,7 +175,7 @@ pub unsafe extern "C" fn __initenv() -> *mut usize {
 /// empty environment since we provide the real wide environment via `__wgetmainargs`.
 /// This should return a pointer to the actual wide environment variables populated from `_wenviron`.
 #[rine_dlls::implemented]
-#[cfg_attr(not(rust_analyzer), rine_dlls::data_export)]
+#[rine_dlls::data_export]
 pub unsafe extern "C" fn __winitenv() -> *mut usize {
     common::winitenv_ptr()
 }
@@ -458,7 +458,7 @@ pub unsafe extern "C" fn __p__commode() -> *mut i32 {
 /// exactly match the original OS-provided command line. Wildcard expansion
 /// is not performed.
 #[rine_dlls::implemented]
-#[cfg_attr(not(rust_analyzer), rine_dlls::data_export)]
+#[rine_dlls::data_export]
 pub unsafe extern "C" fn _wcmdln() -> *const *const u16 {
     common::wcmdln_ptr() as *const *const u16
 }
