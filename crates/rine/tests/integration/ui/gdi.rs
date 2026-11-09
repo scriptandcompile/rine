@@ -1,4 +1,4 @@
-use crate::common::assert_run;
+use crate::common::{assert_run, fixture, run_rine};
 
 #[test]
 fn test_gdi_objects() {
@@ -35,4 +35,38 @@ fn test_gdi_rendering() {
          PASS: DeleteDC\n\
          All GDI rendering tests passed",
     );
+}
+
+#[test]
+fn test_window_dc() {
+    // The metric values themselves depend on the host's fonts, so the
+    // fixture asserts them internally and just reports exit 0; this test
+    // checks every contract line appeared.
+    let output = run_rine(&fixture("window_dc"), &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let code = output.status.code().unwrap_or(-1);
+
+    assert_eq!(
+        code, 0,
+        "\n--- window_dc ---\nexpected exit code 0, got {code}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    for line in [
+        "PASS: CreateWindowExA",
+        "PASS: GetDC",
+        "PASS: CreateFontW",
+        "PASS: SelectObject(font) returns previous font",
+        "PASS: GetTextExtentPoint32W measures the window DC",
+        "PASS: metrics follow CreateFontW height",
+        "PASS: DeleteDC(window DC) fails",
+        "PASS: ReleaseDC",
+        "PASS: ReleaseDC(second) fails",
+        "PASS: GetTextExtentPoint32W(released DC) fails",
+        "All window DC tests passed",
+    ] {
+        assert!(
+            stdout.lines().any(|l| l == line),
+            "\n--- window_dc ---\nmissing line `{line}`\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
 }

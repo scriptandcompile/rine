@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-05-29T21:29:51.954924+00:00",
+  "generatedAt": "2026-11-09T07:39:51.526227+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -217,7 +217,7 @@
     },
     {
       "name": "gdi32.dll",
-      "functionCount": 16,
+      "functionCount": 18,
       "functions": [
         {
           "name": "BitBlt",
@@ -346,6 +346,32 @@
           "x86": {
             "status": "partial",
             "symbol": "ops::GetStockObject",
+            "source": "gdi32 - ops.rs"
+          }
+        },
+        {
+          "name": "GetTextExtentPoint32A",
+          "x64": {
+            "status": "partial",
+            "symbol": "ops::GetTextExtentPoint32A",
+            "source": "gdi32 - ops.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "ops::GetTextExtentPoint32A",
+            "source": "gdi32 - ops.rs"
+          }
+        },
+        {
+          "name": "GetTextExtentPoint32W",
+          "x64": {
+            "status": "partial",
+            "symbol": "ops::GetTextExtentPoint32W",
+            "source": "gdi32 - ops.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "ops::GetTextExtentPoint32W",
             "source": "gdi32 - ops.rs"
           }
         },
@@ -4062,16 +4088,16 @@
     }
   ],
   "totals": {
-    "functions": 308,
+    "functions": 310,
     "x64": {
       "implemented": 107,
-      "partial": 164,
+      "partial": 166,
       "stubbed": 37,
       "unimplemented": 0
     },
     "x86": {
       "implemented": 107,
-      "partial": 164,
+      "partial": 166,
       "stubbed": 37,
       "unimplemented": 0
     }

@@ -108,7 +108,7 @@ pub unsafe extern "win64" fn SetMapMode(hdc: usize, mode: i32) -> i32 {
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
 pub unsafe extern "win64" fn CreateCompatibleBitmap(_hdc: usize, width: i32, height: i32) -> usize {
-    unsafe { common::ops::create_compatible_bitmap(_hdc, width, height) }
+    unsafe { common::create_compatible_bitmap(_hdc, width, height) }
 }
 
 /// Creates a solid brush with the specified color.
@@ -484,7 +484,7 @@ pub unsafe extern "win64" fn TextOutA(
             return BOOL::FALSE;
         };
 
-        common::ops::text_out(hdc, x, y, &text)
+        common::text_out(hdc, x, y, &text)
     }
 }
 
@@ -522,7 +522,7 @@ pub unsafe extern "win64" fn TextOutW(
             return BOOL::FALSE;
         };
 
-        common::ops::text_out(hdc, x, y, &text)
+        common::text_out(hdc, x, y, &text)
     }
 }
 
@@ -559,6 +559,88 @@ pub unsafe extern "win64" fn GetTextExtentPointA(
             return BOOL::FALSE;
         };
 
-        common::ops::get_text_extent_point_a(hdc, &text, size)
+        common::get_text_extent_point_a(hdc, &text, size)
+    }
+}
+
+/// Computes the width and height of the specified ANSI text string, using
+/// the metrics of the font currently selected into the DC.
+///
+/// # Arguments
+/// * `hdc`: A handle to the device context used for measurement.
+/// * `text`: Pointer to an ANSI string buffer to measure.
+/// * `count`: Number of ANSI characters to measure from `text`.
+/// * `size`: Pointer to a `Size` structure that receives the measured extent.
+///
+/// # Returns
+/// Returns `BOOL::TRUE` on success, or `BOOL::FALSE` if inputs are invalid.
+///
+/// # Safety
+/// The caller must ensure `text` points to at least `count` readable bytes when `count > 0`.
+/// The caller must ensure `size` is a valid writable pointer to a `Size` structure.
+/// `hdc` must refer to a valid device context handle created by this runtime.
+///
+/// # Notes
+/// Missing implementation features:
+/// - Metrics come from the host face matched to the logical font request;
+///   Windows GDI's exact font mapper and `ENUMLOGFONT` rounding are not reproduced.
+/// - Map-mode scaling, escapement rotation, and overline strikethrough
+///   adjustments are not applied.
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetTextExtentPoint32A(
+    hdc: usize,
+    text: LPCSTR,
+    count: i32,
+    size: *mut Size,
+) -> BOOL {
+    unsafe {
+        let Some(text) = text.read_string_counted(count) else {
+            return BOOL::FALSE;
+        };
+
+        common::get_text_extent_point32(hdc, &text, size)
+    }
+}
+
+/// Computes the width and height of the specified UTF-16LE text string,
+/// using the metrics of the font currently selected into the DC.
+///
+/// # Arguments
+/// * `hdc`: A handle to the device context used for measurement.
+/// * `text`: Pointer to a UTF-16LE string buffer to measure.
+/// * `count`: Number of UTF-16 code units to measure from `text`.
+/// * `size`: Pointer to a `Size` structure that receives the measured extent.
+///
+/// # Returns
+/// Returns `BOOL::TRUE` on success, or `BOOL::FALSE` if inputs are invalid.
+///
+/// # Safety
+/// The caller must ensure `text` points to at least `count` readable UTF-16 code units when `count > 0`.
+/// The caller must ensure `size` is a valid writable pointer to a `Size` structure.
+/// `hdc` must refer to a valid device context handle created by this runtime.
+///
+/// # Notes
+/// Missing implementation features:
+/// - Metrics come from the host face matched to the logical font request;
+///   Windows GDI's exact font mapper and `ENUMLOGFONT` rounding are not reproduced.
+/// - Map-mode scaling, escapement rotation, and overline strikethrough
+///   adjustments are not applied.
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetTextExtentPoint32W(
+    hdc: usize,
+    text: LPCWSTR,
+    count: i32,
+    size: *mut Size,
+) -> BOOL {
+    unsafe {
+        let Some(text) = text.read_string_counted(count) else {
+            return BOOL::FALSE;
+        };
+
+        common::get_text_extent_point32(hdc, &text, size)
     }
 }

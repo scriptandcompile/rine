@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 #[derive(Clone)]
 pub(crate) struct Bitmap {
     pub(crate) width: usize,
@@ -76,7 +74,21 @@ pub(crate) enum GdiObject {
     Font(Font),
 }
 
+/// Which kind of device context a table entry is, and — for window DCs —
+/// which window it was acquired for. Both kinds live in the one DC table
+/// and take handles from the one allocator (see [`crate::state`]).
+#[derive(Clone, Copy, Default)]
+pub(crate) enum DcKind {
+    /// Created by `create_compatible_dc`; draws into its selected bitmap.
+    #[default]
+    Memory,
+    /// Acquired by `acquire_window_dc` for a window (GetDC/GetWindowDC/
+    /// BeginPaint). `hwnd` is the raw window handle from the window registry.
+    Window { hwnd: usize },
+}
+
 pub(crate) struct DeviceContext {
+    pub(crate) kind: DcKind,
     pub(crate) selected_bitmap: Option<usize>,
     pub(crate) selected_brush: Option<usize>,
     pub(crate) selected_pen: Option<usize>,
@@ -86,9 +98,20 @@ pub(crate) struct DeviceContext {
     pub(crate) owned_objects: Vec<usize>,
 }
 
+impl DeviceContext {
+    /// The window this DC was acquired for, if it is a window DC.
+    pub(crate) fn owner_hwnd(&self) -> Option<usize> {
+        match self.kind {
+            DcKind::Memory => None,
+            DcKind::Window { hwnd } => Some(hwnd),
+        }
+    }
+}
+
 impl Default for DeviceContext {
     fn default() -> Self {
         Self {
+            kind: DcKind::Memory,
             selected_bitmap: None,
             selected_brush: None,
             selected_pen: None,
@@ -99,13 +122,6 @@ impl Default for DeviceContext {
             owned_objects: Vec::new(),
         }
     }
-}
-
-#[derive(Default)]
-pub(crate) struct GdiState {
-    pub(crate) dcs: HashMap<usize, DeviceContext>,
-    pub(crate) objects: HashMap<usize, GdiObject>,
-    pub(crate) stock_objects: HashMap<i32, usize>,
 }
 
 #[cfg(test)]

@@ -6,4 +6,8 @@ license.workspace = true
 description = "Shared architecture-neutral gdi32 logic for rine"
 
 [dependencies]
+fontdb = { workspace = true }
+fontdue = { workspace = true }
+libc = { workspace = true }
 rine-types = { workspace = true }
+tracing = { workspace = true }

@@ -21,9 +21,10 @@ use rine_types::windows::*;
 ///
 /// # Notes — incomplete elements
 ///
-/// - The returned HDC is a stub handle: it is allocated and tracked, but no
-///   GDI surface is attached. Drawing into this DC via GDI functions (e.g.
-///   `BitBlt`, `TextOut`) will not produce visible output.
+/// - The returned HDC names an entry in the one DC table, so GDI object
+///   selection and text metrics (`SelectObject`, `GetTextExtentPoint32`) work
+///   against it. Drawing into a window DC (e.g. `BitBlt`, `TextOut`) is not
+///   yet connected to the window's surface and will not produce visible output.
 /// - No support for `CS_OWNDC` / `CS_CLASSDC` / `CS_PARENTDC` class styles
 ///   that control whether `GetDC` returns a cached or fresh DC.
 /// - No per-monitor DPI awareness; the DC always assumes the default DPI.
@@ -54,8 +55,7 @@ pub unsafe extern "win64" fn GetDC(hwnd: HWND) -> HDC {
 ///   distinguished from the client area. A real implementation would return a
 ///   DC covering the entire window rectangle (including title bar, borders,
 ///   scroll bars) and post `WM_NCPAINT` when appropriate.
-/// - The returned HDC is a stub handle with no GDI surface attached (same
-///   limitations as `GetDC`).
+/// - Same one-DC-table entry as `GetDC` returns (see its notes on drawing).
 #[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
@@ -81,11 +81,10 @@ pub unsafe extern "win64" fn GetWindowDC(hwnd: HWND) -> HDC {
 ///
 /// # Notes — incomplete elements
 ///
-/// - Validates that the HDC was acquired for the given HWND, but does **not**
-///   free any backing resources (there are none yet).
-/// - `BeginPaint` / `EndPaint` are not implemented. They belong in the same
-///   conceptual family and should be added alongside validation of the
-///   update region (`PAINTSTRUCT`).
+/// - Releases the DC's entry from the one DC table; objects still selected
+///   into the DC are not deleted.
+/// - A memory DC from `CreateCompatibleDC` must be deleted with `DeleteDC`;
+///   `ReleaseDC` fails for it, matching Win32.
 #[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]

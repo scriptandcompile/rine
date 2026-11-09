@@ -14,6 +14,19 @@ use tracing::error;
 use crate::cli::Cli;
 use crate::commands::*;
 
+/// Accessor for the one device-context state (issue #2).
+///
+/// The loader dlopens each reimplemented DLL as its own shared object; the
+/// provider images resolve their device-context table and GDI handle
+/// allocator through this symbol so a window DC acquired by user32's
+/// `GetDC` is recognized by gdi32's object operations. The contract and its
+/// safety conditions are documented on
+/// [`rine_common_gdi32::host_gdi_state_cell`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rine_gdi_state_acquire() -> *const core::ffi::c_void {
+    rine_common_gdi32::host_gdi_state_cell() as *const _ as *const core::ffi::c_void
+}
+
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_target(false)

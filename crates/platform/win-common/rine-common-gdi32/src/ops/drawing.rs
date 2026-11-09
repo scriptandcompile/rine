@@ -41,6 +41,7 @@ use super::*;
 /// # Returns
 /// The function returns `BOOL::TRUE` if the operation succeeded, or `BOOL::FALSE` if it failed.
 pub unsafe fn bit_blt(
+    state: &mut GdiState,
     hdc_dest: usize,
     dest_rect: Rect,
     hdc_src: usize,
@@ -60,14 +61,12 @@ pub unsafe fn bit_blt(
         return BOOL::FALSE;
     }
 
-    let mut state = gdi_state().lock().unwrap();
-
-    let src_bitmap = match with_selected_bitmap_mut(&mut state, hdc_src, |bmp| bmp.clone()) {
+    let src_bitmap = match with_selected_bitmap_mut(state, hdc_src, |bmp| bmp.clone()) {
         Some(bitmap) => bitmap,
         None => return BOOL::FALSE,
     };
 
-    let Some(result) = with_selected_bitmap_mut(&mut state, hdc_dest, |dest| {
+    let Some(result) = with_selected_bitmap_mut(state, hdc_dest, |dest| {
         for dy in 0..height {
             for dx in 0..width {
                 let src_x = src_rect.left + dx;
@@ -99,26 +98,28 @@ mod tests {
     use super::*;
     use crate::objects::GdiObject;
     use crate::ops::text_out;
-    use crate::state::gdi_state;
+    use crate::state::GdiState;
 
     #[test]
     fn bitblt_copies_surface_pixels() {
+        let mut state = GdiState::default();
         unsafe {
-            let src_dc = create_compatible_dc(0);
-            let dst_dc = create_compatible_dc(0);
+            let src_dc = create_compatible_dc(&mut state, 0);
+            let dst_dc = create_compatible_dc(&mut state, 0);
 
-            let src_bitmap = create_compatible_bitmap(src_dc, 32, 32);
-            let dst_bitmap = create_compatible_bitmap(dst_dc, 32, 32);
+            let src_bitmap = create_compatible_bitmap(&mut state, src_dc, 32, 32);
+            let dst_bitmap = create_compatible_bitmap(&mut state, dst_dc, 32, 32);
             assert_ne!(src_bitmap, 0);
             assert_ne!(dst_bitmap, 0);
 
-            assert_ne!(select_object(src_dc, src_bitmap), 0);
-            assert_ne!(select_object(dst_dc, dst_bitmap), 0);
+            assert_ne!(select_object(&mut state, src_dc, src_bitmap), 0);
+            assert_ne!(select_object(&mut state, dst_dc, dst_bitmap), 0);
 
             let hello = "Hello";
-            assert_eq!(text_out(src_dc, 0, 0, hello), BOOL::TRUE);
+            assert_eq!(text_out(&mut state, src_dc, 0, 0, hello), BOOL::TRUE);
             assert_eq!(
                 bit_blt(
+                    &mut state,
                     dst_dc,
                     Rect {
                         left: 0,
@@ -138,7 +139,6 @@ mod tests {
                 BOOL::TRUE
             );
 
-            let state = gdi_state().lock().unwrap();
             let src_pixels = match state.objects.get(&src_bitmap) {
                 Some(GdiObject::Bitmap(bitmap)) => bitmap.pixels.clone(),
                 _ => panic!("source bitmap missing"),
@@ -147,11 +147,10 @@ mod tests {
                 Some(GdiObject::Bitmap(bitmap)) => bitmap.pixels.clone(),
                 _ => panic!("dest bitmap missing"),
             };
-            drop(state);
 
             assert_eq!(src_pixels, dst_pixels);
-            assert_eq!(delete_dc(src_dc), BOOL::TRUE);
-            assert_eq!(delete_dc(dst_dc), BOOL::TRUE);
+            assert_eq!(delete_dc(&mut state, src_dc), BOOL::TRUE);
+            assert_eq!(delete_dc(&mut state, dst_dc), BOOL::TRUE);
         }
     }
 }

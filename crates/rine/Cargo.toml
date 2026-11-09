@@ -15,6 +15,7 @@ registry-runtime = { workspace = true }
 rine-types = { workspace = true, features = ["config"] }
 rine-channel = { workspace = true }
 rine-common-kernel32 = { workspace = true }
+rine-common-gdi32 = { workspace = true }
 rine-dev-bridge = { workspace = true, optional = true }
 rine-runtime-core = { workspace = true }
 goblin = { workspace = true }

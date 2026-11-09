@@ -3697,6 +3697,7 @@ dependencies = [
  "nix 0.31.3",
  "registry-runtime",
  "rine-channel",
+ "rine-common-gdi32",
  "rine-common-kernel32",
  "rine-dev-bridge",
  "rine-dlls",
@@ -3743,7 +3744,11 @@ dependencies = [
 name = "rine-common-gdi32"
 version = "0.1.4"
 dependencies = [
+ "fontdb",
+ "fontdue",
+ "libc",
  "rine-types",
+ "tracing",
 ]
 
 [[package]]
@@ -3944,6 +3949,7 @@ dependencies = [
  "libc",
  "registry-runtime",
  "rine-channel",
+ "rine-common-gdi32",
  "rine-common-kernel32",
  "rine-dev-bridge",
  "rine-dlls",

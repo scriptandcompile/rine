@@ -1,17 +1,123 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+//! Device-context state — the one table every device context and GDI object
+//! lives in, plus the one allocator that hands out their handles.
+//!
+//! This is the state half of the Device Context module. Operations take it
+//! as a received dependency (see [`crate::ops`]); the process-global
+//! [`crate::global`] adapter keeps existing call sites compiling while the
+//! registries are still process-wide (roadmap R10).
+//!
+//! # Handle space
+//!
+//! One allocator owns this whole handle space: every device context
+//! (memory, window, and paint alike) and every GDI object (bitmap, brush,
+//! pen, font) gets its handle from the same monotonic counter. The handle
+//! base is [`GDI_HANDLE_BASE`] (0x10000); allocation only moves upward from
+//! there. The counter belongs to the [`GdiState`] record, so a test-built
+//! state has its own space and cannot collide with another test's.
+//!
+//! user32 used to run a second counter for window DCs from 0x20000; that
+//! counter is gone — `GetDC`/`BeginPaint` now allocate through this one.
+
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use crate::objects::{Bitmap, GdiObject, GdiState};
+use crate::objects::{Bitmap, DeviceContext, GdiObject};
 
-static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(0x10000);
-static GDI_STATE: OnceLock<Mutex<GdiState>> = OnceLock::new();
+/// Base of the single GDI/device-context handle space.
+pub const GDI_HANDLE_BASE: usize = 0x10000;
 
-pub(crate) fn gdi_state() -> &'static Mutex<GdiState> {
-    GDI_STATE.get_or_init(|| Mutex::new(GdiState::default()))
+/// The state of the Device Context module: the DC table, the GDI object
+/// table, and the one allocator feeding both.
+///
+/// Owned by the process-wide adapter in [`crate::global`] today; a session
+/// (roadmap R10) will own one per guest run. Tests construct a fresh state
+/// per test instead.
+pub struct GdiState {
+    pub(crate) dcs: HashMap<usize, DeviceContext>,
+    pub(crate) objects: HashMap<usize, GdiObject>,
+    pub(crate) stock_objects: HashMap<i32, usize>,
+    next_handle: usize,
 }
 
-pub(crate) fn alloc_handle() -> usize {
-    NEXT_HANDLE.fetch_add(1, Ordering::Relaxed)
+impl Default for GdiState {
+    fn default() -> Self {
+        Self {
+            dcs: HashMap::new(),
+            objects: HashMap::new(),
+            stock_objects: HashMap::new(),
+            next_handle: GDI_HANDLE_BASE,
+        }
+    }
+}
+
+impl GdiState {
+    /// Allocates the next handle in the single GDI/device-context space.
+    pub(crate) fn alloc_handle(&mut self) -> usize {
+        let handle = self.next_handle;
+        self.next_handle = self.next_handle.saturating_add(1);
+        handle
+    }
+}
+
+static LOCAL_GDI_STATE: OnceLock<Mutex<GdiState>> = OnceLock::new();
+
+/// The one [`GdiState`] for this process.
+///
+/// The loader dlopens each reimplemented DLL as its own shared object, so a
+/// plain static would give every DLL image a private copy — and `GetDC`
+/// handles from the user32 image would not be recognized by the gdi32
+/// image. The host binaries (rine, rine32) link with `--export-dynamic` and
+/// export a `rine_gdi_state_acquire` accessor; every provider image
+/// resolves its state through that symbol, so host and providers share one
+/// DC table and one handle allocator. Without the symbol (unit tests,
+/// statically linked tools) this image keeps its own state instead.
+///
+/// The accessor must point at a [`GdiState`] built by the same build of this
+/// crate. The workspace always builds the host and every provider together,
+/// so their layouts agree — the same guarantee the dynamic-provider
+/// descriptor ABI relies on.
+pub fn host_gdi_state_cell() -> &'static Mutex<GdiState> {
+    LOCAL_GDI_STATE.get_or_init(|| Mutex::new(GdiState::default()))
+}
+
+fn gdi_state() -> &'static Mutex<GdiState> {
+    static SHARED: OnceLock<Option<&'static Mutex<GdiState>>> = OnceLock::new();
+    match *SHARED.get_or_init(locate_host_gdi_state) {
+        Some(shared) => shared,
+        None => host_gdi_state_cell(),
+    }
+}
+
+/// Looks up the host binary's `rine_gdi_state_acquire` accessor (issue #2).
+#[cfg(unix)]
+fn locate_host_gdi_state() -> Option<&'static Mutex<GdiState>> {
+    let symbol = std::ffi::CString::new("rine_gdi_state_acquire").ok()?;
+    // SAFETY: `symbol` is a valid NUL-terminated C string; a null return is
+    // the ordinary "no host accessor here" answer.
+    let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr()) };
+    if found.is_null() {
+        tracing::warn!(
+            "no host `rine_gdi_state_acquire` accessor in global symbol scope; \
+             this image keeps a private GDI state (expected only in unit tests \
+             or statically linked tools)"
+        );
+        return None;
+    }
+    // SAFETY: the host-export contract above pins the accessor's signature.
+    let acquire: extern "C" fn() -> *const Mutex<GdiState> = unsafe { std::mem::transmute(found) };
+    let state = acquire();
+    (!state.is_null()).then(|| unsafe { &*state })
+}
+
+#[cfg(not(unix))]
+fn locate_host_gdi_state() -> Option<&'static Mutex<GdiState>> {
+    None
+}
+
+/// Process-global adapter entry: runs `f` against the shared [`GdiState`].
+pub(crate) fn with_gdi_state<R>(f: impl FnOnce(&mut GdiState) -> R) -> R {
+    let mut state = gdi_state().lock().unwrap();
+    f(&mut state)
 }
 
 pub(crate) fn object_selected_by_any_dc(state: &GdiState, object: usize) -> bool {

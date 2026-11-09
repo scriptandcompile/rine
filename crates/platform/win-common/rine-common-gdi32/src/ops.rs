@@ -2,8 +2,8 @@ use rine_types::errors::BOOL;
 use rine_types::strings::{LPCSTR, LPCWSTR};
 use rine_types::windows::{Rect, Size};
 
-use crate::objects::{Bitmap, Brush, DeviceContext, Font, GdiObject, Pen};
-use crate::state::{alloc_handle, gdi_state, object_selected_by_any_dc, with_selected_bitmap_mut};
+use crate::objects::{Bitmap, Brush, DcKind, DeviceContext, Font, GdiObject, Pen};
+use crate::state::{GdiState, object_selected_by_any_dc, with_selected_bitmap_mut};
 use crate::telemetry::{notify_bitmap_alloc, notify_bitmap_free};
 use crate::text::{PSEUDO_GLYPH_HEIGHT, PSEUDO_GLYPH_WIDTH, draw_text};
 
@@ -22,8 +22,12 @@ use constants::{is_valid_bk_mode, is_valid_map_mode, stock_object_for_index};
 
 pub use drawing::bit_blt;
 pub use object_ops::{
-    create_compatible_bitmap, create_compatible_dc, create_font_a, create_font_w, create_pen,
-    create_solid_brush, delete_dc, delete_object, get_logical_font_info, get_stock_object,
-    select_object, set_bk_mode, set_map_mode,
+    LogicalFontInfo, acquire_window_dc, create_compatible_bitmap, create_compatible_dc,
+    create_font, create_font_a, create_font_w, create_pen, create_solid_brush, delete_dc,
+    delete_object, get_logical_font_info, get_stock_object, release_window_dc, select_object,
+    set_bk_mode, set_map_mode,
 };
-pub use text::{get_text_extent_point_a, text_out};
+pub use text::{
+    get_text_extent_point, get_text_extent_point_a, get_text_extent_point32, text_out,
+    write_text_extent_point32,
+};

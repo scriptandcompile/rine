@@ -21,6 +21,19 @@ use rine_types::os::{VersionInfo, set_version};
 use thiserror::Error;
 use tracing::{error, info};
 
+/// Accessor for the one device-context state (issue #2).
+///
+/// The loader dlopens each reimplemented DLL as its own shared object; the
+/// provider images resolve their device-context table and GDI handle
+/// allocator through this symbol so a window DC acquired by user32's
+/// `GetDC` is recognized by gdi32's object operations. The contract and its
+/// safety conditions are documented on
+/// [`rine_common_gdi32::host_gdi_state_cell`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rine_gdi_state_acquire() -> *const core::ffi::c_void {
+    rine_common_gdi32::host_gdi_state_cell() as *const _ as *const core::ffi::c_void
+}
+
 fn emit_registry_metrics(registry: &DllRegistry) {
     let metrics = registry.metrics();
     rine_types::dev_notify!(on_dll_registry_metrics(

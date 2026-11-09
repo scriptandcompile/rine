@@ -9,8 +9,7 @@ pub struct LogicalFontInfo {
     pub face_name: Option<String>,
 }
 
-pub fn get_logical_font_info(font_handle: usize) -> Option<LogicalFontInfo> {
-    let state = gdi_state().lock().unwrap();
+pub fn get_logical_font_info(state: &GdiState, font_handle: usize) -> Option<LogicalFontInfo> {
     match state.objects.get(&font_handle) {
         Some(GdiObject::Font(font)) => Some(LogicalFontInfo {
             height: font.height,
@@ -41,9 +40,7 @@ pub fn get_logical_font_info(font_handle: usize) -> Option<LogicalFontInfo> {
 /// This is a partial implementation. Font, palette, and other stock-object indices are not yet supported.
 /// `NULL_PEN`/`NULL_BRUSH` and `DC_PEN`/`DC_BRUSH` currently map to basic placeholder pen/brush objects;
 /// null-object drawing semantics and dynamic DC pen/brush color semantics are not fully implemented yet.
-pub unsafe fn get_stock_object(object: i32) -> usize {
-    let mut state = gdi_state().lock().unwrap();
-
+pub unsafe fn get_stock_object(state: &mut GdiState, object: i32) -> usize {
     if let Some(existing) = state.stock_objects.get(&object) {
         return *existing;
     }
@@ -52,7 +49,7 @@ pub unsafe fn get_stock_object(object: i32) -> usize {
         return 0;
     };
 
-    let handle = alloc_handle();
+    let handle = state.alloc_handle();
     state.objects.insert(handle, gdi_object);
     state.stock_objects.insert(object, handle);
 
@@ -75,13 +72,12 @@ pub unsafe fn get_stock_object(object: i32) -> usize {
 ///
 /// # Returns
 /// A handle to the compatible memory DC, or 0 if the function fails.
-pub unsafe fn create_compatible_dc(_hdc: usize) -> usize {
-    let mut state = gdi_state().lock().unwrap();
-    let dc_handle = alloc_handle();
+pub unsafe fn create_compatible_dc(state: &mut GdiState, _hdc: usize) -> usize {
+    let dc_handle = state.alloc_handle();
 
     let mut dc = DeviceContext::default();
 
-    let default_bitmap_handle = alloc_handle();
+    let default_bitmap_handle = state.alloc_handle();
     dc.selected_bitmap = Some(default_bitmap_handle);
     dc.owned_objects.push(default_bitmap_handle);
     let default_bitmap = Bitmap::new(1, 1).unwrap();
@@ -98,6 +94,61 @@ pub unsafe fn create_compatible_dc(_hdc: usize) -> usize {
     dc_handle
 }
 
+/// Registers a window device context for `hwnd` in the one DC table and
+/// returns its handle from the one allocator.
+///
+/// This is the seam `GetDC`/`GetWindowDC`/`BeginPaint` in user32 acquire
+/// through, so every DC — window, paint, and memory — is a member of the
+/// same table.
+///
+/// # Arguments
+/// * `hwnd`: The raw window handle the DC is acquired for. The caller owns
+///   window validation; this module only records the binding.
+///
+/// # Notes
+/// `hwnd` is recorded without validation; window lifetime is the caller's
+/// (user32's) contract, not this module's.
+///
+/// # Returns
+/// The new window DC handle.
+pub fn acquire_window_dc(state: &mut GdiState, hwnd: usize) -> usize {
+    let dc_handle = state.alloc_handle();
+
+    state.dcs.insert(
+        dc_handle,
+        DeviceContext {
+            kind: DcKind::Window { hwnd },
+            ..Default::default()
+        },
+    );
+
+    let detail = format!(r#"{{"hdc":{},"hwnd":{}}}"#, dc_handle, hwnd);
+    rine_types::dev_notify!(on_handle_created(dc_handle as i64, "WindowDc", &detail));
+
+    dc_handle
+}
+
+/// Releases a window DC from the one DC table.
+///
+/// # Arguments
+/// * `hdc`: The DC handle to release.
+/// * `hwnd`: The window the DC must have been acquired for.
+///
+/// # Returns
+/// `true` when the handle was a window DC of that window and was removed;
+/// `false` for unknown handles, already-released DCs, memory DCs, and DCs
+/// acquired for a different window.
+pub fn release_window_dc(state: &mut GdiState, hdc: usize, hwnd: usize) -> bool {
+    match state.dcs.get(&hdc) {
+        Some(dc) if dc.owner_hwnd() == Some(hwnd) => {}
+        _ => return false,
+    }
+
+    state.dcs.remove(&hdc);
+    rine_types::dev_notify!(on_handle_closed(hdc as i64));
+    true
+}
+
 /// Deletes a device context (DC) and all GDI objects owned by it.
 ///
 /// # Arguments
@@ -110,9 +161,17 @@ pub unsafe fn create_compatible_dc(_hdc: usize) -> usize {
 ///
 /// # Returns
 /// Returns `BOOL::TRUE` if the DC was successfully deleted,
-/// or `BOOL::FALSE` if the handle was invalid or if any selected objects are still in use.
-pub unsafe fn delete_dc(hdc: usize) -> BOOL {
-    let mut state = gdi_state().lock().unwrap();
+/// or `BOOL::FALSE` if the handle was invalid, if the DC is a window DC
+/// (those are released with `release_window_dc`, matching Win32 where
+/// `DeleteDC` fails for `GetDC` handles), or if any selected objects are
+/// still in use.
+pub unsafe fn delete_dc(state: &mut GdiState, hdc: usize) -> BOOL {
+    let Some(dc) = state.dcs.get(&hdc) else {
+        return BOOL::FALSE;
+    };
+    if dc.owner_hwnd().is_some() {
+        return BOOL::FALSE;
+    }
     let Some(dc) = state.dcs.remove(&hdc) else {
         return BOOL::FALSE;
     };
@@ -142,12 +201,11 @@ pub unsafe fn delete_dc(hdc: usize) -> BOOL {
 ///
 /// # Returns
 /// Returns the previous background mode on success, or 0 if `hdc` is invalid or `mode` is unsupported.
-pub unsafe fn set_bk_mode(hdc: usize, mode: i32) -> i32 {
+pub unsafe fn set_bk_mode(state: &mut GdiState, hdc: usize, mode: i32) -> i32 {
     if !is_valid_bk_mode(mode) {
         return 0;
     }
 
-    let mut state = gdi_state().lock().unwrap();
     let Some(dc) = state.dcs.get_mut(&hdc) else {
         return 0;
     };
@@ -170,12 +228,11 @@ pub unsafe fn set_bk_mode(hdc: usize, mode: i32) -> i32 {
 ///
 /// # Returns
 /// Returns the previous mapping mode on success, or 0 if `hdc` is invalid or `mode` is unsupported.
-pub unsafe fn set_map_mode(hdc: usize, mode: i32) -> i32 {
+pub unsafe fn set_map_mode(state: &mut GdiState, hdc: usize, mode: i32) -> i32 {
     if !is_valid_map_mode(mode) {
         return 0;
     }
 
-    let mut state = gdi_state().lock().unwrap();
     let Some(dc) = state.dcs.get_mut(&hdc) else {
         return 0;
     };
@@ -202,13 +259,17 @@ pub unsafe fn set_map_mode(hdc: usize, mode: i32) -> i32 {
 /// # Returns
 /// A handle to the compatible bitmap, or 0 if the function fails
 /// (e.g., if the dimensions are invalid or if there are insufficient resources to create the bitmap).
-pub unsafe fn create_compatible_bitmap(_hdc: usize, width: i32, height: i32) -> usize {
+pub unsafe fn create_compatible_bitmap(
+    state: &mut GdiState,
+    _hdc: usize,
+    width: i32,
+    height: i32,
+) -> usize {
     let Some(bitmap) = Bitmap::new(width, height) else {
         return 0;
     };
 
-    let mut state = gdi_state().lock().unwrap();
-    let handle = alloc_handle();
+    let handle = state.alloc_handle();
     notify_bitmap_alloc(handle, &bitmap);
     state.objects.insert(handle, GdiObject::Bitmap(bitmap));
     handle
@@ -226,9 +287,8 @@ pub unsafe fn create_compatible_bitmap(_hdc: usize, width: i32, height: i32) -> 
 ///
 /// # Returns
 /// A handle to the solid brush, or 0 if the function fails.
-pub unsafe fn create_solid_brush(color: u32) -> usize {
-    let mut state = gdi_state().lock().unwrap();
-    let handle = alloc_handle();
+pub unsafe fn create_solid_brush(state: &mut GdiState, color: u32) -> usize {
+    let handle = state.alloc_handle();
     let detail = format!(
         r##"{{"handle":{},"color":"#{:06X}"}}"##,
         handle,
@@ -270,9 +330,8 @@ pub unsafe fn create_solid_brush(color: u32) -> usize {
 ///
 /// # Returns
 /// A handle to the logical pen, or 0 if the function fails.
-pub unsafe fn create_pen(_style: i32, _width: i32, color: u32) -> usize {
-    let mut state = gdi_state().lock().unwrap();
-    let handle = alloc_handle();
+pub unsafe fn create_pen(state: &mut GdiState, _style: i32, _width: i32, color: u32) -> usize {
+    let handle = state.alloc_handle();
     let detail = format!(
         r##"{{"handle":{},"style":{},"width":{},"color":"#{:06X}"}}"##,
         handle,
@@ -297,7 +356,8 @@ fn sanitize_face_name(face_name: Option<String>) -> Option<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn create_font_internal(
+fn create_font_internal(
+    state: &mut GdiState,
     height: i32,
     width: i32,
     escapement: i32,
@@ -313,8 +373,7 @@ unsafe fn create_font_internal(
     pitch_and_family: u32,
     face_name: Option<String>,
 ) -> usize {
-    let mut state = gdi_state().lock().unwrap();
-    let handle = alloc_handle();
+    let handle = state.alloc_handle();
     let face_name = sanitize_face_name(face_name);
 
     let detail = format!(
@@ -344,6 +403,44 @@ unsafe fn create_font_internal(
     );
 
     handle
+}
+
+/// Creates a logical font from already-decoded parameters.
+#[allow(clippy::too_many_arguments)]
+pub fn create_font(
+    state: &mut GdiState,
+    height: i32,
+    width: i32,
+    escapement: i32,
+    orientation: i32,
+    weight: i32,
+    italic: u32,
+    underline: u32,
+    strike_out: u32,
+    char_set: u32,
+    out_precision: u32,
+    clip_precision: u32,
+    quality: u32,
+    pitch_and_family: u32,
+    face_name: Option<String>,
+) -> usize {
+    create_font_internal(
+        state,
+        height,
+        width,
+        escapement,
+        orientation,
+        weight,
+        italic,
+        underline,
+        strike_out,
+        char_set,
+        out_precision,
+        clip_precision,
+        quality,
+        pitch_and_family,
+        face_name,
+    )
 }
 
 /// Creates a logical font from ANSI input parameters.
@@ -376,6 +473,7 @@ unsafe fn create_font_internal(
 /// stored font attributes are currently metadata for API compatibility and future rendering work.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn create_font_a(
+    state: &mut GdiState,
     height: i32,
     width: i32,
     escapement: i32,
@@ -392,24 +490,23 @@ pub unsafe fn create_font_a(
     face_name: LPCSTR,
 ) -> usize {
     let face_name = unsafe { face_name.read_string() };
-    unsafe {
-        create_font_internal(
-            height,
-            width,
-            escapement,
-            orientation,
-            weight,
-            italic,
-            underline,
-            strike_out,
-            char_set,
-            out_precision,
-            clip_precision,
-            quality,
-            pitch_and_family,
-            face_name,
-        )
-    }
+    create_font_internal(
+        state,
+        height,
+        width,
+        escapement,
+        orientation,
+        weight,
+        italic,
+        underline,
+        strike_out,
+        char_set,
+        out_precision,
+        clip_precision,
+        quality,
+        pitch_and_family,
+        face_name,
+    )
 }
 
 /// Creates a logical font from UTF-16 input parameters.
@@ -442,6 +539,7 @@ pub unsafe fn create_font_a(
 /// stored font attributes are currently metadata for API compatibility and future rendering work.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn create_font_w(
+    state: &mut GdiState,
     height: i32,
     width: i32,
     escapement: i32,
@@ -458,31 +556,31 @@ pub unsafe fn create_font_w(
     face_name: LPCWSTR,
 ) -> usize {
     let face_name = unsafe { face_name.read_string() };
-    unsafe {
-        create_font_internal(
-            height,
-            width,
-            escapement,
-            orientation,
-            weight,
-            italic,
-            underline,
-            strike_out,
-            char_set,
-            out_precision,
-            clip_precision,
-            quality,
-            pitch_and_family,
-            face_name,
-        )
-    }
+    create_font_internal(
+        state,
+        height,
+        width,
+        escapement,
+        orientation,
+        weight,
+        italic,
+        underline,
+        strike_out,
+        char_set,
+        out_precision,
+        clip_precision,
+        quality,
+        pitch_and_family,
+        face_name,
+    )
 }
 
 /// Selects an object into the specified device context (DC). The new object replaces the previous object of the same type.
 ///
 /// # Arguments
 /// * `hdc`: A handle to the DC into which the object will be selected.
-///   This handle must have been returned by a previous call to `create_compatible_dc`.
+///   This accepts any DC in the one table: a memory DC from `create_compatible_dc` or a
+///   window/paint DC from `acquire_window_dc`.
 /// * `object`: A handle to the object to be selected.
 ///   This can be a bitmap, brush, or pen handle that was returned by a previous call to `create_compatible_bitmap`,
 ///   `create_solid_brush`, or `create_pen`, respectively.
@@ -499,9 +597,7 @@ pub unsafe fn create_font_w(
 /// # Returns
 /// The return value is a handle to the object being replaced, or 0 if there was no previous object of the same type selected in the DC.
 /// If the function fails (e.g., if the handles are invalid), the return value is also 0.
-pub unsafe fn select_object(hdc: usize, object: usize) -> usize {
-    let mut state = gdi_state().lock().unwrap();
-
+pub unsafe fn select_object(state: &mut GdiState, hdc: usize, object: usize) -> usize {
     enum SelectedObjectKind {
         Bitmap,
         Brush,
@@ -549,8 +645,7 @@ pub unsafe fn select_object(hdc: usize, object: usize) -> usize {
 /// # Returns
 /// The function will return `BOOL::FALSE` if the object is currently selected into any device context (DC), including the one it was
 /// created with, to prevent resource leaks and undefined behavior.
-pub unsafe fn delete_object(object: usize) -> BOOL {
-    let mut state = gdi_state().lock().unwrap();
+pub unsafe fn delete_object(state: &mut GdiState, object: usize) -> BOOL {
     if state
         .stock_objects
         .values()
@@ -559,7 +654,7 @@ pub unsafe fn delete_object(object: usize) -> BOOL {
         return BOOL::FALSE;
     }
 
-    if object_selected_by_any_dc(&state, object) {
+    if object_selected_by_any_dc(state, object) {
         return BOOL::FALSE;
     }
 
@@ -578,7 +673,7 @@ pub unsafe fn delete_object(object: usize) -> BOOL {
 mod tests {
     use super::*;
     use crate::objects::GdiObject;
-    use crate::state::gdi_state;
+    use crate::state::{GDI_HANDLE_BASE, GdiState};
     use std::ffi::CString;
 
     fn lpcstr_from_ptr(ptr: *const u8) -> LPCSTR {
@@ -589,63 +684,162 @@ mod tests {
         unsafe { std::mem::transmute(ptr) }
     }
 
+    // SAFETY: all arguments are plain metadata; face_name is an owned Option<String>.
+    fn font(state: &mut GdiState, height: i32, face_name: Option<String>) -> usize {
+        unsafe {
+            create_font(
+                state, height, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, face_name,
+            )
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // One device-context table, one handle allocator.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn every_gdi_handle_comes_from_the_one_allocator() {
+        let mut state = GdiState::default();
+
+        let dc = unsafe { create_compatible_dc(&mut state, 0) };
+        let bitmap = unsafe { create_compatible_bitmap(&mut state, dc, 4, 4) };
+        let window_dc = unsafe { acquire_window_dc(&mut state, 0x4242) };
+
+        for handle in [dc, bitmap, window_dc] {
+            assert!(handle >= GDI_HANDLE_BASE, "handle {handle} below base");
+        }
+        // Allocation is monotonic in call order, and no kind shares another's value.
+        assert!(dc < bitmap && bitmap < window_dc);
+    }
+
+    #[test]
+    fn window_dc_is_a_member_of_the_one_table() {
+        let mut state = GdiState::default();
+        let hdc = unsafe { acquire_window_dc(&mut state, 0x111) };
+
+        let brush1 = unsafe { create_solid_brush(&mut state, 0x002040) };
+        let brush2 = unsafe { create_solid_brush(&mut state, 0x004060) };
+
+        // The DC is in the table: selects against it succeed, and the second
+        // select hands back the first brush — the object it replaced.
+        assert_eq!(unsafe { select_object(&mut state, hdc, brush1) }, 0);
+        assert_eq!(unsafe { select_object(&mut state, hdc, brush2) }, brush1);
+    }
+
+    #[test]
+    fn window_dc_accepts_select_object_and_returns_previous_of_same_kind() {
+        let mut state = GdiState::default();
+        let hdc = unsafe { acquire_window_dc(&mut state, 0x111) };
+
+        let font1 = font(&mut state, -12, Some("Consolas".into()));
+        let font2 = font(&mut state, -30, None);
+        assert_ne!(font1, 0);
+        assert_ne!(font2, 0);
+
+        // Nothing was selected for that kind yet, so the first select returns 0.
+        assert_eq!(unsafe { select_object(&mut state, hdc, font1) }, 0);
+        // The second select hands back exactly the object it replaced.
+        assert_eq!(unsafe { select_object(&mut state, hdc, font2) }, font1);
+    }
+
+    #[test]
+    fn select_object_rejects_foreign_handles_against_a_window_dc() {
+        let mut state = GdiState::default();
+        let hdc = unsafe { acquire_window_dc(&mut state, 0x111) };
+        let other_dc = unsafe { create_compatible_dc(&mut state, 0) };
+
+        assert_eq!(unsafe { select_object(&mut state, hdc, 0xDEAD) }, 0);
+        assert_eq!(unsafe { select_object(&mut state, hdc, other_dc) }, 0);
+        assert_eq!(unsafe { select_object(&mut state, 0xDEAD, 0xDEAD) }, 0);
+    }
+
+    #[test]
+    fn delete_dc_fails_for_window_dcs_and_succeeds_for_memory_dcs() {
+        let mut state = GdiState::default();
+        let window_dc = unsafe { acquire_window_dc(&mut state, 0x111) };
+        let memory_dc = unsafe { create_compatible_dc(&mut state, 0) };
+
+        assert_eq!(unsafe { delete_dc(&mut state, window_dc) }, BOOL::FALSE);
+        assert_eq!(unsafe { delete_dc(&mut state, memory_dc) }, BOOL::TRUE);
+    }
+
+    #[test]
+    fn release_window_dc_requires_the_acquiring_hwnd() {
+        let mut state = GdiState::default();
+        let hdc = unsafe { acquire_window_dc(&mut state, 0x111) };
+        let memory_dc = unsafe { create_compatible_dc(&mut state, 0) };
+
+        assert!(!unsafe { release_window_dc(&mut state, hdc, 0x999) });
+        assert!(!unsafe { release_window_dc(&mut state, memory_dc, 0x111) });
+        assert!(unsafe { release_window_dc(&mut state, hdc, 0x111) });
+        // A released DC is gone from the table: double release fails.
+        assert!(!unsafe { release_window_dc(&mut state, hdc, 0x111) });
+        assert_eq!(unsafe { select_object(&mut state, hdc, 1) }, 0);
+    }
+
     #[test]
     fn delete_object_fails_while_selected() {
+        let mut state = GdiState::default();
         unsafe {
-            let dc = create_compatible_dc(0);
-            let bitmap = create_compatible_bitmap(dc, 4, 4);
-            assert_ne!(select_object(dc, bitmap), 0);
-            assert_eq!(delete_object(bitmap), BOOL::FALSE);
-            assert_eq!(delete_dc(dc), BOOL::TRUE);
-            assert_eq!(delete_object(bitmap), BOOL::TRUE);
+            let dc = create_compatible_dc(&mut state, 0);
+            let bitmap = create_compatible_bitmap(&mut state, dc, 4, 4);
+            assert_ne!(select_object(&mut state, dc, bitmap), 0);
+            assert_eq!(delete_object(&mut state, bitmap), BOOL::FALSE);
+            assert_eq!(delete_dc(&mut state, dc), BOOL::TRUE);
+            assert_eq!(delete_object(&mut state, bitmap), BOOL::TRUE);
         }
     }
 
     #[test]
     fn set_bk_mode_updates_state_and_returns_previous_mode() {
+        let mut state = GdiState::default();
         unsafe {
-            let dc = create_compatible_dc(0);
-            assert_eq!(set_bk_mode(dc, TRANSPARENT), OPAQUE);
-            assert_eq!(set_bk_mode(dc, OPAQUE), TRANSPARENT);
-            assert_eq!(delete_dc(dc), BOOL::TRUE);
+            let dc = create_compatible_dc(&mut state, 0);
+            assert_eq!(set_bk_mode(&mut state, dc, TRANSPARENT), OPAQUE);
+            assert_eq!(set_bk_mode(&mut state, dc, OPAQUE), TRANSPARENT);
+            assert_eq!(delete_dc(&mut state, dc), BOOL::TRUE);
         }
     }
 
     #[test]
     fn set_bk_mode_rejects_invalid_mode_and_invalid_dc() {
+        let mut state = GdiState::default();
         unsafe {
-            let dc = create_compatible_dc(0);
-            assert_eq!(set_bk_mode(dc, 99), 0);
-            assert_eq!(set_bk_mode(0xDEADBEEF, OPAQUE), 0);
-            assert_eq!(delete_dc(dc), BOOL::TRUE);
+            let dc = create_compatible_dc(&mut state, 0);
+            assert_eq!(set_bk_mode(&mut state, dc, 99), 0);
+            assert_eq!(set_bk_mode(&mut state, 0xDEADBEEF, OPAQUE), 0);
+            assert_eq!(delete_dc(&mut state, dc), BOOL::TRUE);
         }
     }
 
     #[test]
     fn set_map_mode_updates_state_and_returns_previous_mode() {
+        let mut state = GdiState::default();
         unsafe {
-            let dc = create_compatible_dc(0);
-            assert_eq!(set_map_mode(dc, MM_ISOTROPIC), MM_TEXT);
-            assert_eq!(set_map_mode(dc, MM_ANISOTROPIC), MM_ISOTROPIC);
-            assert_eq!(delete_dc(dc), BOOL::TRUE);
+            let dc = create_compatible_dc(&mut state, 0);
+            assert_eq!(set_map_mode(&mut state, dc, MM_ISOTROPIC), MM_TEXT);
+            assert_eq!(set_map_mode(&mut state, dc, MM_ANISOTROPIC), MM_ISOTROPIC);
+            assert_eq!(delete_dc(&mut state, dc), BOOL::TRUE);
         }
     }
 
     #[test]
     fn set_map_mode_rejects_invalid_mode_and_invalid_dc() {
+        let mut state = GdiState::default();
         unsafe {
-            let dc = create_compatible_dc(0);
-            assert_eq!(set_map_mode(dc, 0), 0);
-            assert_eq!(set_map_mode(0xDEADBEEF, MM_TEXT), 0);
-            assert_eq!(delete_dc(dc), BOOL::TRUE);
+            let dc = create_compatible_dc(&mut state, 0);
+            assert_eq!(set_map_mode(&mut state, dc, 0), 0);
+            assert_eq!(set_map_mode(&mut state, 0xDEADBEEF, MM_TEXT), 0);
+            assert_eq!(delete_dc(&mut state, dc), BOOL::TRUE);
         }
     }
 
     #[test]
     fn get_stock_object_returns_stable_handle_for_supported_index() {
+        let mut state = GdiState::default();
         unsafe {
-            let first = get_stock_object(WHITE_BRUSH);
-            let second = get_stock_object(WHITE_BRUSH);
+            let first = get_stock_object(&mut state, WHITE_BRUSH);
+            let second = get_stock_object(&mut state, WHITE_BRUSH);
             assert_ne!(first, 0);
             assert_eq!(first, second);
         }
@@ -653,25 +847,29 @@ mod tests {
 
     #[test]
     fn get_stock_object_returns_zero_for_unsupported_index() {
+        let mut state = GdiState::default();
         unsafe {
-            assert_eq!(get_stock_object(10), 0);
+            assert_eq!(get_stock_object(&mut state, 10), 0);
         }
     }
 
     #[test]
     fn delete_object_rejects_stock_object_handles() {
+        let mut state = GdiState::default();
         unsafe {
-            let stock = get_stock_object(BLACK_PEN);
+            let stock = get_stock_object(&mut state, BLACK_PEN);
             assert_ne!(stock, 0);
-            assert_eq!(delete_object(stock), BOOL::FALSE);
+            assert_eq!(delete_object(&mut state, stock), BOOL::FALSE);
         }
     }
 
     #[test]
     fn create_font_a_creates_font_object_with_face_name() {
+        let mut state = GdiState::default();
         unsafe {
             let face = CString::new("Arial").unwrap();
             let font = create_font_a(
+                &mut state,
                 18,
                 0,
                 0,
@@ -689,7 +887,6 @@ mod tests {
             );
             assert_ne!(font, 0);
 
-            let state = gdi_state().lock().unwrap();
             match state.objects.get(&font) {
                 Some(GdiObject::Font(f)) => {
                     assert_eq!(f.height, 18);
@@ -698,21 +895,22 @@ mod tests {
                 }
                 _ => panic!("font object missing"),
             }
-            drop(state);
 
-            assert_eq!(delete_object(font), BOOL::TRUE);
+            assert_eq!(delete_object(&mut state, font), BOOL::TRUE);
         }
     }
 
     #[test]
     fn create_font_w_allows_select_and_delete_lifecycle() {
+        let mut state = GdiState::default();
         unsafe {
-            let dc = create_compatible_dc(0);
+            let dc = create_compatible_dc(&mut state, 0);
 
             let face1: Vec<u16> = "Consolas".encode_utf16().chain([0]).collect();
             let face2: Vec<u16> = "Tahoma".encode_utf16().chain([0]).collect();
 
             let font_a = create_font_w(
+                &mut state,
                 16,
                 0,
                 0,
@@ -729,6 +927,7 @@ mod tests {
                 lpcwstr_from_ptr(face1.as_ptr()),
             );
             let font_b = create_font_w(
+                &mut state,
                 14,
                 0,
                 0,
@@ -747,13 +946,13 @@ mod tests {
             assert_ne!(font_a, 0);
             assert_ne!(font_b, 0);
 
-            assert_eq!(select_object(dc, font_a), 0);
-            assert_eq!(delete_object(font_a), BOOL::FALSE);
-            assert_eq!(select_object(dc, font_b), font_a);
-            assert_eq!(delete_object(font_a), BOOL::TRUE);
+            assert_eq!(select_object(&mut state, dc, font_a), 0);
+            assert_eq!(delete_object(&mut state, font_a), BOOL::FALSE);
+            assert_eq!(select_object(&mut state, dc, font_b), font_a);
+            assert_eq!(delete_object(&mut state, font_a), BOOL::TRUE);
 
-            assert_eq!(delete_dc(dc), BOOL::TRUE);
-            assert_eq!(delete_object(font_b), BOOL::TRUE);
+            assert_eq!(delete_dc(&mut state, dc), BOOL::TRUE);
+            assert_eq!(delete_object(&mut state, font_b), BOOL::TRUE);
         }
     }
 }

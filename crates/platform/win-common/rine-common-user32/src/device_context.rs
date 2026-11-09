@@ -1,8 +1,15 @@
-//! Device-context management — GetDC / GetWindowDC / ReleaseDC shared logic.
+//! Device-context management — GetDC / GetWindowDC / ReleaseDC / BeginPaint /
+//! EndPaint shared logic.
+//!
+//! Window and paint DCs are members of the gdi32 module's one DC table:
+//! acquiring one goes through `rine_common_gdi32::acquire_window_dc`, and
+//! releasing one through `rine_common_gdi32::release_window_dc`, so the
+//! handles those calls return are accepted by the GDI object operations
+//! (`SelectObject`, `GetTextExtentPoint32`, …). This module keeps only the
+//! bookkeeping that is genuinely a user32 concern: `BeginPaint` sessions.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use rine_types::errors::BOOL;
 use rine_types::windows::*;
@@ -10,91 +17,13 @@ use rine_types::windows::*;
 use crate::backend::present_native_window;
 
 // ---------------------------------------------------------------------------
-// Global window-DC state
+// Paint-session state (the only DC bookkeeping user32 owns)
 // ---------------------------------------------------------------------------
 
-static NEXT_WINDOW_DC_HANDLE: AtomicUsize = AtomicUsize::new(0x20000);
+static PAINT_SESSIONS: OnceLock<Mutex<HashMap<HDC, HWND>>> = OnceLock::new();
 
-static WINDOW_DC_STATE: std::sync::OnceLock<Mutex<WindowDcState>> = std::sync::OnceLock::new();
-
-fn window_dc_state() -> &'static Mutex<WindowDcState> {
-    WINDOW_DC_STATE.get_or_init(|| Mutex::new(WindowDcState::new()))
-}
-
-struct WindowDcState {
-    /// Maps each allocated HDC to the HWND it was acquired for.
-    dc_to_window: HashMap<HDC, HWND>,
-    /// Reverse lookup — every HDC currently acquired for a given window.
-    window_dcs: HashMap<HWND, Vec<HDC>>,
-    /// Active BeginPaint sessions keyed by the paint HDC.
-    paint_sessions: HashMap<HDC, PaintSession>,
-}
-
-#[derive(Clone, Copy)]
-struct PaintSession {
-    hwnd: HWND,
-}
-
-impl WindowDcState {
-    fn new() -> Self {
-        Self {
-            dc_to_window: HashMap::new(),
-            window_dcs: HashMap::new(),
-            paint_sessions: HashMap::new(),
-        }
-    }
-
-    fn allocate(&mut self, hwnd: HWND) -> HDC {
-        let raw = NEXT_WINDOW_DC_HANDLE.fetch_add(1, Ordering::Relaxed);
-        let hdc = HDC::from_raw(raw);
-
-        self.dc_to_window.insert(hdc, hwnd);
-        self.window_dcs.entry(hwnd).or_default().push(hdc);
-
-        let detail = format!(r#"{{"hdc":{},"hwnd":{}}}"#, raw, hwnd.as_raw());
-        rine_types::dev_notify!(on_handle_created(raw as i64, "WindowDc", &detail));
-
-        hdc
-    }
-
-    fn release(&mut self, hwnd: HWND, hdc: HDC) -> BOOL {
-        match self.dc_to_window.get(&hdc) {
-            Some(&owner) if owner == hwnd => {}
-            _ => return BOOL::FALSE,
-        }
-
-        self.dc_to_window.remove(&hdc);
-
-        if let Some(dcs) = self.window_dcs.get_mut(&hwnd) {
-            dcs.retain(|&h| h != hdc);
-            if dcs.is_empty() {
-                self.window_dcs.remove(&hwnd);
-            }
-        }
-
-        rine_types::dev_notify!(on_handle_closed(hdc.as_raw() as i64));
-        BOOL::TRUE
-    }
-
-    fn begin_paint(&mut self, hwnd: HWND) -> Option<(HDC, Rect)> {
-        let window = WINDOW_MANAGER.get_window(hwnd)?;
-        let hdc = self.allocate(hwnd);
-        self.paint_sessions.insert(hdc, PaintSession { hwnd });
-        Some((hdc, window.client_rect))
-    }
-
-    fn end_paint(&mut self, hwnd: HWND, hdc: HDC) -> BOOL {
-        let Some(session) = self.paint_sessions.remove(&hdc) else {
-            return BOOL::FALSE;
-        };
-
-        if session.hwnd != hwnd {
-            self.paint_sessions.insert(hdc, session);
-            return BOOL::FALSE;
-        }
-
-        self.release(hwnd, hdc)
-    }
+fn paint_sessions() -> &'static Mutex<HashMap<HDC, HWND>> {
+    PAINT_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn top_level_host_hwnd(hwnd: HWND) -> Option<HWND> {
@@ -117,7 +46,7 @@ fn top_level_host_hwnd(hwnd: HWND) -> Option<HWND> {
 /// GetDC — retrieves a device context (DC) for the client area of the
 /// specified window.
 ///
-/// The returned DC can be used for GDI drawing. The caller **must** call
+/// The returned DC can be used with GDI functions. The caller **must** call
 /// `release_dc` with the same `hwnd` when drawing is complete.
 ///
 /// # Arguments
@@ -133,12 +62,12 @@ fn top_level_host_hwnd(hwnd: HWND) -> Option<HWND> {
 ///
 /// # Notes — incomplete elements
 ///
-/// - The returned `HDC` is a **stub handle**: it is allocated and tracked, but
-///   no actual GDI surface is attached. Drawing into this DC via GDI functions
-///   (e.g. `BitBlt`, `TextOut`) will **not** produce visible output on the
-///   window. A future implementation should either (a) draw into the winit
-///   window's native surface, or (b) composite into an internal buffer and
-///   blit it to the window on `ReleaseDC` / `EndPaint`.
+/// - The returned `HDC` names a real entry in the one DC table, so GDI
+///   object selection and text metrics (`SelectObject`,
+///   `GetTextExtentPoint32`, …) work against it. Drawing into a window DC
+///   (`BitBlt`, `TextOut`) is **not** yet connected to the window's surface:
+///   it will not produce visible output until the DC gains a surface bound
+///   to the window.
 /// - No support for `CS_OWNDC` / `CS_CLASSDC` / `CS_PARENTDC` class styles.
 ///   On Windows these control whether `GetDC` returns a cached or fresh DC.
 /// - No per-monitor DPI awareness; the DC always assumes the default DPI.
@@ -151,8 +80,9 @@ pub fn get_dc(hwnd: HWND) -> HDC {
         return HDC::NULL;
     }
 
-    let mut state = window_dc_state().lock().unwrap();
-    state.allocate(hwnd)
+    // SAFETY: the window was just validated; the gdi32 table entry is keyed
+    // by the raw handle only.
+    HDC::from_raw(rine_common_gdi32::acquire_window_dc(hwnd.as_raw()))
 }
 
 /// GetWindowDC — retrieves a DC for the **entire** window, including its
@@ -175,8 +105,6 @@ pub fn get_dc(hwnd: HWND) -> HDC {
 ///   distinguished from the client area. A real implementation would return a
 ///   DC that covers the entire window rectangle (including title bar, borders,
 ///   scroll bars) and post `WM_NCPAINT` when appropriate.
-/// - The returned `HDC` is a stub handle with no GDI surface attached (same
-///   limitations as `get_dc`).
 pub fn get_window_dc(hwnd: HWND) -> HDC {
     get_dc(hwnd)
 }
@@ -195,23 +123,17 @@ pub fn get_window_dc(hwnd: HWND) -> HDC {
 /// runtime.
 ///
 /// # Returns
-/// 1 on success, 0 if the DC was not acquired for the given window or is
-/// not a valid window-DC handle.
-///
-/// # Notes — incomplete elements
-///
-/// - Validates that the `HDC` was acquired for the given `HWND`, but does
-///   **not** free any backing resources (there are none yet).
-/// - `BeginPaint` / `EndPaint` are not implemented. They belong in the same
-///   conceptual family and should be added alongside a real validation of the
-///   update region (`PAINTSTRUCT`).
+/// 1 on success, 0 if the DC was not acquired for the given window, is not
+/// a window-DC handle (a memory DC must be deleted with `DeleteDC`), or was
+/// already released.
 pub fn release_dc(hwnd: HWND, hdc: HDC) -> i32 {
     if hwnd.is_null() || hdc.is_null() {
         return 0;
     }
 
-    let mut state = window_dc_state().lock().unwrap();
-    if state.release(hwnd, hdc).is_true() {
+    // SAFETY: handle validation is the DC table's job; unknown handles and
+    // mismatched owners simply report failure.
+    if rine_common_gdi32::release_window_dc(hdc.as_raw(), hwnd.as_raw()) {
         1
     } else {
         0
@@ -230,10 +152,15 @@ pub unsafe fn begin_paint(hwnd: HWND, paint: *mut PaintStruct) -> HDC {
         return HDC::NULL;
     }
 
-    let mut state = window_dc_state().lock().unwrap();
-    let Some((hdc, paint_rect)) = state.begin_paint(hwnd) else {
+    let Some(window) = WINDOW_MANAGER.get_window(hwnd) else {
         return HDC::NULL;
     };
+    let paint_rect = window.client_rect;
+
+    // SAFETY: the window was just validated; the gdi32 table entry is keyed
+    // by the raw handle only.
+    let hdc = HDC::from_raw(rine_common_gdi32::acquire_window_dc(hwnd.as_raw()));
+    paint_sessions().lock().unwrap().insert(hdc, hwnd);
 
     *paint = PaintStruct {
         hdc,
@@ -264,17 +191,31 @@ pub unsafe fn end_paint(hwnd: HWND, paint: *const PaintStruct) -> BOOL {
         return BOOL::FALSE;
     }
 
-    let mut state = window_dc_state().lock().unwrap();
-    let released = state.end_paint(hwnd, hdc);
-    drop(state);
+    let session_matches = {
+        let mut sessions = paint_sessions().lock().unwrap();
+        match sessions.get(&hdc) {
+            Some(&owner) if owner == hwnd => {
+                sessions.remove(&hdc);
+                true
+            }
+            _ => false,
+        }
+    };
+    if !session_matches {
+        return BOOL::FALSE;
+    }
 
-    if released.is_true()
-        && let Some(top_level) = top_level_host_hwnd(hwnd)
-    {
+    // SAFETY: the session recorded this hwnd as the DC's owner at acquire time.
+    let released = rine_common_gdi32::release_window_dc(hdc.as_raw(), hwnd.as_raw());
+    if !released {
+        return BOOL::FALSE;
+    }
+
+    if let Some(top_level) = top_level_host_hwnd(hwnd) {
         present_native_window(top_level);
     }
 
-    released
+    BOOL::TRUE
 }
 
 // ---------------------------------------------------------------------------
@@ -457,5 +398,33 @@ mod tests {
 
         WINDOW_MANAGER.destroy_window(hwnd_a);
         WINDOW_MANAGER.destroy_window(hwnd_b);
+    }
+
+    #[test]
+    fn window_dc_handles_live_in_the_gdi_dc_table() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+
+        let pen = unsafe { rine_common_gdi32::create_pen(0, 0, 0xFF_0000) };
+        let second_pen = unsafe { rine_common_gdi32::create_pen(0, 0, 0x00_00_FF) };
+        let hdc = get_dc(hwnd);
+
+        // The window DC's handle is accepted by the GDI object operations,
+        // and selecting reports the previously selected object of the same
+        // type, like Win32.
+        let previous = unsafe { rine_common_gdi32::select_object(hdc.as_raw(), pen) };
+        assert_eq!(previous, 0, "a fresh window DC starts with no pen selected");
+        let previous = unsafe { rine_common_gdi32::select_object(hdc.as_raw(), second_pen) };
+        assert_eq!(
+            previous, pen,
+            "SelectObject must return the pen it replaced"
+        );
+
+        assert_eq!(release_dc(hwnd, hdc), 1);
+        unsafe {
+            rine_common_gdi32::delete_object(pen);
+            rine_common_gdi32::delete_object(second_pen);
+        }
+        WINDOW_MANAGER.destroy_window(hwnd);
     }
 }
