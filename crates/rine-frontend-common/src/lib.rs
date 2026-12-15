@@ -87,15 +87,20 @@ fn brand_icon_path() -> PathBuf {
 }
 
 fn rasterize_icon_png(svg_data: &[u8], size: u32) -> Result<Vec<u8>, String> {
-    let mut font_database = fontdb::Database::new();
-    font_database.load_system_fonts();
-
-    let options = usvg::Options {
-        fontdb: std::sync::Arc::new(font_database),
+    // usvg 0.51 resolves fonts through `Resolvers` instead of a `fontdb`
+    // field on `Options`: the database is built lazily when text needs one.
+    let font_resolver = usvg::FontdbResolver::new(|| {
+        let mut font_database = fontdb::Database::new();
+        font_database.load_system_fonts();
+        font_database
+    });
+    let options = usvg::Options::default();
+    let resolvers = usvg::Resolvers {
+        font: &font_resolver,
         ..Default::default()
     };
 
-    let tree = usvg::Tree::from_data(svg_data, &options)
+    let tree = usvg::Tree::from_data(svg_data, &options, &resolvers)
         .map_err(|e| format!("failed to parse SVG: {e}"))?;
     let svg_size = tree.size();
     let scale_x = size as f32 / svg_size.width();

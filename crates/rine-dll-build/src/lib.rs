@@ -650,7 +650,7 @@ fn set_status(parsed: &mut ParsedExportAttributes, status: ExportStatus) -> Resu
 }
 
 fn is_dll_plugin_impl(item_impl: &ItemImpl) -> bool {
-    let Some((_, path, _)) = &item_impl.trait_ else {
+    let Some((path, _)) = &item_impl.trait_ else {
         return false;
     };
     path.segments

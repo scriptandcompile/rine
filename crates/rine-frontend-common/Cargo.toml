@@ -6,4 +6,4 @@ license.workspace = true
 description = "Shared frontend assets (JS/CSS) for rine Tauri apps"
 
 [dependencies]
-resvg = "0.45.1"
+resvg = "0.51.0"

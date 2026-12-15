@@ -119,7 +119,7 @@ rine32-ntdll = { path = "crates/platform/win32-dll/rine32-ntdll" }
 rine32-user32 = { path = "crates/platform/win32-dll/rine32-user32" }
 rine32-ws2_32 = { path = "crates/platform/win32-dll/rine32-ws2_32" }
 goblin = "0.10.5"
-nix = { version = "0.31.3", features = ["mman", "signal", "fs", "process"] }
+nix = { version = "0.32.0", features = ["mman", "signal", "fs", "process"] }
 libc = "0.2.186"
 clap = { version = "4.6.1", features = ["derive"] }
 serde = { version = "1.0.228", features = ["derive"] }
@@ -131,14 +131,14 @@ memmap2 = "0.9.10"
 libloading = "0.9.0"
 bitflags = "2.11.1"
 thiserror = "2.0.18"
-syn = { version = "2.0.117", features = ["full"] }
-serial_test = "3.4.0"
-rfd = "0.17.2"
+syn = { version = "3.0.10", features = ["full"] }
+serial_test = "4.0.1"
+rfd = "0.18.0"
 winit = "0.30.13"
 chrono = "0.4.44"
 tauri = { version = "2.11.2", features = [] }
 tauri-build = { version = "2.6.2", features = [] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-fontdb = "0.23.0"
+fontdb = "0.24.0"
 fontdue = "0.9.3"
 url = "2"
