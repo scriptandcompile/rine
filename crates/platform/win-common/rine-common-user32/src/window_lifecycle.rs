@@ -140,6 +140,8 @@ pub unsafe fn destroy_window(
     destroy_native_window(hwnd);
 
     if WINDOW_MANAGER.destroy_window(hwnd) {
+        // The window's surface belongs to the window: it goes with it.
+        rine_common_gdi32::release_window_surface(hwnd.as_raw());
         rine_types::dev_notify!(on_handle_closed(hwnd.as_raw() as i64));
         BOOL::TRUE
     } else {

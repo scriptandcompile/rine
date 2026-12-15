@@ -60,29 +60,33 @@ fn top_level_host_hwnd(hwnd: HWND) -> Option<HWND> {
 /// The `HDC` for the client area of the specified window, or `HDC::NULL` if
 /// `hwnd` is null or the window is not recognised.
 ///
-/// # Notes — incomplete elements
+/// # Notes
 ///
 /// - The returned `HDC` names a real entry in the one DC table, so GDI
-///   object selection and text metrics (`SelectObject`,
-///   `GetTextExtentPoint32`, …) work against it. Drawing into a window DC
-///   (`BitBlt`, `TextOut`) is **not** yet connected to the window's surface:
-///   it will not produce visible output until the DC gains a surface bound
-///   to the window.
+///   object selection, text metrics (`SelectObject`,
+///   `GetTextExtentPoint32`, …) and drawing (`BitBlt`, `TextOut`) work
+///   against it. `TextOut` inks glyph coverage into the window's own
+///   surface — sized from its client rectangle — and the present path
+///   composites that surface onto the screen, so the drawing is visible.
+///   The surface belongs to the *window*: it survives the release of
+///   individual DCs and lives until the window is destroyed.
 /// - No support for `CS_OWNDC` / `CS_CLASSDC` / `CS_PARENTDC` class styles.
 ///   On Windows these control whether `GetDC` returns a cached or fresh DC.
 /// - No per-monitor DPI awareness; the DC always assumes the default DPI.
 pub fn get_dc(hwnd: HWND) -> HDC {
-    if hwnd.is_null() {
+    let Some(state) = WINDOW_MANAGER.get_window(hwnd) else {
         return HDC::NULL;
-    }
-
-    if WINDOW_MANAGER.get_window(hwnd).is_none() {
-        return HDC::NULL;
-    }
+    };
+    let client_width = state.client_rect.right - state.client_rect.left;
+    let client_height = state.client_rect.bottom - state.client_rect.top;
 
     // SAFETY: the window was just validated; the gdi32 table entry is keyed
     // by the raw handle only.
-    HDC::from_raw(rine_common_gdi32::acquire_window_dc(hwnd.as_raw()))
+    HDC::from_raw(rine_common_gdi32::acquire_window_dc(
+        hwnd.as_raw(),
+        client_width,
+        client_height,
+    ))
 }
 
 /// GetWindowDC — retrieves a DC for the **entire** window, including its
@@ -142,6 +146,10 @@ pub fn release_dc(hwnd: HWND, hdc: HDC) -> i32 {
 
 /// BeginPaint — prepares a window for painting and returns a paint HDC.
 ///
+/// The paint DC is a window DC of the second: `TextOut` and friends ink
+/// into the window's own surface, and the present path composites that
+/// surface — the paint session ends visibly.
+///
 /// # Safety
 /// * `paint` must be a valid mutable pointer to a `PaintStruct`.
 ///
@@ -156,10 +164,16 @@ pub unsafe fn begin_paint(hwnd: HWND, paint: *mut PaintStruct) -> HDC {
         return HDC::NULL;
     };
     let paint_rect = window.client_rect;
+    let client_width = window.client_rect.right - window.client_rect.left;
+    let client_height = window.client_rect.bottom - window.client_rect.top;
 
     // SAFETY: the window was just validated; the gdi32 table entry is keyed
     // by the raw handle only.
-    let hdc = HDC::from_raw(rine_common_gdi32::acquire_window_dc(hwnd.as_raw()));
+    let hdc = HDC::from_raw(rine_common_gdi32::acquire_window_dc(
+        hwnd.as_raw(),
+        client_width,
+        client_height,
+    ));
     paint_sessions().lock().unwrap().insert(hdc, hwnd);
 
     *paint = PaintStruct {

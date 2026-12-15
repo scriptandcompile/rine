@@ -62,6 +62,9 @@ fn test_window_dc() {
         "PASS: ReleaseDC",
         "PASS: ReleaseDC(second) fails",
         "PASS: GetTextExtentPoint32W(released DC) fails",
+        "PASS: EndPaint closed the WM_PAINT session",
+        "PASS: GetTextExtentPoint32A(paint DC) measures the drawn text",
+        "PASS: TextOutA(paint DC) drew on the window surface",
         "All window DC tests passed",
     ] {
         assert!(

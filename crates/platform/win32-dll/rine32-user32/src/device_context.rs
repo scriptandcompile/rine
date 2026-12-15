@@ -22,9 +22,12 @@ use rine_types::windows::*;
 /// # Notes — incomplete elements
 ///
 /// - The returned HDC names an entry in the one DC table, so GDI object
-///   selection and text metrics (`SelectObject`, `GetTextExtentPoint32`) work
-///   against it. Drawing into a window DC (e.g. `BitBlt`, `TextOut`) is not
-///   yet connected to the window's surface and will not produce visible output.
+///   selection, text metrics (`SelectObject`, `GetTextExtentPoint32`), and
+///   drawing (`BitBlt`, `TextOut`) all work against it: `TextOut` inks glyph
+///   coverage into the window's own surface — sized from its client
+///   rectangle — which the present path composites onto the screen. The
+///   surface belongs to the window: it survives `ReleaseDC` and lives until
+///   the window is destroyed.
 /// - No support for `CS_OWNDC` / `CS_CLASSDC` / `CS_PARENTDC` class styles
 ///   that control whether `GetDC` returns a cached or fresh DC.
 /// - No per-monitor DPI awareness; the DC always assumes the default DPI.
@@ -93,6 +96,15 @@ pub unsafe extern "stdcall" fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32 {
 }
 
 /// BeginPaint — prepares the specified window for painting and returns a paint DC.
+///
+/// The paint DC is a window DC: `TextOut` and the other drawing calls ink
+/// into the window's own surface, which the present path composites onto the
+/// screen when `EndPaint` closes the session.
+///
+/// # Notes — incomplete elements
+///
+/// - `rc_paint` reports the whole client rectangle; Windows computes an
+///   validated update region, and `WM_ERASEBKGND` is not sent.
 ///
 /// # Safety
 /// The caller must pass a valid pointer to a writable `PaintStruct`.

@@ -99,11 +99,17 @@ pub unsafe fn create_compatible_dc(state: &mut GdiState, _hdc: usize) -> usize {
 ///
 /// This is the seam `GetDC`/`GetWindowDC`/`BeginPaint` in user32 acquire
 /// through, so every DC — window, paint, and memory — is a member of the
-/// same table.
+/// same table. The window's surface — sized from its client rectangle — is
+/// created on first acquire, and every DC acquired for the window draws
+/// into it (see [`GdiState::window_surface`]).
 ///
 /// # Arguments
 /// * `hwnd`: The raw window handle the DC is acquired for. The caller owns
 ///   window validation; this module only records the binding.
+/// * `width` / `height`: The window's client-rectangle size. The caller
+///   (user32) owns window geometry; this module sizes the surface from it.
+///   A window with no usable client area (zero or negative) has no surface
+///   and its DCs can only report metrics, not ink.
 ///
 /// # Notes
 /// `hwnd` is recorded without validation; window lifetime is the caller's
@@ -111,9 +117,10 @@ pub unsafe fn create_compatible_dc(state: &mut GdiState, _hdc: usize) -> usize {
 ///
 /// # Returns
 /// The new window DC handle.
-pub fn acquire_window_dc(state: &mut GdiState, hwnd: usize) -> usize {
+pub fn acquire_window_dc(state: &mut GdiState, hwnd: usize, width: i32, height: i32) -> usize {
     let dc_handle = state.alloc_handle();
 
+    state.ensure_window_surface(hwnd, width, height);
     state.dcs.insert(
         dc_handle,
         DeviceContext {
@@ -703,7 +710,7 @@ mod tests {
 
         let dc = unsafe { create_compatible_dc(&mut state, 0) };
         let bitmap = unsafe { create_compatible_bitmap(&mut state, dc, 4, 4) };
-        let window_dc = unsafe { acquire_window_dc(&mut state, 0x4242) };
+        let window_dc = unsafe { acquire_window_dc(&mut state, 0x4242, 20, 10) };
 
         for handle in [dc, bitmap, window_dc] {
             assert!(handle >= GDI_HANDLE_BASE, "handle {handle} below base");
@@ -715,7 +722,7 @@ mod tests {
     #[test]
     fn window_dc_is_a_member_of_the_one_table() {
         let mut state = GdiState::default();
-        let hdc = unsafe { acquire_window_dc(&mut state, 0x111) };
+        let hdc = unsafe { acquire_window_dc(&mut state, 0x111, 20, 10) };
 
         let brush1 = unsafe { create_solid_brush(&mut state, 0x002040) };
         let brush2 = unsafe { create_solid_brush(&mut state, 0x004060) };
@@ -729,7 +736,7 @@ mod tests {
     #[test]
     fn window_dc_accepts_select_object_and_returns_previous_of_same_kind() {
         let mut state = GdiState::default();
-        let hdc = unsafe { acquire_window_dc(&mut state, 0x111) };
+        let hdc = unsafe { acquire_window_dc(&mut state, 0x111, 20, 10) };
 
         let font1 = font(&mut state, -12, Some("Consolas".into()));
         let font2 = font(&mut state, -30, None);
@@ -745,7 +752,7 @@ mod tests {
     #[test]
     fn select_object_rejects_foreign_handles_against_a_window_dc() {
         let mut state = GdiState::default();
-        let hdc = unsafe { acquire_window_dc(&mut state, 0x111) };
+        let hdc = unsafe { acquire_window_dc(&mut state, 0x111, 20, 10) };
         let other_dc = unsafe { create_compatible_dc(&mut state, 0) };
 
         assert_eq!(unsafe { select_object(&mut state, hdc, 0xDEAD) }, 0);
@@ -756,7 +763,7 @@ mod tests {
     #[test]
     fn delete_dc_fails_for_window_dcs_and_succeeds_for_memory_dcs() {
         let mut state = GdiState::default();
-        let window_dc = unsafe { acquire_window_dc(&mut state, 0x111) };
+        let window_dc = unsafe { acquire_window_dc(&mut state, 0x111, 20, 10) };
         let memory_dc = unsafe { create_compatible_dc(&mut state, 0) };
 
         assert_eq!(unsafe { delete_dc(&mut state, window_dc) }, BOOL::FALSE);
@@ -766,7 +773,7 @@ mod tests {
     #[test]
     fn release_window_dc_requires_the_acquiring_hwnd() {
         let mut state = GdiState::default();
-        let hdc = unsafe { acquire_window_dc(&mut state, 0x111) };
+        let hdc = unsafe { acquire_window_dc(&mut state, 0x111, 20, 10) };
         let memory_dc = unsafe { create_compatible_dc(&mut state, 0) };
 
         assert!(!unsafe { release_window_dc(&mut state, hdc, 0x999) });

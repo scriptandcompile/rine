@@ -7,13 +7,14 @@
 //! Modules:
 //! - [`state`]: the received state — the DC table, the object table, and the
 //!   one handle allocator.
-//! - [`fonts`]: the font metrics behind `GetTextExtentPoint32`.
+//! - [`fonts`]: the one text renderer — the face behind both
+//!   `GetTextExtentPoint32`'s extents and `TextOut`'s glyph coverage.
 //! - [`ops`]: the module's operations, each taking the state as a received
 //!   dependency. This is the seam hermetic unit tests build against.
 //! - [`global`]: the process-global adapter keeping existing call sites
 //!   compiling until per-session state (roadmap R10) lands.
 //! - [`objects`]: the record types — DCs and GDI objects.
-//! - [`text`]: the software renderer's pseudo-glyph raster.
+//! - [`surface`]: the pixel surfaces drawing operations write into.
 //! - [`telemetry`]: developer events for handle lifetimes.
 
 #![allow(unsafe_op_in_unsafe_fn)]
@@ -23,14 +24,16 @@ pub mod global;
 pub mod objects;
 pub mod ops;
 pub mod state;
+pub mod surface;
 pub mod telemetry;
-pub mod text;
 
 pub use global::{
     acquire_window_dc, bit_blt, create_compatible_bitmap, create_compatible_dc, create_font_a,
-    create_font_w, create_pen, create_solid_brush, delete_dc, delete_object, get_logical_font_info,
-    get_stock_object, get_text_extent_point_a, get_text_extent_point32, release_window_dc,
-    select_object, set_bk_mode, set_map_mode, text_out,
+    create_font_w, create_pen, create_solid_brush, delete_dc, delete_object, ensure_window_surface,
+    fill_window_surface, frame_window_surface, get_logical_font_info, get_stock_object,
+    get_text_extent_point_a, get_text_extent_point32, release_window_dc, release_window_surface,
+    select_object, set_bk_mode, set_map_mode, text_on_window_surface, text_out,
+    window_surface_pixels,
 };
 pub use ops::{
     BLACK_BRUSH, BLACK_PEN, DC_BRUSH, DC_PEN, DKGRAY_BRUSH, GRAY_BRUSH, HOLLOW_BRUSH, LTGRAY_BRUSH,

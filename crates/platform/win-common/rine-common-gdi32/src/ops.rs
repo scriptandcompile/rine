@@ -2,10 +2,10 @@ use rine_types::errors::BOOL;
 use rine_types::strings::{LPCSTR, LPCWSTR};
 use rine_types::windows::{Rect, Size};
 
+use crate::fonts::TextRender;
 use crate::objects::{Bitmap, Brush, DcKind, DeviceContext, Font, GdiObject, Pen};
 use crate::state::{GdiState, object_selected_by_any_dc, with_selected_bitmap_mut};
 use crate::telemetry::{notify_bitmap_alloc, notify_bitmap_free};
-use crate::text::{PSEUDO_GLYPH_HEIGHT, PSEUDO_GLYPH_WIDTH, draw_text};
 
 mod constants;
 mod drawing;
@@ -20,7 +20,10 @@ pub use constants::{
 };
 use constants::{is_valid_bk_mode, is_valid_map_mode, stock_object_for_index};
 
-pub use drawing::bit_blt;
+pub use drawing::{
+    bit_blt, ensure_window_surface, fill_window_surface, frame_window_surface,
+    release_window_surface, text_on_window_surface, window_surface_pixels,
+};
 pub use object_ops::{
     LogicalFontInfo, acquire_window_dc, create_compatible_bitmap, create_compatible_dc,
     create_font, create_font_a, create_font_w, create_pen, create_solid_brush, delete_dc,

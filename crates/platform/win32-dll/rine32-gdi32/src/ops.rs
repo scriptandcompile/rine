@@ -469,10 +469,13 @@ pub unsafe extern "stdcall" fn BitBlt(
 /// # Safety
 /// The caller must ensure that `hdc` is a valid device context handle that belongs to this runtime,
 /// and that `text` points to a valid buffer of at least `count` characters.
-/// The function will fail if the buffer is invalid or if the device context does not have a bitmap selected into it.
+/// The function will fail if the buffer is invalid, or if a memory DC has no
+/// bitmap selected into it. A window DC draws into the window's own surface.
 ///
 /// # Returns
 /// Returns `BOOL::TRUE` if the function succeeds, or `BOOL::FALSE` if it fails.
+/// The ink is black glyph coverage from the host face matched to the DC's
+/// selected logical font; the text and background colors are not applied.
 #[rine_dlls::implemented]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
@@ -507,10 +510,13 @@ pub unsafe extern "stdcall" fn TextOutA(
 /// # Safety
 /// The caller must ensure that `hdc` is a valid device context handle that belongs to this runtime,
 /// and that `text` points to a valid buffer of at least `count` characters.
-/// The function will fail if the buffer is invalid or if the device context does not have a bitmap selected into it.
+/// The function will fail if the buffer is invalid, or if a memory DC has no
+/// bitmap selected into it. A window DC draws into the window's own surface.
 ///
 /// # Returns
 /// Returns `BOOL::TRUE` if the function succeeds, or `BOOL::FALSE` if it fails.
+/// The ink is black glyph coverage from the host face matched to the DC's
+/// selected logical font; the text and background colors are not applied.
 #[rine_dlls::implemented]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
@@ -547,9 +553,12 @@ pub unsafe extern "stdcall" fn TextOutW(
 /// `hdc` must refer to a valid device context handle created by this runtime.
 ///
 /// # Notes
-/// This is a partial implementation that uses fixed pseudo-font metrics from the software renderer.
-/// It does not currently honor selected font data, kerning, or map-mode dependent scaling.
-#[rine_dlls::stubbed]
+/// Missing implementation features:
+/// - Metrics come from the host face matched to the logical font request;
+///   Windows GDI's exact font mapper and `ENUMLOGFONT` rounding are not reproduced.
+/// - Map-mode scaling, escapement rotation, and overline strikethrough
+///   adjustments are not applied.
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "stdcall" fn GetTextExtentPointA(

@@ -29,8 +29,38 @@ pub unsafe fn create_compatible_dc(hdc: usize) -> usize {
     with_gdi_state(|state| ops::create_compatible_dc(state, hdc))
 }
 
-pub fn acquire_window_dc(hwnd: usize) -> usize {
-    with_gdi_state(|state| ops::acquire_window_dc(state, hwnd))
+pub fn acquire_window_dc(hwnd: usize, width: i32, height: i32) -> usize {
+    with_gdi_state(|state| ops::acquire_window_dc(state, hwnd, width, height))
+}
+
+pub fn ensure_window_surface(hwnd: usize, width: i32, height: i32) -> bool {
+    with_gdi_state(|state| ops::ensure_window_surface(state, hwnd, width, height))
+}
+
+pub fn release_window_surface(hwnd: usize) {
+    with_gdi_state(|state| ops::release_window_surface(state, hwnd))
+}
+
+pub fn window_surface_pixels(hwnd: usize) -> Option<(u32, u32, Vec<u32>)> {
+    with_gdi_state(|state| ops::window_surface_pixels(state, hwnd))
+}
+
+pub fn fill_window_surface(hwnd: usize, rect: &Rect, color: u32) -> bool {
+    with_gdi_state(|state| ops::fill_window_surface(state, hwnd, rect, color))
+}
+
+pub fn frame_window_surface(hwnd: usize, rect: &Rect, color: u32) -> bool {
+    with_gdi_state(|state| ops::frame_window_surface(state, hwnd, rect, color))
+}
+
+pub fn text_on_window_surface(
+    hwnd: usize,
+    x: i32,
+    y: i32,
+    text: &str,
+    render: &crate::fonts::TextRender,
+) -> bool {
+    with_gdi_state(|state| ops::text_on_window_surface(state, hwnd, x, y, text, render))
 }
 
 pub fn release_window_dc(hdc: usize, hwnd: usize) -> bool {

@@ -1,12 +1,34 @@
 // Test that a window DC from GetDC is a first-class member of the one GDI
 // DC table: SelectObject accepts objects into it and reports the previously
 // selected object, and GetTextExtentPoint32W reports metrics that follow the
-// selected CreateFontW parameters.
+// selected CreateFontW parameters. The paint session then shows a guest's
+// text drawing for real: inside WM_PAINT the window runs BeginPaint,
+// GetTextExtentPoint32A, TextOutA and EndPaint on its own surface.
 
 #include <windows.h>
 #include "rine_test.h"
 
+static char kPaintText[] = "Hello";
+static int paint_extents_ok;
+static int paint_draw_ok;
+static int paint_session_ok;
+
 LRESULT CALLBACK TestWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC paint = BeginPaint(hwnd, &ps);
+        if (paint) {
+            SIZE extent;
+            // The extent and the glyphs must come from one renderer: measure
+            // first, then ink the same text into the window's surface.
+            paint_extents_ok = GetTextExtentPoint32A(paint, kPaintText, 5, &extent) &&
+                               extent.cx > 0 && extent.cy > 0;
+            paint_draw_ok = TextOutA(paint, 10, 10, kPaintText, 5);
+            paint_session_ok = EndPaint(hwnd, &ps);
+        }
+        return 0;
+    }
+
     return DefWindowProc(hwnd, msg, wParam, lParam);
 }
 
@@ -120,6 +142,35 @@ int main(void) {
         return 1;
     }
     puts("PASS: GetTextExtentPoint32W(released DC) fails");
+
+    // Ask for a repaint and pump the message that follows, so the paint
+    // session runs inside WM_PAINT the way a guest's does there.
+    UpdateWindow(hwnd);
+    MSG message;
+    while (!paint_session_ok && PeekMessageA(&message, NULL, 0, 0, PM_REMOVE)) {
+        if (message.message == WM_QUIT) {
+            break;
+        }
+        DispatchMessageA(&message);
+    }
+
+    if (!paint_session_ok) {
+        puts("FAIL: WM_PAINT never ended its paint session");
+        return 1;
+    }
+    puts("PASS: EndPaint closed the WM_PAINT session");
+
+    if (!paint_extents_ok) {
+        puts("FAIL: GetTextExtentPoint32A(paint DC) must measure the drawn text");
+        return 1;
+    }
+    puts("PASS: GetTextExtentPoint32A(paint DC) measures the drawn text");
+
+    if (!paint_draw_ok) {
+        puts("FAIL: TextOutA(paint DC)");
+        return 1;
+    }
+    puts("PASS: TextOutA(paint DC) drew on the window surface");
 
     if (!DestroyWindow(hwnd)) {
         puts("FAIL: DestroyWindow");

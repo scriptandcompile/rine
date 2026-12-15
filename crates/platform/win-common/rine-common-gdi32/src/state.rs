@@ -1,5 +1,6 @@
 //! Device-context state — the one table every device context and GDI object
-//! lives in, plus the one allocator that hands out their handles.
+//! lives in, plus the one allocator that hands out their handles, plus the
+//! surfaces window device contexts draw into.
 //!
 //! This is the state half of the Device Context module. Operations take it
 //! as a received dependency (see [`crate::ops`]); the process-global
@@ -17,14 +18,31 @@
 //!
 //! user32 used to run a second counter for window DCs from 0x20000; that
 //! counter is gone — `GetDC`/`BeginPaint` now allocate through this one.
+//!
+//! # Window surfaces
+//!
+//! A window DC — the one `GetDC`, `GetWindowDC`, and `BeginPaint` hand out —
+//! owns a real [`Surface`], sized from the window's client rectangle at
+//! acquire time. The surface belongs to the *window*, not the DC record:
+//! every DC acquired for a window (paint sessions included) draws into the
+//! same surface, which lives until the window is destroyed. `TextOut` inks
+//! glyph coverage into it and the present path composites it onto the
+//! screen; this is what makes a guest's `BeginPaint → TextOut → EndPaint`
+//! visible.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use crate::objects::{Bitmap, DeviceContext, GdiObject};
+use crate::surface::Surface;
 
 /// Base of the single GDI/device-context handle space.
 pub const GDI_HANDLE_BASE: usize = 0x10000;
+
+/// The background a fresh window-DC surface starts on: the opaque white
+/// (`COLOR_WINDOW` system color) that the native path clears the client
+/// area to.
+pub const COLOR_WINDOW: u32 = 0xFFFF_FFFF;
 
 /// The state of the Device Context module: the DC table, the GDI object
 /// table, and the one allocator feeding both.
@@ -36,6 +54,9 @@ pub struct GdiState {
     pub(crate) dcs: HashMap<usize, DeviceContext>,
     pub(crate) objects: HashMap<usize, GdiObject>,
     pub(crate) stock_objects: HashMap<i32, usize>,
+    /// The surface every window device context draws into, keyed by the raw
+    /// window handle from the window registry (issue #3).
+    pub(crate) window_surfaces: HashMap<usize, Surface>,
     next_handle: usize,
 }
 
@@ -45,6 +66,7 @@ impl Default for GdiState {
             dcs: HashMap::new(),
             objects: HashMap::new(),
             stock_objects: HashMap::new(),
+            window_surfaces: HashMap::new(),
             next_handle: GDI_HANDLE_BASE,
         }
     }
@@ -56,6 +78,49 @@ impl GdiState {
         let handle = self.next_handle;
         self.next_handle = self.next_handle.saturating_add(1);
         handle
+    }
+
+    /// Ensures the window `hwnd` has a surface sized from its client
+    /// rectangle (`width`/`height` come from user32, which owns the window's
+    /// geometry). A resize at acquire time replaces the surface: content is
+    /// not preserved across a client-area resize, matching this runtime's
+    /// coalesced whole-window repaint.
+    ///
+    /// Returns `false` when the dimensions are not usable for a surface.
+    pub(crate) fn ensure_window_surface(&mut self, hwnd: usize, width: i32, height: i32) -> bool {
+        let (Ok(width), Ok(height)) = (usize::try_from(width), usize::try_from(height)) else {
+            return false;
+        };
+        if let Some(surface) = self.window_surfaces.get(&hwnd)
+            && surface.width() == width
+            && surface.height() == height
+        {
+            return true;
+        }
+
+        let Some(mut surface) = Surface::new(
+            width.try_into().unwrap_or(i32::MAX),
+            height.try_into().unwrap_or(i32::MAX),
+        ) else {
+            return false;
+        };
+        // The client area a window DC starts on is painted with the
+        // `COLOR_WINDOW` background, the opaque white the native path
+        // clears to.
+        surface.fill(COLOR_WINDOW);
+        self.window_surfaces.insert(hwnd, surface);
+        true
+    }
+
+    /// The surface a window's device contexts draw into, once
+    /// [`Self::ensure_window_surface`] has run for the window.
+    pub fn window_surface(&self, hwnd: usize) -> Option<&Surface> {
+        self.window_surfaces.get(&hwnd)
+    }
+
+    /// Discards the window's surface when its window is destroyed.
+    pub fn release_window_surface(&mut self, hwnd: usize) {
+        self.window_surfaces.remove(&hwnd);
     }
 }
 

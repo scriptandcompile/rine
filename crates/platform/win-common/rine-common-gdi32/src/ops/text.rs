@@ -1,29 +1,73 @@
 use super::*;
 
-/// Draws the specified text string at the given coordinates in the device context identified by `hdc`.
+/// The Device Context module's text drawing: `TextOut` inks the selected
+/// font's glyph coverage into the DC's drawing target — the window's own
+/// surface for a window DC, the selected bitmap for a memory DC.
+///
 /// # Arguments
-/// * `hdc`: A handle to the device context in which to draw the text. This DC must have a bitmap selected into it.
+/// * `hdc`: A handle to the device context in which to draw the text. A
+///   window DC draws its window's surface; a memory DC requires a bitmap
+///   selected into it.
 /// * `x`: The x-coordinate of the reference point for the text. The interpretation of this coordinate depends on the current mapping mode of the DC.
 /// * `y`: The y-coordinate of the reference point for the text. The interpretation of this coordinate depends on the current mapping mode of the DC.
 /// * `text`: The text string to be drawn.
 ///
-/// # Safety
-/// The caller must ensure that `hdc` is a valid device context handle that belongs to this runtime and has a bitmap selected into it.
-/// The caller is responsible for ensuring that the coordinates and text are appropriate for the current mapping mode and selected bitmap
-/// to avoid unexpected results.
-///
 /// # Returns
-/// Returns `BOOL::TRUE` if the text was successfully drawn,
-/// or `BOOL::FALSE` if the `hdc` was invalid or if no bitmap was selected into the DC.
+/// Returns `BOOL::TRUE` when the renderer resolved a face and the glyph
+/// coverage was handed to the DC's drawing surface, or `BOOL::FALSE` when
+/// `hdc` is not a device context, a memory DC has no bitmap selected, or the
+/// host has no face matching the selected font — there is nothing inked to
+/// report, so the call fails rather than claiming an empty success.
 pub fn text_out(state: &mut GdiState, hdc: usize, x: i32, y: i32, text: &str) -> BOOL {
-    if with_selected_bitmap_mut(state, hdc, |bitmap| draw_text(bitmap, x, y, text)).is_none() {
+    let Some(dc) = state.dcs.get(&hdc) else {
         return BOOL::FALSE;
-    }
+    };
+    // DcKind is Copy: the kind decides before `state` is borrowed mutably.
+    let kind = dc.kind;
+    let render = selected_text_render(state, hdc);
 
-    BOOL::TRUE
+    match kind {
+        DcKind::Memory => {
+            // A memory DC without a bitmap selected cannot be drawn into:
+            // Windows reports the call as failing.
+            if with_selected_bitmap_mut(state, hdc, |bitmap| {
+                drawing::draw_glyphs_on(bitmap, x, y, text, &render)
+            }) != Some(true)
+            {
+                return BOOL::FALSE;
+            }
+            BOOL::TRUE
+        }
+        DcKind::Window { hwnd } => {
+            let Some(surface) = state.window_surfaces.get_mut(&hwnd) else {
+                return BOOL::FALSE;
+            };
+            if !drawing::draw_glyphs_on(surface, x, y, text, &render) {
+                return BOOL::FALSE;
+            }
+            BOOL::TRUE
+        }
+    }
 }
 
-/// Computes the text extent using the software renderer's fixed pseudo-font metrics.
+/// The renderer parameters for the logical font selected into `hdc`, or the
+/// default UI renderer when no font is selected (the font mapper's default
+/// on Windows).
+fn selected_text_render(state: &GdiState, hdc: usize) -> TextRender {
+    state
+        .dcs
+        .get(&hdc)
+        .and_then(|dc| dc.selected_font)
+        .and_then(|handle| match state.objects.get(&handle) {
+            Some(GdiObject::Font(font)) => Some(TextRender::from_gdi_font(font)),
+            _ => None,
+        })
+        .unwrap_or_else(TextRender::default_ui)
+}
+
+/// Computes the text extent using the same font renderer [`text_out`]
+/// inks glyph coverage with: the extents and the rendered glyphs come from
+/// one renderer.
 ///
 /// # Arguments
 /// * `hdc`: A handle to the device context used for text measurement.
@@ -32,20 +76,15 @@ pub fn text_out(state: &mut GdiState, hdc: usize, x: i32, y: i32, text: &str) ->
 /// # Returns
 /// The measured extent when `hdc` names a device context in the one table,
 /// or `None` when the handle is unknown.
-///
-/// # Notes
-/// This is the pseudo-glyph measurement behind `GetTextExtentPointA`. See
-/// [`get_text_extent_point32`] for the measurement that honors the selected font.
 pub fn get_text_extent_point(state: &GdiState, hdc: usize, text: &str) -> Option<Size> {
     if !state.dcs.contains_key(&hdc) {
         return None;
     }
 
-    let glyph_count = text.chars().count() as i32;
-    Some(Size {
-        cx: glyph_count.saturating_mul(PSEUDO_GLYPH_WIDTH),
-        cy: PSEUDO_GLYPH_HEIGHT,
-    })
+    Some(crate::fonts::measure_text(
+        &selected_text_render(state, hdc),
+        text,
+    ))
 }
 
 /// Writes a `Size` into guest memory from an extent measurement.
@@ -91,17 +130,17 @@ pub unsafe fn get_text_extent_point_a(
 /// Metrics come from the host face matched to the logical font request:
 /// `cy` tracks the requested character height, `cx` sums advance widths.
 /// Map-mode scaling, escapement rotation, and Windows GDI's exact font
-/// mapper are not honored.
+/// mapper are not honored. This is the same renderer [`text_out`] inks
+/// with: the inked glyphs sit inside the reported extent.
 pub fn get_text_extent_point32(state: &GdiState, hdc: usize, text: &str) -> Option<Size> {
-    let dc = state.dcs.get(&hdc)?;
-    let font = dc
-        .selected_font
-        .and_then(|handle| match state.objects.get(&handle) {
-            Some(GdiObject::Font(font)) => Some(font),
-            _ => None,
-        });
+    if !state.dcs.contains_key(&hdc) {
+        return None;
+    }
 
-    Some(crate::fonts::measure_text(font, text))
+    Some(crate::fonts::measure_text(
+        &selected_text_render(state, hdc),
+        text,
+    ))
 }
 
 /// Writes the selected-font extent of `text` into a `Size` in guest memory.
@@ -140,7 +179,7 @@ mod tests {
     fn get_text_extent_point32_grows_with_selected_font_height() {
         let mut state = GdiState::default();
         unsafe {
-            let dc = acquire_window_dc(&mut state, 0x111);
+            let dc = acquire_window_dc(&mut state, 0x111, 60, 40);
             let small = create_font(&mut state, -12, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, None);
             let large = create_font(&mut state, -36, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, None);
             select_object(&mut state, dc, small);
@@ -174,13 +213,6 @@ mod tests {
                 large_extent.cx <= small_extent.cx * 4,
                 "{large_extent:?} should scale proportionally from {small_extent:?}"
             );
-            // The fixed pseudo-glyph constants (8x12 per char) never appear
-            // once a real font is selected.
-            assert!(
-                (15..=50).contains(&small_extent.cx),
-                "width of 'Hello' at 12px: {}",
-                small_extent.cx
-            );
         }
     }
 
@@ -206,7 +238,7 @@ mod tests {
     fn write_text_extent_point32_writes_measured_size_into_the_out_param() {
         let mut state = GdiState::default();
         unsafe {
-            let dc = acquire_window_dc(&mut state, 0x222);
+            let dc = acquire_window_dc(&mut state, 0x222, 60, 40);
             let font = create_font(&mut state, -20, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, None);
             select_object(&mut state, dc, font);
 
@@ -224,7 +256,7 @@ mod tests {
     fn write_text_extent_point32_rejects_invalid_inputs() {
         let mut state = GdiState::default();
         unsafe {
-            let dc = acquire_window_dc(&mut state, 0x333);
+            let dc = acquire_window_dc(&mut state, 0x333, 60, 40);
             let mut size = Size::default();
 
             assert_eq!(
@@ -239,17 +271,22 @@ mod tests {
     }
 
     #[test]
-    fn get_text_extent_point_a_reports_expected_dimensions() {
+    fn get_text_extent_point_a_uses_the_selected_font_renderer() {
+        // The fixed 8x12 pseudo-glyph constants are gone: the A variant
+        // measures with the selected font, exactly like the 32 variant.
         let mut state = GdiState::default();
         unsafe {
             let dc = create_compatible_dc(&mut state, 0);
-            let mut size = Size::default();
+            let font = create_font(&mut state, -20, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, None);
+            select_object(&mut state, dc, font);
 
+            let mut size = Size::default();
             let result = get_text_extent_point_a(&state, dc, "Hello", &mut size as *mut Size);
 
             assert_eq!(result, BOOL::TRUE);
-            assert_eq!(size.cx, 5 * PSEUDO_GLYPH_WIDTH);
-            assert_eq!(size.cy, PSEUDO_GLYPH_HEIGHT);
+            let measured = get_text_extent_point32(&state, dc, "Hello").expect("measurable");
+            assert_eq!(size.cx, measured.cx);
+            assert_eq!(size.cy, measured.cy);
             assert_eq!(delete_dc(&mut state, dc), BOOL::TRUE);
         }
     }
@@ -271,5 +308,103 @@ mod tests {
             );
             assert_eq!(delete_dc(&mut state, dc), BOOL::TRUE);
         }
+    }
+
+    #[test]
+    fn text_out_inks_glyphs_into_the_window_surface_inside_the_extent() {
+        // The issue #3 seam, unit-tested per the issue: a fresh state, a
+        // window DC, a selected font, TextOut — and ink pixels appear in
+        // the glyph region of the window-DC surface. No winit, no display
+        // server.
+        let mut state = GdiState::default();
+        unsafe {
+            let dc = acquire_window_dc(&mut state, 0x1234, 80, 40);
+            let font = create_font(&mut state, -16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, None);
+            select_object(&mut state, dc, font);
+
+            let text = "Ink";
+            assert_eq!(text_out(&mut state, dc, 5, 5, text), BOOL::TRUE);
+
+            let extent = get_text_extent_point32(&state, dc, text).expect("measurable");
+            let surface = state
+                .window_surface(0x1234)
+                .expect("window DC acquire created its surface");
+
+            // A fresh window-DC surface is COLOR_WINDOW white; the guest's
+            // text puts real ink down.
+            let white = 0xFFFF_FFFFu32;
+            let mut inked: Vec<(i32, i32)> = Vec::new();
+            for y in 0..surface.height() as i32 {
+                for x in 0..surface.width() as i32 {
+                    if surface.pixels()[(y as usize) * surface.width() + (x as usize)] != white {
+                        inked.push((x, y));
+                    }
+                }
+            }
+            assert!(!inked.is_empty(), "TextOut inked no pixels");
+
+            let min_x = inked.iter().map(|(x, _)| *x).min().unwrap();
+            let max_x = inked.iter().map(|(x, _)| *x).max().unwrap();
+            let min_y = inked.iter().map(|(_, y)| *y).min().unwrap();
+            let max_y = inked.iter().map(|(_, y)| *y).max().unwrap();
+
+            // Extent and glyphs come from one renderer: the inked glyph
+            // region sits inside the extent reported for the same string,
+            // anchored at the reference point given to TextOut.
+            assert!(
+                (5..=5 + extent.cx).contains(&min_x),
+                "ink starts at {min_x}"
+            );
+            assert!(
+                (5..=5 + extent.cx + 1).contains(&max_x),
+                "ink ends at {max_x}, extent cx {}",
+                extent.cx
+            );
+            assert!((5..=5 + extent.cy).contains(&min_y), "ink top at {min_y}");
+            assert!(
+                (5..=5 + extent.cy + 1).contains(&max_y),
+                "ink bottom at {max_y}, extent cy {}",
+                extent.cy
+            );
+
+            assert_eq!(release_window_dc(&mut state, dc, 0x1234), true);
+            // The window's surface outlives its DCs: it survives the
+            // release and belongs to the window until it is destroyed.
+            assert!(state.window_surface(0x1234).is_some());
+            state.release_window_surface(0x1234);
+            assert!(state.window_surface(0x1234).is_none());
+        }
+    }
+
+    #[test]
+    fn text_out_inks_the_bitmap_selected_into_a_memory_dc() {
+        let mut state = GdiState::default();
+        unsafe {
+            let dc = create_compatible_dc(&mut state, 0);
+            let bitmap = create_compatible_bitmap(&mut state, dc, 8, 8);
+            select_object(&mut state, dc, bitmap);
+            assert_eq!(text_out(&mut state, dc, 0, 0, "x"), BOOL::TRUE);
+
+            let GdiObject::Bitmap(bitmap) = state.objects.get(&bitmap).expect("bitmap exists")
+            else {
+                panic!("selected object is a bitmap");
+            };
+            assert!(
+                bitmap.pixels.iter().any(|&p| p != 0),
+                "TextOut inked the selected bitmap"
+            );
+        }
+    }
+
+    #[test]
+    fn text_out_rejects_unknown_dcs_and_windows_without_surfaces() {
+        let mut state = GdiState::default();
+        assert_eq!(text_out(&mut state, 0xDEADBEEF, 0, 0, "x"), BOOL::FALSE);
+
+        // A window whose client area was unusable never got a surface; its
+        // DC measures but cannot ink.
+        let dc = acquire_window_dc(&mut state, 0x42, 0, 0);
+        assert_eq!(text_out(&mut state, dc, 0, 0, "x"), BOOL::FALSE);
+        assert!(get_text_extent_point32(&state, dc, "x").is_some());
     }
 }

@@ -1,5 +1,164 @@
 use super::*;
 
+use crate::fonts::{TextRender, rasterize_text};
+use crate::surface::PixelSurface;
+
+/// Inks the glyph coverage laid out by the module's one text renderer
+/// ([`rasterize_text`]) onto a drawing target: a [`Surface`] for the
+/// window-DC path, a [`Bitmap`] for the memory-DC path. The reference
+/// point (`x`, `y`) is the top-left of the first character. Returns `false`
+/// when the renderer had no face to ink, so the caller can report the failure
+/// instead of an empty success.
+pub(crate) fn draw_glyphs_on<S: PixelSurface + ?Sized>(
+    target: &mut S,
+    x: i32,
+    y: i32,
+    text: &str,
+    render: &TextRender,
+) -> bool {
+    let Some(glyphs) = rasterize_text(render, x, y, text) else {
+        return false;
+    };
+    for glyph in glyphs {
+        for row in 0..glyph.height {
+            let py = glyph.y + row as i32;
+            for col in 0..glyph.width {
+                let coverage = glyph.coverage[row * glyph.width + col] as u32;
+                if coverage == 0 {
+                    continue;
+                }
+                let px = glyph.x + col as i32;
+                let Some(index) = target.surface_index(px, py) else {
+                    continue;
+                };
+
+                // `TextOut` inks premultiplied black at the glyph's
+                // coverage, alpha-composited over what the target holds.
+                let dest = target.surface_pixels()[index];
+                let dest_alpha = dest >> 24;
+                let alpha = coverage + dest_alpha * (255 - coverage) / 255;
+                let fade = 255 - coverage;
+                let red = ((dest >> 16) & 0xFF) * fade / 255;
+                let green = ((dest >> 8) & 0xFF) * fade / 255;
+                let blue = (dest & 0xFF) * fade / 255;
+                target.surface_pixels()[index] = (alpha << 24) | (red << 16) | (green << 8) | blue;
+            }
+        }
+    }
+    true
+}
+
+/// Fills the rectangle with `color`, clipped to the target.
+pub(crate) fn fill_rect<S: PixelSurface + ?Sized>(
+    target: &mut S,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    color: u32,
+) {
+    for y in top..bottom {
+        for x in left..right {
+            let Some(index) = target.surface_index(x, y) else {
+                continue;
+            };
+            target.surface_pixels()[index] = color;
+        }
+    }
+}
+
+/// Draws the one-pixel border of the rectangle with `color`.
+pub(crate) fn frame_rect<S: PixelSurface + ?Sized>(
+    target: &mut S,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    color: u32,
+) {
+    if right - left <= 0 || bottom - top <= 0 {
+        return;
+    }
+    for x in left..right {
+        for y in top..bottom {
+            let edge = x == left || x == right - 1 || y == top || y == bottom - 1;
+            if !edge {
+                continue;
+            }
+            let Some(index) = target.surface_index(x, y) else {
+                continue;
+            };
+            target.surface_pixels()[index] = color;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The window-surface half of the drawing interface.
+//
+// The composition path (`rine-common-user32`) draws control chrome through
+// these operations, into the same [`Surface`] the window's device contexts
+// draw into — so a guest's `TextOut` and the chrome of its controls land on
+// one surface, and the present path has a single thing to composite.
+// ---------------------------------------------------------------------------
+
+/// Makes sure the window has a client-area surface of `width` x `height`
+/// (the caller — user32 — owns the window geometry). Returns `false` when
+/// the dimensions cannot name a surface.
+pub fn ensure_window_surface(state: &mut GdiState, hwnd: usize, width: i32, height: i32) -> bool {
+    state.ensure_window_surface(hwnd, width, height)
+}
+
+/// Discards the window's surface; called when the window is destroyed.
+pub fn release_window_surface(state: &mut GdiState, hwnd: usize) {
+    state.release_window_surface(hwnd);
+}
+
+/// The pixels of the window's surface as (width, height, ARGB32), for the
+/// present path to composite.
+pub fn window_surface_pixels(state: &GdiState, hwnd: usize) -> Option<(u32, u32, Vec<u32>)> {
+    let surface = state.window_surface(hwnd)?;
+    Some((
+        surface.width() as u32,
+        surface.height() as u32,
+        surface.pixels().to_vec(),
+    ))
+}
+
+/// Fills the window's surface inside `rect` with `color`.
+pub fn fill_window_surface(state: &mut GdiState, hwnd: usize, rect: &Rect, color: u32) -> bool {
+    let Some(surface) = state.window_surfaces.get_mut(&hwnd) else {
+        return false;
+    };
+    fill_rect(surface, rect.left, rect.top, rect.right, rect.bottom, color);
+    true
+}
+
+/// Draws the one-pixel border of `rect` on the window's surface.
+pub fn frame_window_surface(state: &mut GdiState, hwnd: usize, rect: &Rect, color: u32) -> bool {
+    let Some(surface) = state.window_surfaces.get_mut(&hwnd) else {
+        return false;
+    };
+    frame_rect(surface, rect.left, rect.top, rect.right, rect.bottom, color);
+    true
+}
+
+/// Inks `text` at (`x`, `y`) on the window's surface with the renderer the
+/// composition path resolved from the control's `WM_GETFONT` font.
+pub fn text_on_window_surface(
+    state: &mut GdiState,
+    hwnd: usize,
+    x: i32,
+    y: i32,
+    text: &str,
+    render: &TextRender,
+) -> bool {
+    let Some(surface) = state.window_surfaces.get_mut(&hwnd) else {
+        return false;
+    };
+    draw_glyphs_on(surface, x, y, text, render)
+}
+
 /// Performs a bit-block transfer of the color data corresponding to a rectangle of pixels from the specified
 /// source device context into a destination device context.
 ///

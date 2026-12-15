@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-09T07:39:51.526227+00:00",
+  "generatedAt": "2026-12-15T01:22:05.866785+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -378,12 +378,12 @@
         {
           "name": "GetTextExtentPointA",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "ops::GetTextExtentPointA",
             "source": "gdi32 - ops.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "ops::GetTextExtentPointA",
             "source": "gdi32 - ops.rs"
           }
@@ -4091,14 +4091,14 @@
     "functions": 310,
     "x64": {
       "implemented": 107,
-      "partial": 166,
-      "stubbed": 37,
+      "partial": 167,
+      "stubbed": 36,
       "unimplemented": 0
     },
     "x86": {
       "implemented": 107,
-      "partial": 166,
-      "stubbed": 37,
+      "partial": 167,
+      "stubbed": 36,
       "unimplemented": 0
     }
   }
