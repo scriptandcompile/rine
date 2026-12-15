@@ -9,8 +9,8 @@
 
 use rine_common_gdi32::fonts::TextRender;
 use rine_common_gdi32::{
-    ensure_window_surface, fill_window_surface, frame_window_surface, get_logical_font_info,
-    text_on_window_surface, window_surface_pixels,
+    blit_window_surface, ensure_window_surface, fill_window_surface, frame_window_surface,
+    get_logical_font_info, text_on_window_surface, window_surface_pixels,
 };
 use rine_types::windows::window_message;
 use rine_types::windows::{HWND, Rect, WINDOW_MANAGER, WindowState};
@@ -46,6 +46,17 @@ pub(crate) fn compose_top_level_frame(hwnd: HWND) -> Option<ComposedFrame> {
         if !child.visible {
             continue;
         }
+
+        // A child whose window owns a surface — a device context was acquired
+        // for it, and the guest drew (a `BitBlt`, say) into it — contributes
+        // its own pixels to the frame at its child rectangle before its
+        // built-in control chrome is drawn (issue #4).
+        blit_window_surface(
+            child.hwnd.as_raw(),
+            hwnd.as_raw(),
+            child.rect.left,
+            child.rect.top,
+        );
 
         draw_control(hwnd.as_raw(), &child);
     }
@@ -128,5 +139,122 @@ fn control_text_render(hwnd: HWND) -> TextRender {
         height: info.height.abs(),
         weight: info.weight,
         italic: info.italic,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rine_types::errors::BOOL;
+    use rine_types::windows::window_style;
+    use std::sync::{LazyLock, Mutex};
+
+    static TEST_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    fn top_level_state() -> WindowState {
+        WindowState {
+            hwnd: HWND::NULL,
+            class_name: "test-top".to_owned(),
+            title: "Top".to_owned(),
+            style: 0,
+            ex_style: 0,
+            rect: Rect { left: 0, top: 0, right: 50, bottom: 30 },
+            client_rect: Rect { left: 0, top: 0, right: 40, bottom: 20 },
+            parent: HWND::NULL,
+            visible: true,
+            enabled: true,
+            wnd_proc: 0,
+            user_data: 0,
+            menu: None,
+            system_menu: None,
+        }
+    }
+
+    fn child_state(parent: HWND) -> WindowState {
+        WindowState {
+            hwnd: HWND::NULL,
+            class_name: "test-child".to_owned(),
+            title: "".to_owned(),
+            style: window_style::WS_CHILD,
+            ex_style: 0,
+            rect: Rect { left: 10, top: 5, right: 26, bottom: 17 },
+            client_rect: Rect { left: 0, top: 0, right: 16, bottom: 12 },
+            parent,
+            visible: true,
+            enabled: true,
+            wnd_proc: 0,
+            user_data: 0,
+            menu: None,
+            system_menu: None,
+        }
+    }
+
+    #[test]
+    fn a_blit_onto_the_child_window_dc_shows_up_in_the_composed_frame() {
+        // Issue #4 seam: a guest draws an off-screen buffer and blits it
+        // through a child window's DC — the pixels land on the child's own
+        // surface, and the present composition shows them inside the
+        // top-level frame.
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let top_level = WINDOW_MANAGER.create_window(top_level_state());
+        let child = WINDOW_MANAGER.create_window(child_state(top_level));
+
+        unsafe {
+            // Off-screen buffer: a memory DC with a selected bitmap, inked by
+            // the WHITENESS fill (its destination resolves to the bitmap).
+            let mem = rine_common_gdi32::create_compatible_dc(0);
+            let bitmap = rine_common_gdi32::create_compatible_bitmap(mem, 16, 12);
+            assert_ne!(
+                rine_common_gdi32::select_object(mem, bitmap),
+                0,
+                "the bitmap selects into the memory DC"
+            );
+            let buffer_rect = Rect { left: 0, top: 0, right: 16, bottom: 12 };
+            assert_eq!(
+                rine_common_gdi32::bit_blt(mem, buffer_rect, mem, buffer_rect, rine_common_gdi32::ops::WHITENESS),
+                BOOL::TRUE,
+                "WHITENESS fills the memory DC's bitmap"
+            );
+
+            // The blit onto the child window's DC: SRCINVERT of a white
+            // buffer onto the child's COLOR_WINDOW white lands black.
+            let child_hwnd = child.as_raw();
+            let child_dc = rine_common_gdi32::acquire_window_dc(child_hwnd, 16, 12);
+            assert_eq!(
+                rine_common_gdi32::bit_blt(child_dc, buffer_rect, mem, buffer_rect, rine_common_gdi32::ops::SRCINVERT),
+                BOOL::TRUE
+            );
+
+            let (width, height, pixels) =
+                window_surface_pixels(child_hwnd).expect("child DC created its surface");
+            assert_eq!((width, height), (16, 12), "the child surface bounds");
+            assert!(
+                pixels.iter().all(|&p| p == 0xFF00_0000),
+                "the blit missed the child's own surface"
+            );
+
+            // The composed top-level frame shows the child's blit inside the
+            // child rect and the untouched background outside it.
+            let frame = compose_top_level_frame(top_level).expect("top-level composes");
+            let inside_child = frame.pixels_argb[(frame.width * 10 + 12) as usize];
+            assert_eq!(
+                inside_child, 0xFF00_0000,
+                "the child's blit did not reach the composed frame"
+            );
+            let top_level_background = frame.pixels_argb[(frame.width * 1) as usize];
+            assert_eq!(
+                top_level_background, 0xFFFF_FFFF,
+                "the top-level's own background changed"
+            );
+
+            assert_eq!(
+                rine_common_gdi32::delete_dc(mem),
+                BOOL::TRUE,
+                "the memory DC deletes"
+            );
+        }
+
+        WINDOW_MANAGER.destroy_window(child);
+        WINDOW_MANAGER.destroy_window(top_level);
     }
 }

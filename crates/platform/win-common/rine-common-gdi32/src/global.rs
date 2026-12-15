@@ -63,6 +63,10 @@ pub fn text_on_window_surface(
     with_gdi_state(|state| ops::text_on_window_surface(state, hwnd, x, y, text, render))
 }
 
+pub fn blit_window_surface(src_hwnd: usize, dst_hwnd: usize, left: i32, top: i32) -> bool {
+    with_gdi_state(|state| ops::blit_window_surface(state, src_hwnd, dst_hwnd, left, top))
+}
+
 pub fn release_window_dc(hdc: usize, hwnd: usize) -> bool {
     with_gdi_state(|state| ops::release_window_dc(state, hdc, hwnd))
 }

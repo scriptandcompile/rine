@@ -14,14 +14,17 @@ mod text;
 
 pub(crate) use constants::bitmap_bytes;
 pub use constants::{
-    BLACK_BRUSH, BLACK_PEN, DC_BRUSH, DC_PEN, DKGRAY_BRUSH, GRAY_BRUSH, HOLLOW_BRUSH, LTGRAY_BRUSH,
+    BLACKNESS, BLACKNESS_W32API, BLACK_BRUSH, BLACK_PEN, DC_BRUSH, DC_PEN, DKGRAY_BRUSH,
+    DSTINVERT, GRAY_BRUSH, HOLLOW_BRUSH, LTGRAY_BRUSH, MERGECOPY, MERGEPAINT, MERGEPAINT_W32API,
     MM_ANISOTROPIC, MM_HIENGLISH, MM_HIMETRIC, MM_ISOTROPIC, MM_LOENGLISH, MM_LOMETRIC, MM_TEXT,
-    MM_TWIPS, NULL_BRUSH, NULL_PEN, OPAQUE, SRCCOPY, TRANSPARENT, WHITE_BRUSH, WHITE_PEN,
+    MM_TWIPS, NOTSRCCOPY, NOTSRCERASE, NULL_BRUSH, NULL_PEN, OPAQUE, PATCOPY, PATINVERT, PATPAINT,
+    SRCAND, SRCERASE, SRCERASE_W32API, SRCINVERT, SRCCOPY, SRCCOPY_W32API, SRCPAINT, TRANSPARENT,
+    WHITENESS, WHITE_BRUSH, WHITE_PEN,
 };
 use constants::{is_valid_bk_mode, is_valid_map_mode, stock_object_for_index};
 
 pub use drawing::{
-    bit_blt, ensure_window_surface, fill_window_surface, frame_window_surface,
+    bit_blt, blit_window_surface, ensure_window_surface, fill_window_surface, frame_window_surface,
     release_window_surface, text_on_window_surface, window_surface_pixels,
 };
 pub use object_ops::{

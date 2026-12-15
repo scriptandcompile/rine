@@ -387,6 +387,12 @@ pub unsafe extern "stdcall" fn DeleteObject(object: usize) -> BOOL {
 /// Performs a bit-block transfer of the color data corresponding to a rectangle of pixels from the specified
 /// source device context into a destination device context.
 ///
+/// Each side resolves through its DC kind: a memory DC gives or takes its
+/// selected bitmap, and a window DC gives or takes the surface its window
+/// owns. The classic double-buffering pattern (draw into a memory DC's
+/// bitmap, then `BitBlt` it onto the window's surface) lands on the surface
+/// the present path composites.
+///
 /// # Arguments
 /// * `hdc_dest`: A handle to the destination DC.
 /// * `x_dest`: The x-coordinate, in logical units, of the upper-left corner of the destination rectangle.
@@ -401,18 +407,17 @@ pub unsafe extern "stdcall" fn DeleteObject(object: usize) -> BOOL {
 ///   - `SRCPAINT`: Combines the colors of the source and destination rectangles by using the Boolean OR operator.
 ///   - `SRCAND`: Combines the colors of the source and destination rectangles by using the Boolean AND operator.
 ///   - `SRCINVERT`: Combines the colors of the source and destination rectangles by using the Boolean XOR operator.
-///   - `SRCERASE`: Combines the inverted colors of the source rectangle with the colors of the destination rectangle by using the Boolean AND operator.
+///   - `SRCERASE`: Combines the colors of the source rectangle with the inverted colors of the destination rectangle by using the Boolean AND operator.
 ///   - `NOTSRCCOPY`: Copies the inverted source rectangle to the destination rectangle.
-///   - `NOTSRCERASE`: Combines the colors of the source rectangle with the inverted colors of the destination rectangle by using the Boolean OR operator.
-///   - `MERGECOPY`: Combines the colors of the source rectangle with the colors of the destination rectangle by using the Boolean AND operator, and then copies the result to the destination rectangle.
+///   - `NOTSRCERASE`: Combines the colors of the source rectangle with the colors of the destination rectangle by using the Boolean OR operator, and then inverts the result.
+///   - `MERGECOPY`: Combines the colors of the source rectangle with the colors of the brush currently selected in the destination DC by using the Boolean AND operator, and then copies the result to the destination rectangle.
 ///   - `MERGEPAINT`: Combines the inverted colors of the source rectangle with the colors of the destination rectangle by using the Boolean OR operator, and then copies the result to the destination rectangle.
 ///   - `PATCOPY`: Copies the brush currently selected in the destination DC to the destination rectangle using the specified raster operation.
-///   - `PATPAINT`: Combines the brush currently selected in the destination DC with the colors of the source rectangle by using the Boolean OR operator, and then copies the result to the destination rectangle using the specified raster operation.
-///   - `PATINVERT`: Combines the brush currently selected in the destination DC with the colors of the source rectangle by using the Boolean XOR operator, and then copies the result to the destination rectangle using the specified raster operation.
+///   - `PATPAINT`: Combines the brush currently selected in the destination DC with the inverted colors of the destination rectangle by using the Boolean OR operator, and then copies the result to the destination rectangle using the specified raster operation.
+///   - `PATINVERT`: Combines the brush currently selected in the destination DC with the colors of the destination rectangle by using the Boolean XOR operator, and then copies the result to the destination rectangle using the specified raster operation.
 ///   - `DSTINVERT`: Inverts the colors of the destination rectangle.
 ///   - `BLACKNESS`: Fills the destination rectangle with black.
 ///   - `WHITENESS`: Fills the destination rectangle with white.
-///     Currently, only `SRCCOPY` is supported, and the function will ignore the `rop` parameter if it is set to any other value.
 ///
 /// # Safety
 /// The caller must ensure that `hdc_dest` and `hdc_src` are valid device context handles that belong to this runtime, and that the specified rectangles are within the bounds of the respective device contexts.
@@ -424,6 +429,16 @@ pub unsafe extern "stdcall" fn DeleteObject(object: usize) -> BOOL {
 ///
 /// # Returns
 /// The function returns `BOOL::TRUE` if the operation succeeded, or `BOOL::FALSE` if it failed.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The brush operations (`MERGECOPY`, `PATCOPY`, `PATPAINT`, `PATINVERT`)
+///   use the brush selected into the destination DC as their pattern. They
+///   ignore the brush's halftone pattern. With no brush selected, the
+///   pattern is the stock white brush.
+/// - Only the stock operations listed above are honored. Every other `rop`
+///   code fails the call, as GDI does for an unsupported code. GDI's
+///   DitherBlend `SRC_*` variants are missing from the table.
 #[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]

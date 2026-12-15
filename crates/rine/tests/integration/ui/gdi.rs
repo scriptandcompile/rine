@@ -28,10 +28,18 @@ fn test_gdi_rendering() {
         "PASS: CreateCompatibleDC\n\
          PASS: CreateCompatibleBitmap\n\
          PASS: SelectObject(bitmap)\n\
+         PASS: BitBlt(WHITENESS)\n\
          PASS: TextOutA\n\
          PASS: TextOutW\n\
          PASS: BitBlt(SRCCOPY)\n\
-         PASS: BitBlt(BLACKNESS) fails\n\
+         PASS: CreateWindowExA\n\
+         PASS: GetDC\n\
+         PASS: BitBlt(SRCCOPY onto window DC)\n\
+         PASS: BitBlt(SRCCOPY onto child window DC)\n\
+         BitBlt(BLACKNESS) return: 1\n\
+         PASS: BitBlt(BLACKNESS)\n\
+         PASS: BitBlt(unknown rop) fails\n\
+         PASS: ReleaseDC\n\
          PASS: DeleteDC\n\
          All GDI rendering tests passed",
     );
