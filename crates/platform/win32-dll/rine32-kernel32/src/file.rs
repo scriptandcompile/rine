@@ -495,6 +495,9 @@ pub unsafe extern "stdcall" fn _lopen(_lppathname: LPCSTR, _ireadwrite: i32) -> 
 
 /// Close a file handle from the legacy _lopen API.
 ///
+/// # Safety
+/// `hfile` must be a handle obtained from the legacy _lopen API.
+///
 /// # Arguments
 /// * `hfile` - The file handle to close.
 ///
@@ -573,6 +576,9 @@ pub unsafe extern "stdcall" fn _lwrite(
 }
 
 /// Move the file pointer for a file handle using the legacy _llseek API.
+///
+/// # Safety
+/// `_hfile` must be a handle obtained from the legacy _lopen API.
 ///
 /// # Arguments
 /// * `_hfile` - The file handle whose pointer to move.
