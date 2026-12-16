@@ -629,7 +629,7 @@ extern "C" fn top_level_fault_signal_handler(signal: i32) {
     // record first, naming the exit code the process terminates with; the
     // idempotence guard leaves a run that already wrote its record alone.
     let exit_code = 128 + signal;
-    rine_types::run_record::write_run_record(exit_code);
+    rine_types::run_record::write_run_record_from_fault_handler(exit_code);
     unsafe {
         libc::_exit(exit_code);
     }

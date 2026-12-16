@@ -53,8 +53,8 @@ impl ConfigManager {
         self.root.join(&hash).join("config.toml")
     }
 
-    /// Return the app-hash directory name for `exe_path`.
-    #[allow(dead_code)]
+    /// Return the app state directory for `exe_path`: the directory that
+    /// holds the app's config, registry state, and default run record.
     pub fn app_dir(&self, exe_path: &Path) -> PathBuf {
         let hash = config::app_hash(exe_path);
         self.root.join(&hash)

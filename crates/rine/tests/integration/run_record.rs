@@ -127,6 +127,212 @@ fn a_native_x64_run_stamps_its_record_where_the_lane_asks() {
     );
 }
 
+// ── Issue #12: where the record goes: a directory, standard output, or the ──
+// ── run's app state directory                                                     ──
+
+use rine_types::run_record::RECORD_FILE_NAME;
+
+/// Reads the record a run wrote to a file, so a destination test can name
+/// what it wrote instead of how it reads.
+fn record_in_file(path: &Path) -> Value {
+    let written = std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("{} must hold the record: {error}", path.display()));
+    written.parse().expect("the record must be JSON")
+}
+
+#[test]
+fn a_directory_destination_stamps_the_record_inside_it() {
+    // The variable names a directory and needs no file name of its own: the
+    // record lands inside the directory, under the name the schema fixes.
+    if fixture_arch() != "x64" {
+        return;
+    }
+
+    let directory = unique_temp_dir("record-directory");
+    let home = unique_temp_dir("record-directory-home");
+    let guest = fixture("exit_code");
+    let output = run_rine_with_env(
+        &guest,
+        &[],
+        &[
+            (
+                "RINE_RUN_RECORD",
+                directory
+                    .to_str()
+                    .expect("a temp directory path that is plain UTF-8"),
+            ),
+            (
+                "HOME",
+                home.to_str().expect("a temp path that is plain UTF-8"),
+            ),
+        ],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "the guest's exit code must reach the harness, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let record = record_in_file(&directory.join(RECORD_FILE_NAME));
+    assert_eq!(
+        record.get("schema").and_then(Value::as_str),
+        Some("rine-run-record/v1")
+    );
+    assert_eq!(
+        field(&record, "outcome", "exit_code").and_then(Value::as_i64),
+        Some(42)
+    );
+}
+
+#[test]
+fn a_directory_destination_the_run_has_not_made_yet_still_takes_the_record() {
+    // A run may route to a directory it creates as it goes: the trailing
+    // separator says "directory" before the path exists on disk.
+    if fixture_arch() != "x64" {
+        return;
+    }
+
+    let lane = unique_temp_dir("record-lane");
+    let home = unique_temp_dir("record-lane-home");
+    let directory = format!("{}/records/", lane.display());
+    let guest = fixture("exit_code");
+    let output = run_rine_with_env(
+        &guest,
+        &[],
+        &[
+            ("RINE_RUN_RECORD", directory.as_str()),
+            (
+                "HOME",
+                home.to_str().expect("a temp path that is plain UTF-8"),
+            ),
+        ],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "the guest's exit code must reach the harness, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let record = record_in_file(&lane.join("records").join(RECORD_FILE_NAME));
+    assert_eq!(
+        field(&record, "outcome", "exit_code").and_then(Value::as_i64),
+        Some(42)
+    );
+}
+
+#[test]
+fn stdout_destination_keeps_the_record_parseable_after_the_guests_own_lines() {
+    // `-` names standard output: a scripted consumer reads the record off
+    // the same pipe the guest writes to, and stderr stays the guest's.
+    if fixture_arch() != "x64" {
+        return;
+    }
+
+    let guest = fixture("hello_puts");
+    let home = unique_temp_dir("stdout-home");
+    let output = run_rine_with_env(
+        &guest,
+        &[],
+        &[
+            ("RINE_RUN_RECORD", "-"),
+            (
+                "HOME",
+                home.to_str().expect("a temp path that is plain UTF-8"),
+            ),
+        ],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the guest must run, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "the record must not touch the guest's stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    // The record owns one line: a consumer that never knew what the guest
+    // would print takes the last line of the stream and parses all of it.
+    let mut lines = stdout.lines();
+    let last_line = lines
+        .next_back()
+        .expect("standard output ends with the record");
+    let record: Value = last_line
+        .parse()
+        .expect("the record is one JSON line a consumer parses whole");
+    assert_eq!(
+        record.get("schema").and_then(Value::as_str),
+        Some("rine-run-record/v1")
+    );
+    assert_eq!(
+        field(&record, "guest", "path").and_then(Value::as_str),
+        Some(guest.display().to_string().as_str())
+    );
+    // And the guest keeps its own bytes, which reach the pipe first.
+    const GUEST_LINE: &str = "Hello from rine!";
+    assert_eq!(
+        stdout.lines().next(),
+        Some(GUEST_LINE),
+        "the guest's output leads: {stdout:?}"
+    );
+    assert_eq!(
+        stdout.lines().count(),
+        2,
+        "the record lands on no line but its own"
+    );
+}
+
+#[test]
+fn an_unset_destination_keeps_the_record_in_the_app_state_directory() {
+    // A plain human run needs no plumbing at all: the record lands in the
+    // app state directory, under the name the schema fixes.
+    if fixture_arch() != "x64" {
+        return;
+    }
+
+    let guest = fixture("exit_code");
+    let home = unique_temp_dir("default-home");
+    let output = run_rine_with_env(
+        &guest,
+        &[],
+        &[(
+            "HOME",
+            home.to_str().expect("a temp path that is plain UTF-8"),
+        )],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "the guest's exit code must reach the harness, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The harness knows the layout the launcher owns: `~/.rine/apps/<hash>`.
+    let app_state_dir = home.join(".rine").join("apps");
+    let record = record_in_file(
+        &app_state_dir
+            .join(rine_types::config::app_hash(&guest))
+            .join(RECORD_FILE_NAME),
+    );
+    assert_eq!(
+        record.get("schema").and_then(Value::as_str),
+        Some("rine-run-record/v1")
+    );
+    assert_eq!(
+        field(&record, "outcome", "exit_code").and_then(Value::as_i64),
+        Some(42)
+    );
+}
+
 // ── Issue #11: the config hash lands; failed and crashed runs write their record ──
 
 /// Reads a digest the way a consumer reads one: sixty-four lowercase hex digits.

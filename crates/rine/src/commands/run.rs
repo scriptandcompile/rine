@@ -394,27 +394,28 @@ fn stage_run_provenance(
     mgr: &ConfigManager,
     app_config: &AppConfig,
 ) {
-    // `RINE_RUN_RECORD` names where the record goes; when it is unset, this
-    // run pays no digest cost. Issue #12 adds the other destinations.
-    if std::env::var_os(run_record::DESTINATION_ENV).is_none() {
-        return;
-    }
-    run_record::stage_run_record(run_record::RunRecord {
-        rine: run_record::RineBuild {
-            version: crate::build_identity::CRATE_VERSION.to_owned(),
-            build_hash: crate::build_identity::BUILD_REVISION.to_owned(),
-            host_triple: crate::build_identity::HOST_TRIPLE.to_owned(),
+    // `RINE_RUN_RECORD` routes the record's destination; unset, the record
+    // still lands beside this app's config state, so a plain run stamps one.
+    let destination = run_record::route_destination(&mgr.app_dir(exe_path));
+    run_record::stage_run_record(
+        run_record::RunRecord {
+            rine: run_record::RineBuild {
+                version: crate::build_identity::CRATE_VERSION.to_owned(),
+                build_hash: crate::build_identity::BUILD_REVISION.to_owned(),
+                host_triple: crate::build_identity::HOST_TRIPLE.to_owned(),
+            },
+            guest: run_record::GuestRun {
+                path: exe_path.display().to_string(),
+                // The digest covers the bytes the loader read, not a path: a
+                // renamed guest is the same guest.
+                sha256: run_record::sha256_hex(parsed.file_bytes()),
+                machine: arch.machine_id().to_owned(),
+            },
+            config: config_identity(mgr, exe_path, app_config),
+            loaded: None,
         },
-        guest: run_record::GuestRun {
-            path: exe_path.display().to_string(),
-            // The digest covers the bytes the loader read, not a path: a
-            // renamed guest is the same guest.
-            sha256: run_record::sha256_hex(parsed.file_bytes()),
-            machine: arch.machine_id().to_owned(),
-        },
-        config: config_identity(mgr, exe_path, app_config),
-        loaded: None,
-    });
+        destination,
+    );
     // Register at the stage, before import resolution can fail the run into
     // main's failure exit: every exit call from here writes the record.
     unsafe { on_exit(write_record_on_exit, std::ptr::null_mut()) };

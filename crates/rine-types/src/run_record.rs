@@ -1,8 +1,11 @@
 //! The run record a rine run writes, and the schema that owns it.
 //!
-//! `RINE_RUN_RECORD` names where a run's record goes. The record names the
-//! exact rine build, the guest bytes that executed, where the loader mapped
-//! them, and how the run ended.
+//! `RINE_RUN_RECORD` routes a run's record to one of four destinations: the
+//! value names a file, a directory (where the record keeps
+//! [`RECORD_FILE_NAME`]), or `-` for standard output; an unset value keeps the
+//! record in the run's app state directory. The record names the exact
+//! rine build, the guest bytes that executed, where the loader mapped them,
+//! and how the run ended.
 //!
 //! The schema is versioned by `schema`, so a consumer reads the tag before
 //! trusting any other field. Keys are `snake_case`, and the schema reserves
@@ -20,7 +23,8 @@
 //! skips every atexit handler.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use tracing::warn;
@@ -30,6 +34,20 @@ pub const SCHEMA_TAG: &str = "rine-run-record/v1";
 
 /// The environment variable that routes the record's destination.
 pub const DESTINATION_ENV: &str = "RINE_RUN_RECORD";
+
+/// The file name the record keeps inside a directory destination. The schema
+/// fixes the name so a consumer knows where to read it back without being
+/// handed it.
+pub const RECORD_FILE_NAME: &str = "run-record.json";
+
+/// Where a run's record goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Destination {
+    /// A file the launcher writes, replacing whatever it held.
+    File(PathBuf),
+    /// Standard output, after the guest's own bytes reach the pipe.
+    Stdout,
+}
 
 /// What this rine build stamped itself with.
 #[derive(Clone, Debug, Serialize)]
@@ -114,21 +132,24 @@ struct Stamped<'a> {
 
 // Owner: the launcher process that loaded the guest image. Staged once, before
 // PE entry, and read by whichever exit call ends the run. The lock pairs with
-// the loaded fill, which lands later in the same run.
-static STAGED_RECORD: std::sync::Mutex<Option<RunRecord>> = std::sync::Mutex::new(None);
+// the loaded fill, which lands later in the same run. The destination travels
+// with the record: the launcher routes it once, at the stage.
+static STAGED_RECORD: std::sync::Mutex<Option<(RunRecord, Destination)>> =
+    std::sync::Mutex::new(None);
 
 // Owner: `write_run_record`. The guard keeps the write idempotent across the
 // several exit calls one run can make, so only the first names the exit code.
 static RECORD_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Stage the run's record for the process that stamps it. Owner: the launcher,
-/// before it transfers control to the guest entry point. Staging twice keeps
-/// the first record, which is the one the guest's own exit call stamps.
-pub fn stage_run_record(record: RunRecord) {
+/// Stage the run's record for the process that stamps it, and route where it
+/// goes. Owner: the launcher, before it transfers control to the guest entry
+/// point. Staging twice keeps the first record and its destination, the ones
+/// the guest's own exit call stamps.
+pub fn stage_run_record(record: RunRecord, destination: Destination) {
     let mut staged = STAGED_RECORD
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    staged.get_or_insert(record);
+    staged.get_or_insert((record, destination));
 }
 
 /// Fill the staged record once the loader has mapped the guest image. A
@@ -138,36 +159,98 @@ pub fn stage_mapped_image(loaded: LoadedRun) {
     let mut staged = STAGED_RECORD
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(record) = staged.as_mut() {
+    if let Some((record, _)) = staged.as_mut() {
         record.loaded.get_or_insert(loaded);
     }
 }
 
-/// Writes the staged record, stamped with `exit_code`, to the destination
-/// `RINE_RUN_RECORD` names. A run that staged nothing, or named no
-/// destination, writes nothing. Only the first call writes; the exit calls
-/// that end a process run once each, and a crash path may follow one.
+/// Routes where a run's record goes, and takes `app_state_dir` as the app's
+/// own state directory: the place the record lands when `RINE_RUN_RECORD`
+/// names nothing. A value naming an existing directory, or naming a path with
+/// a trailing separator, gets [`RECORD_FILE_NAME`] inside it; a bare `-` names
+/// standard output; any other value names the file it paths to; and no value
+/// at all — or an empty one — keeps the record in `app_state_dir`. The
+/// launcher routes once, at the stage: a guest that rewrites the variable
+/// afterwards cannot move a record already staged.
+pub fn route_destination(app_state_dir: &Path) -> Destination {
+    route_destination_value(
+        &std::env::var_os(DESTINATION_ENV).unwrap_or_default(),
+        app_state_dir,
+    )
+}
+
+/// The routing rules on one value, so a unit test can name each destination
+/// without a process to set the environment for.
+fn route_destination_value(value: &std::ffi::OsStr, app_state_dir: &Path) -> Destination {
+    if value.is_empty() {
+        return Destination::File(app_state_dir.join(RECORD_FILE_NAME));
+    }
+    if value == "-" {
+        return Destination::Stdout;
+    }
+    // A trailing separator is how a run names a directory it has not made
+    // yet; without the marker the same value would name a plain file.
+    if value.as_bytes().ends_with(b"/") {
+        return Destination::File(without_trailing_separator(value).join(RECORD_FILE_NAME));
+    }
+    let path = PathBuf::from(value);
+    if path.is_dir() {
+        return Destination::File(path.join(RECORD_FILE_NAME));
+    }
+    Destination::File(path)
+}
+
+fn without_trailing_separator(value: &std::ffi::OsStr) -> PathBuf {
+    let bytes = &value.as_bytes()[..value.as_bytes().len() - 1];
+    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+/// Writes the staged record at the exit seam, stamped with `exit_code`, to
+/// the destination the run staged with it. A run that staged nothing writes
+/// nothing. Only the first call writes; the exit calls that end a process run
+/// once each, and a crash path may follow one.
 pub fn write_run_record(exit_code: i32) {
+    write_staged_record(exit_code, FlushBeforeStdout::Yes);
+}
+
+/// The crash path's write, from a fatal-signal handler that may sit inside a
+/// `printf` holding the C library's stdio lock. The flush a clean exit seam
+/// would run deadlocks there, and `libc::_exit` drops the guest's buffered
+/// output either way, so the handler skips it.
+pub fn write_run_record_from_fault_handler(exit_code: i32) {
+    write_staged_record(exit_code, FlushBeforeStdout::No);
+}
+
+// Whether a standard-output write flushes the guest's C streams first.
+enum FlushBeforeStdout {
+    Yes,
+    No,
+}
+
+fn write_staged_record(exit_code: i32, flush: FlushBeforeStdout) {
     // A guest that faults calls here from a signal handler, where blocking
     // for the staging lock would deadlock the fault's own thread. A handler
     // that cannot take the lock skips the write: a run caught mid-staging
     // carries a record not yet worth stamping anyway.
-    let record = match STAGED_RECORD.try_lock() {
+    let staged = match STAGED_RECORD.try_lock() {
         Ok(guard) => guard.clone(),
         Err(std::sync::TryLockError::WouldBlock) => return,
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner().clone(),
     };
-    let Some(record) = record else {
-        return;
-    };
-    let Some(destination) = destination() else {
+    let Some((record, destination)) = staged else {
         return;
     };
     if RECORD_WRITTEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
 
-    let json = match to_json_string(&record, exit_code) {
+    // Standard output carries no framing a multi-line record could hide in,
+    // so that destination takes one JSON line; a file takes the readable one.
+    let rendered = match destination {
+        Destination::Stdout => to_json_line(&record, exit_code),
+        Destination::File(_) => to_json_string(&record, exit_code),
+    };
+    let json = match rendered {
         Ok(json) => json,
         Err(error) => {
             warn!(%error, "failed to render the run record");
@@ -175,24 +258,79 @@ pub fn write_run_record(exit_code: i32) {
         }
     };
 
-    if let Err(error) =
-        std::fs::File::create(&destination).and_then(|mut file| file.write_all(json.as_bytes()))
-    {
-        warn!(%error, path = %destination.display(), "failed to write the run record");
+    if let Err(error) = write_to_destination(&json, &destination, flush) {
+        // The destination is a run's own choice, so a failed write is worth
+        // naming in full rather than as a path that might not be one.
+        warn!(%error, ?destination, "failed to write the run record");
     }
+}
+
+/// Puts the rendered record where the run routed it. A file destination may
+/// name directories the run has not made yet, so the parent lands first; the
+/// app state directory is the launcher's to make, and a named directory
+/// destination exists by the time the run routes to it.
+fn write_to_destination(
+    json: &str,
+    destination: &Destination,
+    flush: FlushBeforeStdout,
+) -> std::io::Result<()> {
+    match destination {
+        Destination::File(path) => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut file = std::fs::File::create(path)?;
+            file.write_all(json.as_bytes())
+        }
+        Destination::Stdout => {
+            let stdout = std::io::stdout();
+            if matches!(flush, FlushBeforeStdout::Yes) {
+                // The exit seam runs before the C library flushes the streams
+                // a guest wrote through, so without the flush the record would
+                // land ahead of output the guest never flushed itself.
+                flush_host_c_stdio();
+            }
+            let mut stdout = stdout.lock();
+            stdout.write_all(json.as_bytes())?;
+            stdout.flush()
+        }
+    }
+}
+
+/// Flushes the streams the host's C library owns, so the guest's own bytes
+/// reach standard output before the record does.
+///
+/// # Safety
+///
+/// `fflush` with a null pointer touches only the host's own stream handles:
+/// no guest pointer is read, and the exit seam that calls this runs on the
+/// thread ending the run, where no other frame holds the C library's stdio
+/// lock. The fatal-signal handler that may hold that lock writes through
+/// [`write_run_record_from_fault_handler`], which skips this flush.
+fn flush_host_c_stdio() {
+    unsafe { libc::fflush(std::ptr::null_mut()) };
 }
 
 /// The record's JSON, with the schema tag and the outcome the run ended with.
 pub fn to_json_string(record: &RunRecord, exit_code: i32) -> Result<String, serde_json::Error> {
-    serde_json::to_string_pretty(&Stamped {
+    serde_json::to_string_pretty(&stamped(record, exit_code)).map(|json| format!("{json}\n"))
+}
+
+/// The record as one JSON line, for the destination that shares standard
+/// output with the guest and has no framing to lean on.
+fn to_json_line(record: &RunRecord, exit_code: i32) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&stamped(record, exit_code)).map(|json| format!("{json}\n"))
+}
+
+fn stamped(record: &RunRecord, exit_code: i32) -> Stamped<'_> {
+    Stamped {
         schema: SCHEMA_TAG,
         rine: &record.rine,
         guest: &record.guest,
         config: &record.config,
         loaded: &record.loaded,
         outcome: RunOutcome { exit_code },
-    })
-    .map(|json| format!("{json}\n"))
+    }
 }
 
 /// The sha256 of the bytes a run executed, lowercase hex. The launcher hands
@@ -208,15 +346,67 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Where the record goes. Issue #10 routes a file path; issue #12 adds the
-/// directory, stdout, and per-app default destinations.
-fn destination() -> Option<PathBuf> {
-    std::env::var_os(DESTINATION_ENV).map(PathBuf::from)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_destination_routes_where_the_schema_names() {
+        let state = Path::new("/home/rine/.rine/apps/guest-8d1f");
+        // No variable: a plain run keeps the record beside its app state.
+        assert_eq!(
+            route_destination_value(std::ffi::OsStr::new(""), state),
+            Destination::File(state.join(RECORD_FILE_NAME))
+        );
+        // `-` names standard output.
+        assert_eq!(
+            route_destination_value(std::ffi::OsStr::new("-"), state),
+            Destination::Stdout
+        );
+        // A directory takes the record inside it, under the fixed name: an
+        // existing one by what it is …
+        assert_eq!(
+            route_destination_value(std::ffi::OsStr::new("/tmp"), state),
+            Destination::File(PathBuf::from("/tmp").join(RECORD_FILE_NAME))
+        );
+        // … and a trailing separator names one before it exists on disk.
+        assert_eq!(
+            route_destination_value(std::ffi::OsStr::new("/tmp/lane/"), state),
+            Destination::File(PathBuf::from("/tmp/lane").join(RECORD_FILE_NAME))
+        );
+        // Any other value is a file path of its own.
+        assert_eq!(
+            route_destination_value(std::ffi::OsStr::new("/tmp/capture.json"), state),
+            Destination::File(PathBuf::from("/tmp/capture.json"))
+        );
+    }
+
+    #[test]
+    fn standard_output_gets_one_json_line_and_a_file_the_readable_one() {
+        let record = staged_record();
+        let line = to_json_line(&record, 7).expect("the line must render");
+        assert_eq!(
+            line.lines().count(),
+            1,
+            "standard output shares the stream with the guest, so the record \
+             owns one line a consumer can find whole"
+        );
+        assert!(line.ends_with("}\n"));
+
+        let document =
+            serde_json::from_str::<serde_json::Value>(&line).expect("the line parses on its own");
+        assert_eq!(document["schema"], serde_json::Value::from(SCHEMA_TAG));
+
+        // The file destination keeps the readable layout a consumer parses
+        // once the schema tag has been read.
+        assert!(
+            to_json_string(&record, 7)
+                .expect("the file record must render")
+                .lines()
+                .count()
+                > 1
+        );
+    }
 
     fn staged_record() -> RunRecord {
         RunRecord {
