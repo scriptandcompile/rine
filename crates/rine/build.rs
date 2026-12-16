@@ -17,4 +17,9 @@ fn main() {
     let stamp = BuildStamp::capture(std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
     println!("cargo:rustc-env=RINE_BUILD_REVISION={}", stamp.revision);
     println!("cargo:rustc-env=RINE_BUILD_DIRTY={}", u8::from(stamp.dirty));
+
+    // Cargo hands a build script the triple it is compiling for, which is the
+    // host triple the run record names.
+    let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_owned());
+    println!("cargo:rustc-env=RINE_BUILD_HOST_TRIPLE={target}");
 }

@@ -24,6 +24,17 @@ impl PeArchitecture {
             Self::Unsupported(_) => "unsupported",
         }
     }
+
+    /// Names the machine the way COFF's machine field does, for the run
+    /// record's `guest.machine`. A machine this launcher cannot run has no
+    /// COFF name to name.
+    pub fn machine_id(self) -> &'static str {
+        match self {
+            Self::X86 => "i386",
+            Self::X64 => "amd64",
+            Self::Unsupported(_) => "unknown",
+        }
+    }
 }
 
 #[derive(Debug, Error)]

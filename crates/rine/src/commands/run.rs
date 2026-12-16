@@ -14,6 +14,7 @@ use rine_dev_bridge::{
 };
 use rine_dlls::DllRegistry;
 use rine_types::config::ConfigError;
+use rine_types::run_record;
 #[cfg(feature = "dev")]
 use serde::Serialize;
 use tracing::info;
@@ -344,6 +345,59 @@ impl DevBridgeObserver for SnapshotObserver {
     }
 }
 
+/// Stages the provenance this process will stamp: what build ran, what bytes
+/// executed, and where the loader mapped them.
+///
+/// Owner: the launcher, in the process that loaded the guest image. The record
+/// writes once, at the exit call that ends the run.
+fn stage_run_provenance(
+    exe_path: &Path,
+    arch: PeArchitecture,
+    parsed: &ParsedPe,
+    image: &LoadedImage,
+) {
+    // `RINE_RUN_RECORD` names where the record goes; when it is unset, this
+    // run carries no digest cost. Issue #12 adds the other destinations.
+    if std::env::var_os(run_record::DESTINATION_ENV).is_none() {
+        return;
+    }
+    run_record::stage_run_record(run_record::RunRecord {
+        rine: run_record::RineBuild {
+            version: crate::build_identity::CRATE_VERSION.to_owned(),
+            build_hash: crate::build_identity::BUILD_REVISION.to_owned(),
+            host_triple: crate::build_identity::HOST_TRIPLE.to_owned(),
+        },
+        guest: run_record::GuestRun {
+            path: exe_path.display().to_string(),
+            // The digest covers the bytes the loader read, not a path: a
+            // renamed guest is the same guest.
+            sha256: run_record::sha256_hex(parsed.file_bytes()),
+            machine: arch.machine_id().to_owned(),
+        },
+        loaded: run_record::LoadedRun {
+            actual_base: image.base().to_string(),
+            size: image.size() as u64,
+            relocation_delta: image.relocation_delta(),
+        },
+    });
+}
+
+// glibc's `on_exit` hands a callback the status `exit` was called with, which
+// `atexit` cannot see. Every path that ends a run ends in libc `exit`: the
+// guest's own `exit` and `ExitProcess` call it through rine's reimplementations,
+// and the launcher's fallback below calls it through `std::process::exit`.
+// Registering before PE entry covers all of them.
+unsafe extern "C" {
+    fn on_exit(
+        func: extern "C" fn(i32, *mut std::ffi::c_void),
+        arg: *mut std::ffi::c_void,
+    ) -> std::ffi::c_int;
+}
+
+extern "C" fn write_record_on_exit(exit_code: i32, _arg: *mut std::ffi::c_void) {
+    run_record::write_run_record(exit_code);
+}
+
 pub fn run(
     exe_path: &Path,
     #[allow(unused)] cli: &Cli,
@@ -526,6 +580,12 @@ pub fn run(
     let main_tid = current_thread_id();
     let main_entry = image.base().as_usize() as u64 + parsed.pe.entry as u64;
     rine_types::dev_notify!(on_thread_created(-2, main_tid, main_entry));
+
+    // The run record is staged now and written at the exit call that ends the
+    // run. glibc's `on_exit` sees the exit code every path that ends a guest
+    // ends in; a crash that goes to `_exit` deliberately leaves no record.
+    stage_run_provenance(exe_path, arch, &parsed, &image);
+    unsafe { on_exit(write_record_on_exit, std::ptr::null_mut()) };
 
     // 6. Execute the PE entry point.
     let exit_code = rine_common_kernel32::process::run_with_unhandled_exception_filter(|| {

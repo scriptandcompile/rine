@@ -36,7 +36,10 @@ fn version_answers_the_build_identity_on_a_clean_wire() {
     );
     assert_eq!(
         output.stderr,
-        Vec::new(),
+        // Explicit element type: some sibling module's use of `serde_json::Value`
+        // (the record tests parse JSON) leaves this `Vec::new()` to the
+        // `PartialEq` candidate set, and rustc's inference declines to pick `u8`.
+        Vec::<u8>::new(),
         "--version must leave stderr to the guest and its harness"
     );
 }

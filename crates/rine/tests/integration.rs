@@ -12,6 +12,8 @@ mod dispatch;
 mod errors;
 #[path = "integration/logging.rs"]
 mod logging;
+#[path = "integration/run_record.rs"]
+mod run_record;
 #[path = "integration/system.rs"]
 mod system;
 #[path = "integration/ui.rs"]

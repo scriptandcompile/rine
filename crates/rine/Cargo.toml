@@ -35,3 +35,5 @@ winit = "0.28.7"
 [dev-dependencies]
 # Parses the version string at both ends of the seam; see src/build_identity.rs.
 regex = { workspace = true }
+# The process-seam record test recomputes the guest digest from fixture bytes.
+sha2 = { workspace = true }

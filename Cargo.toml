@@ -110,6 +110,7 @@ toml = "1.2.3"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 memmap2 = "0.9.12"
+sha2 = "0.11.3"
 libloading = "0.9.1"
 bitflags = "2.13.2"
 thiserror = "2.0.21"

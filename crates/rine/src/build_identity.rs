@@ -19,6 +19,14 @@ pub const BUILD_REVISION: &str = env!("RINE_BUILD_REVISION");
 /// has no `const` equality yet.
 pub const BUILD_DIRTY: bool = is_stamp_true(env!("RINE_BUILD_DIRTY"));
 
+/// The target triple this binary was compiled for, which the build script
+/// stamps from Cargo's `TARGET`. The run record names it the host triple,
+/// because it says which runtime — launcher or x86 helper — served the run.
+// The launcher names this in its run record; the process-seam test harnesses
+// that include this file by path read the version string only, hence allow.
+#[allow(dead_code)]
+pub const HOST_TRIPLE: &str = env!("RINE_BUILD_HOST_TRIPLE");
+
 const fn is_stamp_true(value: &str) -> bool {
     value.as_bytes()[0] == b'1'
 }

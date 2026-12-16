@@ -44,7 +44,6 @@ pub struct LoadedImage {
     size: usize,
     /// The delta between the actual load address and the PE's preferred image base.
     /// Used for applying relocations.
-    #[allow(dead_code)]
     relocation_delta: i64,
 }
 
@@ -61,6 +60,12 @@ impl LoadedImage {
     /// Returns the total mapped size of the image.
     pub fn size(&self) -> usize {
         self.size
+    }
+
+    /// Returns the delta between where the image mapped and where it asked to
+    /// load, the value the loader applied base relocations with.
+    pub fn relocation_delta(&self) -> i64 {
+        self.relocation_delta
     }
 
     /// Returns the address of the entry point.

@@ -6,6 +6,13 @@ license.workspace = true
 description = "Shared Windows type definitions for rine"
 
 [features]
+# On by default: schema unit tests run in plain `cargo test`, and Cargo's
+# resolver unifies workspace features either way, so opting in from the
+# launcher alone would not keep the schema out of the DLL builds.
+default = ["run_record"]
+# The run record schema owns JSON formatting and the guest digest, so it pulls
+# in serde's JSON writer and `sha2`.
+run_record = ["serde", "dep:serde_json", "dep:sha2"]
 serde = ["dep:serde"]
 config = ["serde", "dep:toml", "dep:thiserror"]
 
@@ -13,8 +20,11 @@ config = ["serde", "dep:toml", "dep:thiserror"]
 text = { workspace = true }
 threading-runtime = { workspace = true }
 serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
+tracing = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]

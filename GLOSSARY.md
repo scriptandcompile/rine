@@ -77,5 +77,6 @@ repeated here.
 | fixture | A C program under `tests/fixtures/src`, compiled to PE and run as a guest to assert end-to-end behavior. |
 | build revision | The short git SHA a build stamps into its binary at compile time; `unknown` when no git tree backs the build. Carries `-dirty` when the tree carried uncommitted changes. |
 | version string | The stamped version `--version` prints, as semver build metadata: `<semver>+<build revision>`. One line, stdout only; the launcher's `src/build_identity.rs` pattern describes it, and a preflight parses it to name the exact build. |
+| run record | The JSON document a successful guest run writes to where `RINE_RUN_RECORD` points. Its schema tag leads: `rine-run-record/v1`. Keys are `snake_case`. A field the run cannot name is `null`, never omitted. The launcher stages the record before entry and writes it at the exit call that ends the run. |
 | log line | rine's own output from a `tracing` macro, rendered by the fmt subscriber. The lines are opt-in (issue #9). The default directive is `off`. A default run emits none. `RUST_LOG` brings them back, per level or per target. |
 | user-facing report | What a failed rine command says to whoever ran it. The launcher prints one with `eprintln!`, so the log filter cannot silence it. Not a log line. |
