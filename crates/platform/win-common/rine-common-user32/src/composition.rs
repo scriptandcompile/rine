@@ -158,8 +158,18 @@ mod tests {
             title: "Top".to_owned(),
             style: 0,
             ex_style: 0,
-            rect: Rect { left: 0, top: 0, right: 50, bottom: 30 },
-            client_rect: Rect { left: 0, top: 0, right: 40, bottom: 20 },
+            rect: Rect {
+                left: 0,
+                top: 0,
+                right: 50,
+                bottom: 30,
+            },
+            client_rect: Rect {
+                left: 0,
+                top: 0,
+                right: 40,
+                bottom: 20,
+            },
             parent: HWND::NULL,
             visible: true,
             enabled: true,
@@ -177,8 +187,18 @@ mod tests {
             title: "".to_owned(),
             style: window_style::WS_CHILD,
             ex_style: 0,
-            rect: Rect { left: 10, top: 5, right: 26, bottom: 17 },
-            client_rect: Rect { left: 0, top: 0, right: 16, bottom: 12 },
+            rect: Rect {
+                left: 10,
+                top: 5,
+                right: 26,
+                bottom: 17,
+            },
+            client_rect: Rect {
+                left: 0,
+                top: 0,
+                right: 16,
+                bottom: 12,
+            },
             parent,
             visible: true,
             enabled: true,
@@ -209,9 +229,20 @@ mod tests {
                 0,
                 "the bitmap selects into the memory DC"
             );
-            let buffer_rect = Rect { left: 0, top: 0, right: 16, bottom: 12 };
+            let buffer_rect = Rect {
+                left: 0,
+                top: 0,
+                right: 16,
+                bottom: 12,
+            };
             assert_eq!(
-                rine_common_gdi32::bit_blt(mem, buffer_rect, mem, buffer_rect, rine_common_gdi32::ops::WHITENESS),
+                rine_common_gdi32::bit_blt(
+                    mem,
+                    buffer_rect,
+                    mem,
+                    buffer_rect,
+                    rine_common_gdi32::ops::WHITENESS
+                ),
                 BOOL::TRUE,
                 "WHITENESS fills the memory DC's bitmap"
             );
@@ -221,7 +252,13 @@ mod tests {
             let child_hwnd = child.as_raw();
             let child_dc = rine_common_gdi32::acquire_window_dc(child_hwnd, 16, 12);
             assert_eq!(
-                rine_common_gdi32::bit_blt(child_dc, buffer_rect, mem, buffer_rect, rine_common_gdi32::ops::SRCINVERT),
+                rine_common_gdi32::bit_blt(
+                    child_dc,
+                    buffer_rect,
+                    mem,
+                    buffer_rect,
+                    rine_common_gdi32::ops::SRCINVERT
+                ),
                 BOOL::TRUE
             );
 

@@ -187,10 +187,7 @@ pub fn blit_window_surface(
     };
     for y in 0..source_height {
         for x in 0..source_width {
-            let Some(index) = surface.surface_index(
-                x as i32 + left,
-                y as i32 + top,
-            ) else {
+            let Some(index) = surface.surface_index(x as i32 + left, y as i32 + top) else {
                 continue;
             };
             surface.surface_pixels()[index] = source_pixels[y * source_width + x];
@@ -386,17 +383,12 @@ pub unsafe fn bit_blt(
     // Snapshot the source pixels: destination and source can name the same
     // bitmap (a DC blotted onto itself), which a split borrow could not express.
     let source = match &src_target {
-        BlitTarget::Surface(hwnd) => state.window_surfaces.get(hwnd).map(|surface| {
-            (
-                surface.width(),
-                surface.height(),
-                surface.pixels().to_vec(),
-            )
-        }),
+        BlitTarget::Surface(hwnd) => state
+            .window_surfaces
+            .get(hwnd)
+            .map(|surface| (surface.width(), surface.height(), surface.pixels().to_vec())),
         BlitTarget::Bitmap(handle) => state.objects.get(handle).and_then(|object| match object {
-            GdiObject::Bitmap(bitmap) => {
-                Some((bitmap.width, bitmap.height, bitmap.pixels.clone()))
-            }
+            GdiObject::Bitmap(bitmap) => Some((bitmap.width, bitmap.height, bitmap.pixels.clone())),
             _ => None,
         }),
     };
@@ -433,12 +425,20 @@ pub unsafe fn bit_blt(
 
     for dy in 0..height {
         for dx in 0..width {
-            let Some(dest_index) =
-                blit_pixel_index(dest_width, dest_height, dest_rect.left + dx, dest_rect.top + dy)
-            else {
+            let Some(dest_index) = blit_pixel_index(
+                dest_width,
+                dest_height,
+                dest_rect.left + dx,
+                dest_rect.top + dy,
+            ) else {
                 continue;
             };
-            let src = match blit_pixel_index(src_width, src_height, src_rect.left + dx, src_rect.top + dy) {
+            let src = match blit_pixel_index(
+                src_width,
+                src_height,
+                src_rect.left + dx,
+                src_rect.top + dy,
+            ) {
                 Some(index) => src_pixels[index],
                 None => 0,
             };
@@ -459,7 +459,7 @@ mod tests {
     use crate::objects::GdiObject;
     use crate::ops::constants::{
         BLACKNESS, BLACKNESS_W32API, DSTINVERT, MERGEPAINT_W32API, NOTSRCCOPY, PATCOPY, SRCAND,
-        SRCERASE, SRCERASE_W32API, SRCINVERT, SRCCOPY_W32API, SRCPAINT, WHITENESS,
+        SRCCOPY_W32API, SRCERASE, SRCERASE_W32API, SRCINVERT, SRCPAINT, WHITENESS,
     };
     use crate::ops::text_out;
     use crate::state::COLOR_WINDOW;
@@ -546,9 +546,19 @@ mod tests {
                 bit_blt(
                     &mut state,
                     win,
-                    Rect { left: 4, top: 6, right: 20, bottom: 22 },
+                    Rect {
+                        left: 4,
+                        top: 6,
+                        right: 20,
+                        bottom: 22
+                    },
                     mem,
-                    Rect { left: 0, top: 0, right: 16, bottom: 16 },
+                    Rect {
+                        left: 0,
+                        top: 0,
+                        right: 16,
+                        bottom: 16
+                    },
                     SRCCOPY,
                 ),
                 BOOL::TRUE
@@ -583,9 +593,19 @@ mod tests {
                 bit_blt(
                     &mut state,
                     win,
-                    Rect { left: 0, top: 0, right: 8, bottom: 8 },
+                    Rect {
+                        left: 0,
+                        top: 0,
+                        right: 8,
+                        bottom: 8
+                    },
                     mem,
-                    Rect { left: 0, top: 0, right: 8, bottom: 8 },
+                    Rect {
+                        left: 0,
+                        top: 0,
+                        right: 8,
+                        bottom: 8
+                    },
                     BLACKNESS,
                 ),
                 BOOL::TRUE
@@ -593,7 +613,11 @@ mod tests {
 
             for y in 0..16 {
                 for x in 0..16 {
-                    let expected = if x < 8 && y < 8 { 0xFF00_0000 } else { COLOR_WINDOW };
+                    let expected = if x < 8 && y < 8 {
+                        0xFF00_0000
+                    } else {
+                        COLOR_WINDOW
+                    };
                     assert_eq!(window_pixel(&state, 0x5510, x, y), expected);
                 }
             }
@@ -605,14 +629,14 @@ mod tests {
         // The stock operations the docs enumerate, asserted pixel by pixel
         // over a COLOR_WINDOW white destination (issue #4).
         let cases: [(u32, u32); 8] = [
-            (SRCCOPY, 0xFFCC_0000),      // the source pixel lands as-is
-            (SRCAND, 0xFFCC_0000),       // green & white = green
-            (SRCINVERT, 0xFF33_FF_FF),   // green ^ white
-            (SRCPAINT, 0xFFFF_FFFF),     // green | white = white
-            (SRCERASE, 0xFF00_0000),     // green & !white = black
-            (NOTSRCCOPY, 0xFF33_FF_FF),  // !0x00CC00 = 0x33FFFF
-            (NOTSRCERASE, 0xFF00_0000),  // !(green | white) = black
-            (DSTINVERT, 0xFF00_0000),    // !white = black
+            (SRCCOPY, 0xFFCC_0000),     // the source pixel lands as-is
+            (SRCAND, 0xFFCC_0000),      // green & white = green
+            (SRCINVERT, 0xFF33_FF_FF),  // green ^ white
+            (SRCPAINT, 0xFFFF_FFFF),    // green | white = white
+            (SRCERASE, 0xFF00_0000),    // green & !white = black
+            (NOTSRCCOPY, 0xFF33_FF_FF), // !0x00CC00 = 0x33FFFF
+            (NOTSRCERASE, 0xFF00_0000), // !(green | white) = black
+            (DSTINVERT, 0xFF00_0000),   // !white = black
         ];
 
         let mut state = GdiState::default();
@@ -625,9 +649,19 @@ mod tests {
                     bit_blt(
                         &mut state,
                         win,
-                        Rect { left: 0, top: 0, right: 16, bottom: 16 },
+                        Rect {
+                            left: 0,
+                            top: 0,
+                            right: 16,
+                            bottom: 16
+                        },
                         mem,
-                        Rect { left: 0, top: 0, right: 16, bottom: 16 },
+                        Rect {
+                            left: 0,
+                            top: 0,
+                            right: 16,
+                            bottom: 16
+                        },
                         rop,
                     ),
                     BOOL::TRUE,
@@ -675,9 +709,19 @@ mod tests {
                         bit_blt(
                             &mut state,
                             win,
-                            Rect { left: 0, top: 0, right: 16, bottom: 16 },
+                            Rect {
+                                left: 0,
+                                top: 0,
+                                right: 16,
+                                bottom: 16
+                            },
                             mem,
-                            Rect { left: 0, top: 0, right: 16, bottom: 16 },
+                            Rect {
+                                left: 0,
+                                top: 0,
+                                right: 16,
+                                bottom: 16
+                            },
                             rop,
                         ),
                         BOOL::TRUE,
@@ -709,9 +753,19 @@ mod tests {
                 bit_blt(
                     &mut state,
                     win,
-                    Rect { left: 0, top: 0, right: 16, bottom: 16 },
+                    Rect {
+                        left: 0,
+                        top: 0,
+                        right: 16,
+                        bottom: 16
+                    },
                     mem,
-                    Rect { left: 0, top: 0, right: 16, bottom: 16 },
+                    Rect {
+                        left: 0,
+                        top: 0,
+                        right: 16,
+                        bottom: 16
+                    },
                     PATCOPY,
                 ),
                 BOOL::TRUE
@@ -723,9 +777,19 @@ mod tests {
                 bit_blt(
                     &mut state,
                     win,
-                    Rect { left: 0, top: 0, right: 16, bottom: 16 },
+                    Rect {
+                        left: 0,
+                        top: 0,
+                        right: 16,
+                        bottom: 16
+                    },
                     mem,
-                    Rect { left: 0, top: 0, right: 16, bottom: 16 },
+                    Rect {
+                        left: 0,
+                        top: 0,
+                        right: 16,
+                        bottom: 16
+                    },
                     PATINVERT,
                 ),
                 BOOL::TRUE
@@ -737,9 +801,19 @@ mod tests {
                 bit_blt(
                     &mut state,
                     win,
-                    Rect { left: 0, top: 0, right: 16, bottom: 16 },
+                    Rect {
+                        left: 0,
+                        top: 0,
+                        right: 16,
+                        bottom: 16
+                    },
                     mem,
-                    Rect { left: 0, top: 0, right: 16, bottom: 16 },
+                    Rect {
+                        left: 0,
+                        top: 0,
+                        right: 16,
+                        bottom: 16
+                    },
                     WHITENESS,
                 ),
                 BOOL::TRUE
@@ -750,9 +824,19 @@ mod tests {
                 bit_blt(
                     &mut state,
                     win,
-                    Rect { left: 0, top: 0, right: 16, bottom: 16 },
+                    Rect {
+                        left: 0,
+                        top: 0,
+                        right: 16,
+                        bottom: 16
+                    },
                     mem,
-                    Rect { left: 0, top: 0, right: 16, bottom: 16 },
+                    Rect {
+                        left: 0,
+                        top: 0,
+                        right: 16,
+                        bottom: 16
+                    },
                     PATPAINT,
                 ),
                 BOOL::TRUE
@@ -775,8 +859,16 @@ mod tests {
             assert_eq!(text_out(&mut state, mem, 1, 1, "First"), BOOL::TRUE);
 
             let win = acquire_window_dc(&mut state, 0x5540, 40, 40);
-            let rect = Rect { left: 0, top: 0, right: 24, bottom: 24 };
-            assert_eq!(bit_blt(&mut state, win, rect, mem, rect, SRCCOPY), BOOL::TRUE);
+            let rect = Rect {
+                left: 0,
+                top: 0,
+                right: 24,
+                bottom: 24,
+            };
+            assert_eq!(
+                bit_blt(&mut state, win, rect, mem, rect, SRCCOPY),
+                BOOL::TRUE
+            );
 
             let first_surface: Vec<u32> = state.window_surface(0x5540).unwrap().pixels().to_vec();
             let first_buffer = bitmap_pixels(&state, bitmap);
@@ -795,12 +887,18 @@ mod tests {
             assert_eq!(first_surface[2 * 40 + 30], COLOR_WINDOW);
 
             assert_eq!(text_out(&mut state, mem, 1, 9, "Second"), BOOL::TRUE);
-            assert_eq!(bit_blt(&mut state, win, rect, mem, rect, SRCCOPY), BOOL::TRUE);
+            assert_eq!(
+                bit_blt(&mut state, win, rect, mem, rect, SRCCOPY),
+                BOOL::TRUE
+            );
 
             let second_surface: Vec<u32> = state.window_surface(0x5540).unwrap().pixels().to_vec();
             let second_buffer = bitmap_pixels(&state, bitmap);
             assert_ne!(first_buffer, second_buffer, "the redraw missed the buffer");
-            assert_ne!(first_surface, second_surface, "the reblit missed the surface");
+            assert_ne!(
+                first_surface, second_surface,
+                "the reblit missed the surface"
+            );
             for y in 0..24usize {
                 assert_eq!(
                     &second_surface[y * 40..y * 40 + 24],
@@ -824,15 +922,29 @@ mod tests {
         unsafe {
             let mem = mem_dc_with_bitmap(&mut state, 0xFFFF_FFFF);
             let win = acquire_window_dc(&mut state, 0x5550, 16, 16);
-            let rect = Rect { left: 0, top: 0, right: 16, bottom: 16 };
+            let rect = Rect {
+                left: 0,
+                top: 0,
+                right: 16,
+                bottom: 16,
+            };
 
-            assert_eq!(bit_blt(&mut state, win, rect, mem, rect, 0x00FF_00FF), BOOL::FALSE);
-            assert_eq!(bit_blt(&mut state, 0xDEAD, rect, mem, rect, SRCCOPY), BOOL::FALSE);
+            assert_eq!(
+                bit_blt(&mut state, win, rect, mem, rect, 0x00FF_00FF),
+                BOOL::FALSE
+            );
+            assert_eq!(
+                bit_blt(&mut state, 0xDEAD, rect, mem, rect, SRCCOPY),
+                BOOL::FALSE
+            );
             assert_eq!(
                 rine_types::last_error::get_last_error(),
                 rine_types::errors::ERROR_INVALID_HANDLE
             );
-            assert_eq!(bit_blt(&mut state, win, rect, 0xDEAD, rect, SRCCOPY), BOOL::FALSE);
+            assert_eq!(
+                bit_blt(&mut state, win, rect, 0xDEAD, rect, SRCCOPY),
+                BOOL::FALSE
+            );
             assert_eq!(
                 rine_types::last_error::get_last_error(),
                 rine_types::errors::ERROR_INVALID_HANDLE

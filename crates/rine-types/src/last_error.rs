@@ -131,7 +131,10 @@ mod tests {
         .join()
         .unwrap();
 
-        assert_eq!(seen_elsewhere, ERROR_SUCCESS, "other thread sees a fresh value");
+        assert_eq!(
+            seen_elsewhere, ERROR_SUCCESS,
+            "other thread sees a fresh value"
+        );
         assert_eq!(get_last_error(), ERROR_INVALID_HANDLE);
     }
 }
