@@ -1,4 +1,4 @@
-use crate::common::{assert_run, fixture};
+use crate::common::assert_run;
 
 #[test]
 fn dc_lifecycle_cycles_create_draw_destroy_recreate() {
