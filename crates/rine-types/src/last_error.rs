@@ -77,8 +77,8 @@ fn locate_host_accessors() -> Option<HostAccessors> {
     // SAFETY: the host-export contract under # Safety pins both accessors'
     // signatures, mirroring the dynamic-provider descriptor ABI guarantee.
     Some(HostAccessors {
-        set: unsafe { std::mem::transmute(found_set) },
-        get: unsafe { std::mem::transmute(found_get) },
+        set: unsafe { std::mem::transmute::<*mut libc::c_void, extern "C" fn(u32)>(found_set) },
+        get: unsafe { std::mem::transmute::<*mut libc::c_void, extern "C" fn() -> u32>(found_get) },
     })
 }
 
