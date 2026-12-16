@@ -624,8 +624,14 @@ where
 
 extern "C" fn top_level_fault_signal_handler(signal: i32) {
     let _ = invoke_unhandled_exception_filter(0);
+    // A guest that faults leaves by `libc::_exit`, which skips every atexit
+    // handler where a clean run drops its record. The handler writes the
+    // record first, naming the exit code the process terminates with; the
+    // idempotence guard leaves a run that already wrote its record alone.
+    let exit_code = 128 + signal;
+    rine_types::run_record::write_run_record(exit_code);
     unsafe {
-        libc::_exit(128 + signal);
+        libc::_exit(exit_code);
     }
 }
 

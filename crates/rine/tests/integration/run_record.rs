@@ -126,3 +126,235 @@ fn a_native_x64_run_stamps_its_record_where_the_lane_asks() {
         Some(42)
     );
 }
+
+// ── Issue #11: the config hash lands; failed and crashed runs write their record ──
+
+/// Reads a digest the way a consumer reads one: sixty-four lowercase hex digits.
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, 'a'..='f'))
+}
+
+fn digest_of(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[test]
+fn config_identity_lands_in_the_record() {
+    // Two captures compare config identity through the record: the same
+    // fixture and state hash the same across runs, and a file's bytes hash
+    // directly rather than through a default.
+    if fixture_arch() != "x64" {
+        return;
+    }
+
+    let guest = fixture("exit_code");
+
+    // No config file on disk: the hash covers the default config's canonical
+    // serialization, and `config.path` stays null.
+    let home = unique_temp_dir("config-home");
+    let first = unique_temp_dir("config-first").join("run.json");
+    let second = unique_temp_dir("config-second").join("run.json");
+    for record_path in [&first, &second] {
+        let output = run_rine_with_env(
+            &guest,
+            &[],
+            &[
+                ("RINE_RUN_RECORD", record_path.to_str().unwrap()),
+                ("HOME", home.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(42), "the guest must run");
+    }
+    let first: Value = std::fs::read_to_string(&first)
+        .expect("the first run wrote its record")
+        .parse()
+        .unwrap();
+    let second: Value = std::fs::read_to_string(&second)
+        .expect("the second run wrote its record")
+        .parse()
+        .unwrap();
+
+    assert_eq!(field(&first, "config", "path"), Some(&Value::Null));
+    let default_digest = field(&first, "config", "sha256")
+        .and_then(Value::as_str)
+        .expect("the record must carry a config digest");
+    assert!(
+        is_sha256_hex(default_digest),
+        "the config digest must be hex"
+    );
+    // Stable across runs of the same fixture and state.
+    assert_eq!(
+        field(&second, "config", "sha256").and_then(Value::as_str),
+        Some(default_digest),
+        "the config digest must be stable across runs"
+    );
+
+    // A config file on disk: the record names it and hashes the file's
+    // bytes. The app dir is named by the same key the launcher resolves.
+    let home_with_file = unique_temp_dir("config-home-with-file");
+    let app_dir = home_with_file
+        .join(".rine")
+        .join("apps")
+        .join(rine_types::config::app_hash(&guest));
+    std::fs::create_dir_all(&app_dir).expect("the app config dir must be creatable");
+    let config_file = app_dir.join("config.toml");
+    let config_bytes = "windows_version = \"win10\"\n".to_owned();
+    std::fs::write(&config_file, &config_bytes).expect("the config file must be writable");
+
+    let record_path = unique_temp_dir("config-third").join("run.json");
+    let output = run_rine_with_env(
+        &guest,
+        &[],
+        &[
+            ("RINE_RUN_RECORD", record_path.to_str().unwrap()),
+            ("HOME", home_with_file.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(42), "the guest must run");
+    let third: Value = std::fs::read_to_string(&record_path)
+        .expect("the third run wrote its record")
+        .parse()
+        .unwrap();
+    assert_eq!(
+        field(&third, "config", "path").and_then(Value::as_str),
+        Some(
+            config_file
+                .to_str()
+                .expect("the config path is plain ASCII")
+        ),
+    );
+    let file_digest = field(&third, "config", "sha256")
+        .and_then(Value::as_str)
+        .expect("a config digest");
+    assert_eq!(
+        file_digest,
+        digest_of(config_bytes.as_bytes()),
+        "the hash covers the config file's bytes"
+    );
+    assert_ne!(
+        file_digest, default_digest,
+        "the file hash and the default hash differ"
+    );
+}
+
+#[test]
+fn a_guest_that_fails_import_resolution_still_writes_its_record() {
+    if fixture_arch() != "x64" {
+        return;
+    }
+
+    let guest = fixture("unimplemented_import");
+    let home = unique_temp_dir("failed-home");
+    let record_path = unique_temp_dir("failed-record").join("run.json");
+    let output = run_rine_with_env(
+        &guest,
+        &[],
+        &[
+            ("RINE_RUN_RECORD", record_path.to_str().unwrap()),
+            ("HOME", home.to_str().unwrap()),
+        ],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "the failed run answers with the launcher's failure code"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "the guest never reached its entry point"
+    );
+
+    let written = std::fs::read_to_string(&record_path)
+        .unwrap_or_else(|error| panic!("{} must hold the record: {error}", record_path.display()));
+    let record: Value = written.parse().expect("the record must be JSON");
+    assert_eq!(
+        record.get("schema").and_then(Value::as_str),
+        Some("rine-run-record/v1")
+    );
+    let guest_path = field(&record, "guest", "path").and_then(Value::as_str);
+    assert_eq!(guest_path, Some(guest.display().to_string().as_str()));
+    // The loader reached a mapped image, so `loaded` names it.
+    assert!(
+        field(&record, "loaded", "actual_base")
+            .and_then(Value::as_str)
+            .is_some(),
+        "the record names the image the loader mapped"
+    );
+    assert!(
+        field(&record, "config", "sha256")
+            .and_then(Value::as_str)
+            .is_some_and(is_sha256_hex),
+        "the failed record carries the config identity"
+    );
+    assert_eq!(
+        field(&record, "outcome", "exit_code").and_then(Value::as_i64),
+        Some(1)
+    );
+}
+
+#[test]
+fn the_terminate_crash_route_writes_the_record_before_terminating() {
+    if fixture_arch() != "x64" {
+        return;
+    }
+
+    let guest = fixture("set_unhandled_exception_filter");
+    let home = unique_temp_dir("crash-home");
+    let record_path = unique_temp_dir("crash-record").join("run.json");
+    let output = run_rine_with_env(
+        &guest,
+        &[],
+        &[
+            ("RINE_RUN_RECORD", record_path.to_str().unwrap()),
+            ("HOME", home.to_str().unwrap()),
+        ],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(139),
+        "the crash exits 128+SIGSEGV"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("seh_filter_called: ok"),
+        "the guest's own filter ran: {stdout}"
+    );
+
+    let written = std::fs::read_to_string(&record_path)
+        .unwrap_or_else(|error| panic!("{} must hold the record: {error}", record_path.display()));
+    let record: Value = written.parse().expect("the record must be JSON");
+    assert_eq!(
+        record.get("schema").and_then(Value::as_str),
+        Some("rine-run-record/v1")
+    );
+    // The crash ran after the loader mapped the image and before entry returned.
+    assert!(
+        field(&record, "loaded", "actual_base")
+            .and_then(Value::as_str)
+            .is_some(),
+        "the record names the mapped image"
+    );
+    assert!(
+        field(&record, "guest", "sha256")
+            .and_then(Value::as_str)
+            .is_some_and(is_sha256_hex),
+        "the crashed record hashes the guest bytes"
+    );
+    assert_eq!(
+        field(&record, "outcome", "exit_code").and_then(Value::as_i64),
+        Some(139),
+        "the record's outcome names the terminating exit"
+    );
+}

@@ -14,11 +14,13 @@
 //! The launcher stages its record before the guest takes over, and every path
 //! that ends the process calls [`write_run_record`] just before its process
 //! exit call. A guest that returns from its entry point and one that calls
-//! `exit` both end in that call, so both write the record.
+//! `exit` both end in that call; a run that import resolution sinks ends when
+//! the launcher answers with its failure exit; and a guest that faults to a
+//! fatal signal writes from the fault handler, before the `libc::_exit` that
+//! skips every atexit handler.
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 
 use serde::Serialize;
 use tracing::warn;
@@ -65,12 +67,30 @@ pub struct LoadedRun {
     pub relocation_delta: i64,
 }
 
-/// The record a launcher stages before the guest takes over.
+/// The config identity a run consumed. Two runs share a config identity when
+/// their digests match; an engineer comparing two captures reads `config` to
+/// tell whether the runs saw the same configuration.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ConfigRun {
+    /// The path of the config file on disk. A run against the default config
+    /// names no file, so this is `null` while the digest still names one.
+    pub path: Option<String>,
+    /// The sha256 of the config file's bytes — or, with no file on disk, of
+    /// the default config's canonical serialization. Lowercase hex.
+    pub sha256: String,
+}
+
+/// The record a launcher stages before the guest takes over. The launcher
+/// stages it with the loader not yet reached, and fills `loaded` in when the
+/// image maps; a resolution failure keeps `loaded` null, and the record still
+/// names the run.
 #[derive(Clone, Debug)]
 pub struct RunRecord {
     pub rine: RineBuild,
     pub guest: GuestRun,
-    pub loaded: LoadedRun,
+    pub config: ConfigRun,
+    pub loaded: Option<LoadedRun>,
 }
 
 /// How the run ended.
@@ -87,13 +107,15 @@ struct Stamped<'a> {
     schema: &'static str,
     rine: &'a RineBuild,
     guest: &'a GuestRun,
-    loaded: &'a LoadedRun,
+    config: &'a ConfigRun,
+    loaded: &'a Option<LoadedRun>,
     outcome: RunOutcome,
 }
 
 // Owner: the launcher process that loaded the guest image. Staged once, before
-// PE entry, and read by whichever exit call ends the run.
-static STAGED_RECORD: OnceLock<RunRecord> = OnceLock::new();
+// PE entry, and read by whichever exit call ends the run. The lock pairs with
+// the loaded fill, which lands later in the same run.
+static STAGED_RECORD: std::sync::Mutex<Option<RunRecord>> = std::sync::Mutex::new(None);
 
 // Owner: `write_run_record`. The guard keeps the write idempotent across the
 // several exit calls one run can make, so only the first names the exit code.
@@ -103,7 +125,22 @@ static RECORD_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// before it transfers control to the guest entry point. Staging twice keeps
 /// the first record, which is the one the guest's own exit call stamps.
 pub fn stage_run_record(record: RunRecord) {
-    let _ = STAGED_RECORD.set(record);
+    let mut staged = STAGED_RECORD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    staged.get_or_insert(record);
+}
+
+/// Fill the staged record once the loader has mapped the guest image. A
+/// resolution failure leaves `loaded` null, and the record still names the
+/// run. Stages a record only when the run already staged one.
+pub fn stage_mapped_image(loaded: LoadedRun) {
+    let mut staged = STAGED_RECORD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(record) = staged.as_mut() {
+        record.loaded.get_or_insert(loaded);
+    }
 }
 
 /// Writes the staged record, stamped with `exit_code`, to the destination
@@ -111,7 +148,16 @@ pub fn stage_run_record(record: RunRecord) {
 /// destination, writes nothing. Only the first call writes; the exit calls
 /// that end a process run once each, and a crash path may follow one.
 pub fn write_run_record(exit_code: i32) {
-    let Some(record) = STAGED_RECORD.get() else {
+    // A guest that faults calls here from a signal handler, where blocking
+    // for the staging lock would deadlock the fault's own thread. A handler
+    // that cannot take the lock skips the write: a run caught mid-staging
+    // carries a record not yet worth stamping anyway.
+    let record = match STAGED_RECORD.try_lock() {
+        Ok(guard) => guard.clone(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner().clone(),
+    };
+    let Some(record) = record else {
         return;
     };
     let Some(destination) = destination() else {
@@ -121,7 +167,7 @@ pub fn write_run_record(exit_code: i32) {
         return;
     }
 
-    let json = match to_json_string(record, exit_code) {
+    let json = match to_json_string(&record, exit_code) {
         Ok(json) => json,
         Err(error) => {
             warn!(%error, "failed to render the run record");
@@ -142,6 +188,7 @@ pub fn to_json_string(record: &RunRecord, exit_code: i32) -> Result<String, serd
         schema: SCHEMA_TAG,
         rine: &record.rine,
         guest: &record.guest,
+        config: &record.config,
         loaded: &record.loaded,
         outcome: RunOutcome { exit_code },
     })
@@ -183,11 +230,15 @@ mod tests {
                 sha256: "ba52c9".to_owned(),
                 machine: "amd64".to_owned(),
             },
-            loaded: LoadedRun {
+            config: ConfigRun {
+                path: Some("/home/rine/.rine/apps/guest/config.toml".to_owned()),
+                sha256: "c0ffee".to_owned(),
+            },
+            loaded: Some(LoadedRun {
                 actual_base: "0x140000000".to_owned(),
                 size: 4096,
                 relocation_delta: 0,
-            },
+            }),
         }
     }
 
@@ -211,6 +262,10 @@ mod tests {
                     "sha256": "ba52c9",
                     "machine": "amd64",
                 },
+                "config": {
+                    "path": "/home/rine/.rine/apps/guest/config.toml",
+                    "sha256": "c0ffee",
+                },
                 "loaded": {
                     "actual_base": "0x140000000",
                     "size": 4096,
@@ -219,6 +274,21 @@ mod tests {
                 "outcome": { "exit_code": 7 },
             })
         );
+    }
+
+    #[test]
+    fn a_run_that_never_mapped_names_its_sections_null() {
+        let mut record = staged_record();
+        record.loaded = None;
+        record.config.path = None;
+        let document: serde_json::Value =
+            serde_json::from_str(&to_json_string(&record, 1).expect("the record must render"))
+                .expect("the record must parse");
+
+        // The schema reserves null: a failed run names the sections it can,
+        // and the sections it cannot name stay present.
+        assert_eq!(document["config"]["path"], serde_json::Value::Null);
+        assert_eq!(document["loaded"], serde_json::Value::Null);
     }
 
     #[test]

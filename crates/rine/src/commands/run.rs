@@ -13,7 +13,7 @@ use rine_dev_bridge::{
     DevBridge, DevBridgeObserver, DevEventSink, imports_resolved_event, pe_loaded_event,
 };
 use rine_dlls::DllRegistry;
-use rine_types::config::ConfigError;
+use rine_types::config::{AppConfig, ConfigError};
 use rine_types::run_record;
 #[cfg(feature = "dev")]
 use serde::Serialize;
@@ -345,8 +345,45 @@ impl DevBridgeObserver for SnapshotObserver {
     }
 }
 
+/// The config identity this run's record stamps. A config file on disk hashes
+/// over its own bytes and names its path; with none, the digest covers the
+/// canonical serialization of the default config the run executed, stable
+/// across runs of the same fixture and state.
+fn config_identity(
+    mgr: &ConfigManager,
+    exe_path: &Path,
+    app_config: &AppConfig,
+) -> run_record::ConfigRun {
+    let path = mgr.config_path(exe_path);
+    if !path.exists() {
+        return run_record::ConfigRun {
+            path: None,
+            sha256: run_record::sha256_hex(&canonical_config_bytes(app_config)),
+        };
+    }
+    // The run loaded this file — ConfigManager::load already read it — so
+    // this read fails only across a deletion race, and the canonical bytes
+    // then hash the config this run did consume.
+    let bytes = std::fs::read(&path).unwrap_or_else(|_| canonical_config_bytes(app_config));
+    run_record::ConfigRun {
+        path: Some(path.display().to_string()),
+        sha256: run_record::sha256_hex(&bytes),
+    }
+}
+
+/// The canonical form of a config: `serde_json`'s `Value` tree is key-ordered
+/// internally, so going through it sorts every map in the config — equal
+/// configs serialize to equal bytes whatever order their HashMaps hold their
+/// entries in, across processes as well as within one.
+fn canonical_config_bytes(app_config: &AppConfig) -> Vec<u8> {
+    let document = serde_json::to_value(app_config).expect("the config must serialize");
+    serde_json::to_vec(&document).expect("the config document must serialize")
+}
+
 /// Stages the provenance this process will stamp: what build ran, what bytes
-/// executed, and where the loader mapped them.
+/// executed, and what configuration identity the run consumed. The loader has
+/// not mapped yet; [`run_record::stage_mapped_image`] fills `loaded` in when
+/// the map lands, and a run that fails before then keeps it null.
 ///
 /// Owner: the launcher, in the process that loaded the guest image. The record
 /// writes once, at the exit call that ends the run.
@@ -354,10 +391,11 @@ fn stage_run_provenance(
     exe_path: &Path,
     arch: PeArchitecture,
     parsed: &ParsedPe,
-    image: &LoadedImage,
+    mgr: &ConfigManager,
+    app_config: &AppConfig,
 ) {
     // `RINE_RUN_RECORD` names where the record goes; when it is unset, this
-    // run carries no digest cost. Issue #12 adds the other destinations.
+    // run pays no digest cost. Issue #12 adds the other destinations.
     if std::env::var_os(run_record::DESTINATION_ENV).is_none() {
         return;
     }
@@ -374,12 +412,12 @@ fn stage_run_provenance(
             sha256: run_record::sha256_hex(parsed.file_bytes()),
             machine: arch.machine_id().to_owned(),
         },
-        loaded: run_record::LoadedRun {
-            actual_base: image.base().to_string(),
-            size: image.size() as u64,
-            relocation_delta: image.relocation_delta(),
-        },
+        config: config_identity(mgr, exe_path, app_config),
+        loaded: None,
     });
+    // Register at the stage, before import resolution can fail the run into
+    // main's failure exit: every exit call from here writes the record.
+    unsafe { on_exit(write_record_on_exit, std::ptr::null_mut()) };
 }
 
 // glibc's `on_exit` hands a callback the status `exit` was called with, which
@@ -487,8 +525,19 @@ pub fn run(
         "PE parsed"
     );
 
+    // Stage the run record at the parse, before import resolution can fail
+    // the run: glibc's `on_exit` sees the exit code every path ends in, the
+    // launcher's failure exit included. A guest that faults leaves by a
+    // signal handler, which stamps the record before its `libc::_exit`.
+    stage_run_provenance(exe_path, arch, &parsed, &mgr, &app_config);
+
     // 2. Load PE into memory (mmap sections, apply relocations).
     let image = LoadedImage::load(&parsed)?;
+    run_record::stage_mapped_image(run_record::LoadedRun {
+        actual_base: image.base().to_string(),
+        size: image.size() as u64,
+        relocation_delta: image.relocation_delta(),
+    });
     info!(
         base = format_args!("{}", image.base()),
         size = format_args!("{:#x}", image.size()),
@@ -580,12 +629,6 @@ pub fn run(
     let main_tid = current_thread_id();
     let main_entry = image.base().as_usize() as u64 + parsed.pe.entry as u64;
     rine_types::dev_notify!(on_thread_created(-2, main_tid, main_entry));
-
-    // The run record is staged now and written at the exit call that ends the
-    // run. glibc's `on_exit` sees the exit code every path that ends a guest
-    // ends in; a crash that goes to `_exit` deliberately leaves no record.
-    stage_run_provenance(exe_path, arch, &parsed, &image);
-    unsafe { on_exit(write_record_on_exit, std::ptr::null_mut()) };
 
     // 6. Execute the PE entry point.
     let exit_code = rine_common_kernel32::process::run_with_unhandled_exception_filter(|| {
@@ -766,6 +809,38 @@ fn spawn_rine32(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_configs_hash_the_same_hatever_the_environment_order() {
+        let mut first = AppConfig::default();
+        first
+            .environment
+            .insert("SECOND".to_owned(), "b".to_owned());
+        first.environment.insert("FIRST".to_owned(), "a".to_owned());
+        let mut second = AppConfig::default();
+        second
+            .environment
+            .insert("FIRST".to_owned(), "a".to_owned());
+        second
+            .environment
+            .insert("SECOND".to_owned(), "b".to_owned());
+
+        let digest = |config: &AppConfig| run_record::sha256_hex(&canonical_config_bytes(config));
+        assert_eq!(
+            digest(&first),
+            digest(&second),
+            "the map-backed config hashes serialize in key order"
+        );
+
+        let text = String::from_utf8(canonical_config_bytes(&first))
+            .expect("the canonical bytes are UTF-8");
+        let first_key = text.find("\"FIRST\"").expect("the key lands in the bytes");
+        let second_key = text.find("\"SECOND\"").expect("the key lands in the bytes");
+        assert!(
+            first_key < second_key,
+            "the canonical bytes order map keys, not the map's order: {text}"
+        );
+    }
 
     #[test]
     fn spawn_rine32_returns_error_for_missing_helper() {
