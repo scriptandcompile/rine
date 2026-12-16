@@ -177,6 +177,21 @@ int main(void) {
         puts("FAIL: TextOutA(second cycle)");
         return 1;
     }
+    HDC buffer2 = CreateCompatibleDC(dc2);
+    HBITMAP bitmap2 = CreateCompatibleBitmap(dc2, 16, 16);
+    if (!buffer2 || !bitmap2) {
+        puts("FAIL: CreateCompatibleDC/CreateCompatibleBitmap(second cycle)");
+        return 1;
+    }
+    SelectObject(buffer2, bitmap2);
+    if (!BitBlt(buffer2, 0, 0, 16, 16, dc2, 0, 0, SRCCOPY)) {
+        puts("FAIL: memory-DC round trip(second cycle)");
+        return 1;
+    }
+    if (!DeleteDC(buffer2)) {
+        puts("FAIL: DeleteDC(second memory DC)");
+        return 1;
+    }
     PAINTSTRUCT ps2;
     HDC paint2 = BeginPaint(second, &ps2);
     if (!paint2 || !TextOutA(paint2, 10, 10, kText, 5)) {
