@@ -24,10 +24,7 @@ fn x86_binary_dispatches_to_rine32_helper() {
     let output = run_rine_with_env(
         &pe,
         &[],
-        &[
-            ("RUST_LOG", "off"),
-            ("RINE_RINE32_HELPER", helper.to_string_lossy().as_ref()),
-        ],
+        &[("RINE_RINE32_HELPER", helper.to_string_lossy().as_ref())],
     );
 
     assert!(
@@ -56,10 +53,7 @@ fn x86_binary_without_helper_fails_with_hint() {
     let output = run_rine_with_env(
         &pe,
         &[],
-        &[
-            ("RUST_LOG", "off"),
-            ("RINE_RINE32_HELPER", "/definitely/nonexistent/path/rine32"),
-        ],
+        &[("RINE_RINE32_HELPER", "/definitely/nonexistent/path/rine32")],
     );
 
     assert!(
@@ -148,10 +142,7 @@ fn x86_dispatch_exports_window_host_socket() {
     let output = run_rine_with_env(
         &pe,
         &[],
-        &[
-            ("RUST_LOG", "off"),
-            ("RINE_RINE32_HELPER", helper.to_string_lossy().as_ref()),
-        ],
+        &[("RINE_RINE32_HELPER", helper.to_string_lossy().as_ref())],
     );
 
     assert!(

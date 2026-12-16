@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use tracing::{error, info};
+use tracing::info;
 
 use crate::config::manager::ConfigManager;
 
@@ -21,7 +21,7 @@ pub fn show_config_dashboard() -> ExitCode {
     match std::process::Command::new(&config_bin).spawn() {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
-            error!(
+            eprintln!(
                 "failed to launch rine-config ({}): {e}\n\
                  hint: make sure rine-config is built (`cargo build -p rine-config`)",
                 config_bin.display()
@@ -41,7 +41,7 @@ pub fn show_config(exe_path: &Path) -> ExitCode {
     let cfg = match mgr.load(exe_path) {
         Ok(c) => c,
         Err(e) => {
-            error!("{e}");
+            eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     };
@@ -51,7 +51,7 @@ pub fn show_config(exe_path: &Path) -> ExitCode {
         match mgr.save(exe_path, &cfg) {
             Ok(p) => info!("created default config: {}", p.display()),
             Err(e) => {
-                error!("{e}");
+                eprintln!("{e}");
                 return ExitCode::FAILURE;
             }
         }
@@ -84,7 +84,7 @@ pub fn show_config(exe_path: &Path) -> ExitCode {
     {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
-            error!(
+            eprintln!(
                 "failed to launch rine-config ({}): {e}\n\
                  hint: make sure rine-config is built (`cargo build -p rine-config`)",
                 config_bin.display()

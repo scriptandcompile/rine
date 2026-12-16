@@ -1,7 +1,5 @@
 use std::process::ExitCode;
 
-use tracing::error;
-
 use crate::integration::desktop;
 
 pub fn desktop_status_cmd() -> ExitCode {
@@ -11,7 +9,7 @@ pub fn desktop_status_cmd() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            error!("{e}");
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
     }
@@ -27,7 +25,7 @@ pub fn install_desktop_cmd() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            error!("{e}");
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
     }
@@ -40,7 +38,7 @@ pub fn uninstall_desktop_cmd() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            error!("{e}");
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
     }

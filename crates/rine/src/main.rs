@@ -10,7 +10,7 @@ mod subsys;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser};
-use tracing::error;
+use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 
 use crate::cli::Cli;
 use crate::commands::*;
@@ -47,7 +47,16 @@ pub extern "C" fn rine_last_error_get() -> u32 {
 }
 
 fn main() -> ExitCode {
+    // rine's own logs are opt-in (issue #9). The default directive is `off`,
+    // so a default run puts the guest's output on stderr only. `RUST_LOG`
+    // brings the log lines back, per level or per target, and they keep
+    // landing on stderr.
+    let log_filter = EnvFilter::builder()
+        .with_default_directive(LevelFilter::OFF.into())
+        .from_env_lossy();
+
     tracing_subscriber::fmt()
+        .with_env_filter(log_filter)
         .with_target(false)
         .with_writer(std::io::stderr)
         .init();
@@ -94,7 +103,7 @@ fn main() -> ExitCode {
     // Warn if --dev is used without the dev feature.
     #[cfg(not(feature = "dev"))]
     if cli.dev {
-        error!(
+        eprintln!(
             "--dev requires rine to be built with the `dev` feature: cargo build --features dev"
         );
         return ExitCode::FAILURE;
@@ -120,7 +129,7 @@ fn main() -> ExitCode {
                 };
             }
             Err(e) => {
-                error!(
+                eprintln!(
                     "failed to launch rine-dev ({}): {e}\n\
                      hint: make sure rine-dev is built (`cargo build -p rine-dev`)",
                     dev_bin.display()
@@ -165,7 +174,7 @@ fn main() -> ExitCode {
                 };
             }
             Err(e) => {
-                error!(
+                eprintln!(
                     "failed to launch rine-dev ({}): {e}\n\
                      hint: make sure rine-dev is built (`cargo build -p rine-dev`)",
                     dev_bin.display()
@@ -178,7 +187,9 @@ fn main() -> ExitCode {
     match run(exe_path, &cli) {
         Ok(infallible) => match infallible {},
         Err(e) => {
-            error!("{e}");
+            // The failed run answers with a user-facing report, not a log
+            // line. It stays on stderr whatever `RUST_LOG` says (issue #9).
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
     }

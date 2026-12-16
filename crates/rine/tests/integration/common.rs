@@ -55,6 +55,13 @@ fn helper_path_for_x86() -> Option<PathBuf> {
     candidate.exists().then_some(candidate)
 }
 
+/// rine's logging is opt-in (issue #9). The helpers start the launcher with no
+/// `RUST_LOG` at all, so a test that wants rine's log lines sets the directive
+/// on its own run.
+fn without_harness_logging(cmd: &mut Command) {
+    cmd.env_remove("RUST_LOG");
+}
+
 pub fn run_rine(fixture_path: &Path, extra_args: &[&str]) -> Output {
     let rine = env!("CARGO_BIN_EXE_rine");
     let mut cmd = Command::new(rine);
@@ -62,7 +69,7 @@ pub fn run_rine(fixture_path: &Path, extra_args: &[&str]) -> Output {
     for arg in extra_args {
         cmd.arg(arg);
     }
-    cmd.env("RUST_LOG", "off");
+    without_harness_logging(&mut cmd);
     if fixture_arch() == "x86"
         && std::env::var_os("RINE_RINE32_HELPER").is_none()
         && let Some(helper) = helper_path_for_x86()
@@ -80,7 +87,7 @@ pub fn run_rine_flags(flags: &[&str]) -> Output {
     for flag in flags {
         cmd.arg(flag);
     }
-    cmd.env("RUST_LOG", "off");
+    without_harness_logging(&mut cmd);
     cmd.output().expect("failed to execute rine")
 }
 
@@ -95,7 +102,7 @@ pub fn run_rine_with_env(
     for arg in extra_args {
         cmd.arg(arg);
     }
-    cmd.env("RUST_LOG", "off");
+    without_harness_logging(&mut cmd);
     if fixture_arch() == "x86"
         && std::env::var_os("RINE_RINE32_HELPER").is_none()
         && let Some(helper) = helper_path_for_x86()

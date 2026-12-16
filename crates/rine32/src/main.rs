@@ -19,7 +19,8 @@ use rine_types::config::{
 };
 use rine_types::os::{VersionInfo, set_version};
 use thiserror::Error;
-use tracing::{error, info};
+use tracing::info;
+use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 
 /// Accessor for the one device-context state (issue #2).
 ///
@@ -288,7 +289,15 @@ enum Run32Error {
 }
 
 fn main() -> ExitCode {
+    // The x86 helper runtime keeps its logs opt-in (issue #9). The default
+    // directive is `off`, so a default run puts the guest's output on stderr
+    // only. `RUST_LOG` brings the log lines back, per level or per target.
+    let log_filter = EnvFilter::builder()
+        .with_default_directive(LevelFilter::OFF.into())
+        .from_env_lossy();
+
     tracing_subscriber::fmt()
+        .with_env_filter(log_filter)
         .with_target(false)
         .with_writer(std::io::stderr)
         .init();
@@ -310,7 +319,9 @@ fn main() -> ExitCode {
     match run(&exe_path, &cli.exe_args) {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => {
-            error!("{e}");
+            // The failed run answers with a user-facing report, not a log
+            // line. It stays on stderr whatever `RUST_LOG` says (issue #9).
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
     }
@@ -547,7 +558,7 @@ fn show_config(exe_path: &Path) -> ExitCode {
     let cfg = match rine_types::config::load_config(exe_path) {
         Ok(c) => c,
         Err(e) => {
-            error!("{e}");
+            eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     };
@@ -556,7 +567,7 @@ fn show_config(exe_path: &Path) -> ExitCode {
     if !path.exists()
         && let Err(e) = rine_types::config::save_config(exe_path, &cfg)
     {
-        error!("{e}");
+        eprintln!("{e}");
         return ExitCode::FAILURE;
     }
 
@@ -584,7 +595,7 @@ fn show_config(exe_path: &Path) -> ExitCode {
     {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
-            error!(
+            eprintln!(
                 "failed to launch rine-config ({}): {e}\n\
                  hint: make sure rine-config is built (`cargo build -p rine-config`)",
                 config_bin.display()

@@ -1,7 +1,5 @@
 use std::process::ExitCode;
 
-use tracing::error;
-
 use crate::integration::context_menu;
 
 pub fn context_menu_status_cmd() -> ExitCode {
@@ -11,7 +9,7 @@ pub fn context_menu_status_cmd() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            error!("{e}");
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
     }
@@ -24,7 +22,7 @@ pub fn install_context_menu_cmd() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            error!("{e}");
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
     }
@@ -37,7 +35,7 @@ pub fn uninstall_context_menu_cmd() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            error!("{e}");
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
     }

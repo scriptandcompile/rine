@@ -128,6 +128,14 @@ generates the wrappers.
 - Keep the guest's stderr clean: rine's own logs must not interleave into
   the guest's stdio. The oracle wire contract (roadmap R1) makes stderr a
   parsed channel; new logging goes to the configurable sink, not stderr.
+- rine's logs are opt-in (issue #9). Both launchers layer an `EnvFilter`
+  under the fmt subscriber, and the default directive is `off`. A default run
+  puts the guest's output on stderr only.
+- `RUST_LOG` brings the log lines back, per level or per target. The enabled
+  channel stays on stderr: the wire contract wants a default that is clean,
+  not a relocated sink.
+- A user-facing report is not a log line. The launcher prints one with
+  `eprintln!`, never `error!`, so the default `off` cannot silence it.
 - Structured developer events go through `dev_notify!` / `rine-channel`, not
   free-form logs.
 
