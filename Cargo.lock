@@ -3781,7 +3781,6 @@ name = "rine-common-ntdll"
 version = "0.1.4"
 dependencies = [
  "libc",
- "rine-dlls",
  "rine-types",
  "text",
  "tracing",
@@ -3818,10 +3817,6 @@ dependencies = [
 [[package]]
 name = "rine-common-ws2_32"
 version = "0.1.4"
-dependencies = [
- "rine-channel",
- "rine-types",
-]
 
 [[package]]
 name = "rine-config"
@@ -3926,8 +3921,6 @@ dependencies = [
 name = "rine-types"
 version = "0.1.4"
 dependencies = [
- "bitflags 2.13.2",
- "environment-runtime",
  "libc",
  "serde",
  "serial_test",
@@ -4090,7 +4083,6 @@ name = "rine64-kernel32"
 version = "0.1.4"
 dependencies = [
  "libc",
- "nix 0.32.0",
  "rine-common-kernel32",
  "rine-dll-build",
  "rine-dlls",
@@ -4118,7 +4110,6 @@ name = "rine64-ntdll"
 version = "0.1.4"
 dependencies = [
  "libc",
- "nix 0.32.0",
  "rine-common-ntdll",
  "rine-dll-build",
  "rine-dlls",

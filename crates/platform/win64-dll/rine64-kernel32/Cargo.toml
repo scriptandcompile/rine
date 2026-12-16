@@ -14,7 +14,6 @@ rine-dlls = { workspace = true }
 rine-common-kernel32 = { workspace = true }
 rine-types = { workspace = true }
 libc = { workspace = true }
-nix = { workspace = true }
 tracing = { workspace = true }
 text = { workspace = true }
 

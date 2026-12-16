@@ -10,9 +10,7 @@ serde = ["dep:serde"]
 config = ["serde", "dep:toml", "dep:thiserror"]
 
 [dependencies]
-bitflags = { workspace = true }
 text = { workspace = true }
-environment-runtime = { workspace = true }
 threading-runtime = { workspace = true }
 serde = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
