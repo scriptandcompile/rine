@@ -7,7 +7,7 @@ use rine_common_kernel32::process::{
 const CHILD_ENV: &str = "RINE_FAULT_FILTER_CHILD";
 const FILTER_MARKER: &[u8] = b"RINE_UNHANDLED_FILTER_CALLED\n";
 
-unsafe extern "system" fn test_top_level_filter(_exception_ptr: usize) -> i32 {
+fn mark_filter_call() -> i32 {
     unsafe {
         libc::write(
             libc::STDERR_FILENO,
@@ -16,6 +16,16 @@ unsafe extern "system" fn test_top_level_filter(_exception_ptr: usize) -> i32 {
         );
     }
     1
+}
+
+#[cfg(all(target_arch = "x86", target_pointer_width = "32"))]
+unsafe extern "stdcall" fn test_top_level_filter(_exception_ptr: usize) -> i32 {
+    mark_filter_call()
+}
+
+#[cfg(not(all(target_arch = "x86", target_pointer_width = "32")))]
+unsafe extern "system" fn test_top_level_filter(_exception_ptr: usize) -> i32 {
+    mark_filter_call()
 }
 
 #[test]

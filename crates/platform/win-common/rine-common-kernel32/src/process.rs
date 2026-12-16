@@ -532,6 +532,20 @@ pub fn set_unhandled_exception_filter(_filter: usize, // LPTOP_LEVEL_EXCEPTION_F
 
 /// Call the currently installed top-level exception filter, if one exists.
 ///
+/// A Windows `LPTOP_LEVEL_EXCEPTION_FILTER` is `WINAPI` (stdcall). On a
+/// 32-bit Linux host the callee pops its own argument, so calling the stored
+/// filter through a cdecl (`extern "C"`/`extern "system"`) signature pops the
+/// argument a second time and corrupts the caller's frame right after the
+/// callback returns. `extern "system"` is ABI-correct on Windows and x86-64
+/// Linux; on i586 Linux it is cdecl, so there the pointer carries the
+/// `stdcall` ABI instead.
+#[cfg(all(target_arch = "x86", target_pointer_width = "32"))]
+pub type TopLevelExceptionFilter = unsafe extern "stdcall" fn(usize) -> i32;
+#[cfg(not(all(target_arch = "x86", target_pointer_width = "32")))]
+pub type TopLevelExceptionFilter = unsafe extern "system" fn(usize) -> i32;
+
+/// Call the currently installed top-level exception filter, if one exists.
+///
 /// # Arguments
 /// * `exception_pointers` - Placeholder pointer to exception context.
 ///
@@ -544,7 +558,6 @@ pub fn invoke_unhandled_exception_filter(exception_pointers: usize) -> Option<i3
         return None;
     }
 
-    type TopLevelExceptionFilter = unsafe extern "system" fn(usize) -> i32;
     let callback: TopLevelExceptionFilter = unsafe { std::mem::transmute(filter) };
     Some(unsafe { callback(exception_pointers) })
 }
@@ -781,10 +794,20 @@ mod tests {
     static FILTER_CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
     static LAST_EXCEPTION_PTR: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-    unsafe extern "system" fn test_top_level_filter(exception_ptr: usize) -> i32 {
+    fn record_filter_call(exception_ptr: usize) -> i32 {
         LAST_EXCEPTION_PTR.store(exception_ptr, Ordering::SeqCst);
         FILTER_CALL_COUNT.fetch_add(1, Ordering::SeqCst);
         1
+    }
+
+    #[cfg(all(target_arch = "x86", target_pointer_width = "32"))]
+    unsafe extern "stdcall" fn test_top_level_filter(exception_ptr: usize) -> i32 {
+        record_filter_call(exception_ptr)
+    }
+
+    #[cfg(not(all(target_arch = "x86", target_pointer_width = "32")))]
+    unsafe extern "system" fn test_top_level_filter(exception_ptr: usize) -> i32 {
+        record_filter_call(exception_ptr)
     }
 
     // ── split_cmd_line ───────────────────────────────────────────
