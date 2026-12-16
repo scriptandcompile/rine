@@ -708,6 +708,10 @@ fn paint_native_background(window: &Window, background: ClassBackground) {
         return;
     };
 
+    // Xlib hands the id back as a host long; the cast narrows it to X11's
+    // 32-bit id on x86_64 and is redundant on i686, where the type is
+    // already u32 and clippy flags the cast.
+    #[allow(clippy::unnecessary_cast)]
     let x11_window = match window_handle.as_raw() {
         RawWindowHandle::Xlib(handle) => handle.window as u32,
         RawWindowHandle::Xcb(handle) => handle.window.get(),
@@ -751,6 +755,10 @@ fn present_composed_frame(parent: HWND, window: &Window) -> bool {
         return false;
     };
 
+    // Xlib hands the id back as a host long; the cast narrows it to X11's
+    // 32-bit id on x86_64 and is redundant on i686, where the type is
+    // already u32 and clippy flags the cast.
+    #[allow(clippy::unnecessary_cast)]
     let x11_window = match window_handle.as_raw() {
         RawWindowHandle::Xlib(handle) => handle.window as u32,
         RawWindowHandle::Xcb(handle) => handle.window.get(),
