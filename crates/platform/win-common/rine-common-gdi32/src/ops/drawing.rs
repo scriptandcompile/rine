@@ -2,6 +2,8 @@ use super::*;
 
 use crate::fonts::{TextRender, rasterize_text};
 use crate::surface::PixelSurface;
+use rine_types::errors::ERROR_INVALID_HANDLE;
+use rine_types::last_error::set_last_error;
 
 /// Inks the glyph coverage laid out by the module's one text renderer
 /// ([`rasterize_text`]) onto a drawing target: a [`Surface`] for the
@@ -364,13 +366,21 @@ pub unsafe fn bit_blt(
         return BOOL::FALSE;
     }
 
+    // If either handle names no live DC in the one table — released,
+    // foreign, or never created — the call fails with the last error set.
     let dest_target = match resolve_blit_target(state, hdc_dest) {
         Some(target) => target,
-        None => return BOOL::FALSE,
+        None => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            return BOOL::FALSE;
+        }
     };
     let src_target = match resolve_blit_target(state, hdc_src) {
         Some(target) => target,
-        None => return BOOL::FALSE,
+        None => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            return BOOL::FALSE;
+        }
     };
 
     // Snapshot the source pixels: destination and source can name the same
@@ -818,7 +828,15 @@ mod tests {
 
             assert_eq!(bit_blt(&mut state, win, rect, mem, rect, 0x00FF_00FF), BOOL::FALSE);
             assert_eq!(bit_blt(&mut state, 0xDEAD, rect, mem, rect, SRCCOPY), BOOL::FALSE);
+            assert_eq!(
+                rine_types::last_error::get_last_error(),
+                rine_types::errors::ERROR_INVALID_HANDLE
+            );
             assert_eq!(bit_blt(&mut state, win, rect, 0xDEAD, rect, SRCCOPY), BOOL::FALSE);
+            assert_eq!(
+                rine_types::last_error::get_last_error(),
+                rine_types::errors::ERROR_INVALID_HANDLE
+            );
         }
     }
 }

@@ -2,6 +2,7 @@ pub mod date_time;
 pub mod dev_hooks;
 pub mod errors;
 pub mod handles;
+pub mod last_error;
 pub mod locale;
 pub mod memory;
 pub mod os;

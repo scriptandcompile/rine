@@ -30,8 +30,8 @@ pub use drawing::{
 pub use object_ops::{
     LogicalFontInfo, acquire_window_dc, create_compatible_bitmap, create_compatible_dc,
     create_font, create_font_a, create_font_w, create_pen, create_solid_brush, delete_dc,
-    delete_object, get_logical_font_info, get_stock_object, release_window_dc, select_object,
-    set_bk_mode, set_map_mode,
+    delete_object, get_logical_font_info, get_stock_object, release_window_dc,
+    release_window_device_contexts, select_object, set_bk_mode, set_map_mode,
 };
 pub use text::{
     get_text_extent_point, get_text_extent_point_a, get_text_extent_point32, text_out,

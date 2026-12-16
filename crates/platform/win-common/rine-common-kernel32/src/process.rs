@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsStr};
 use std::panic::{UnwindSafe, catch_unwind, resume_unwind};
@@ -6,7 +5,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use rine_types::errors::{BOOL, ERROR_SUCCESS};
+use rine_types::errors::BOOL;
 use rine_types::handles::{
     HANDLE, HandleEntry, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, handle_table,
 };
@@ -38,9 +37,9 @@ const FATAL_SIGNALS: [i32; 5] = [
     libc::SIGABRT,
 ];
 
-thread_local! {
-    static LAST_ERROR_CODE: Cell<u32> = const { Cell::new(ERROR_SUCCESS) };
-}
+// The last-error value lives in [`rine_types::last_error`] so that every DLL
+// image — this one, user32, gdi32 — reports the failure the guest sees
+// (issue #5).
 
 pub fn cached_cmd_line() -> &'static CmdLineCache {
     CMD_LINE.get_or_init(|| {
@@ -487,9 +486,9 @@ pub fn get_exit_code_process(process_handle: HANDLE) -> Option<u32> {
 /// Get the last error code for the current thread.
 ///
 /// # Returns
-/// The thread-local last-error value.
+/// The calling thread's last-error value, shared with the other DLL images.
 pub fn get_last_error() -> u32 {
-    LAST_ERROR_CODE.with(Cell::get)
+    rine_types::last_error::get_last_error()
 }
 
 /// Set the last error code for the current thread.
@@ -498,7 +497,7 @@ pub fn get_last_error() -> u32 {
 /// * `error_code` - The Win32 error code to store as the current thread's
 ///   last-error value.
 pub fn set_last_error(error_code: u32) {
-    LAST_ERROR_CODE.with(|last_error_code| last_error_code.set(error_code));
+    rine_types::last_error::set_last_error(error_code);
 }
 
 /// Install a top-level exception filter.

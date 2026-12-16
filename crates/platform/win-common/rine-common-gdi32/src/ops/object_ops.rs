@@ -1,4 +1,6 @@
 use super::*;
+use rine_types::errors::ERROR_INVALID_HANDLE;
+use rine_types::last_error::set_last_error;
 
 #[derive(Debug, Clone)]
 pub struct LogicalFontInfo {
@@ -148,12 +150,39 @@ pub fn acquire_window_dc(state: &mut GdiState, hwnd: usize, width: i32, height: 
 pub fn release_window_dc(state: &mut GdiState, hdc: usize, hwnd: usize) -> bool {
     match state.dcs.get(&hdc) {
         Some(dc) if dc.owner_hwnd() == Some(hwnd) => {}
-        _ => return false,
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            return false;
+        }
     }
 
     state.dcs.remove(&hdc);
     rine_types::dev_notify!(on_handle_closed(hdc as i64));
     true
+}
+
+/// Releases the device contexts and the surface owned by a window.
+///
+/// Window destroy calls this: every record bound to `hwnd` leaves the one DC
+/// table and the surface those DCs drew into goes with them. A recycled HWND
+/// number therefore never inherits a destroyed window's records: the freed
+/// handle answers with the documented failure.
+///
+/// # Arguments
+/// * `hwnd`: The raw window handle whose records are released.
+pub fn release_window_device_contexts(state: &mut GdiState, hwnd: usize) {
+    let closed: Vec<usize> = state
+        .dcs
+        .iter()
+        .filter(|(_, dc)| dc.owner_hwnd() == Some(hwnd))
+        .map(|(handle, _)| *handle)
+        .collect();
+
+    for handle in closed {
+        state.dcs.remove(&handle);
+        rine_types::dev_notify!(on_handle_closed(handle as i64));
+    }
+    state.release_window_surface(hwnd);
 }
 
 /// Deletes a device context (DC) and all GDI objects owned by it.
@@ -174,9 +203,14 @@ pub fn release_window_dc(state: &mut GdiState, hdc: usize, hwnd: usize) -> bool 
 /// still in use.
 pub unsafe fn delete_dc(state: &mut GdiState, hdc: usize) -> BOOL {
     let Some(dc) = state.dcs.get(&hdc) else {
+        set_last_error(ERROR_INVALID_HANDLE);
         return BOOL::FALSE;
     };
     if dc.owner_hwnd().is_some() {
+        // A window DC is released with `ReleaseDC`, never deleted: the
+        // handle is valid but not deletable, which Win32 reports as a
+        // failure of the handle argument.
+        set_last_error(ERROR_INVALID_HANDLE);
         return BOOL::FALSE;
     }
     let Some(dc) = state.dcs.remove(&hdc) else {
@@ -617,10 +651,14 @@ pub unsafe fn select_object(state: &mut GdiState, hdc: usize, object: usize) -> 
         Some(GdiObject::Brush(_)) => SelectedObjectKind::Brush,
         Some(GdiObject::Pen(_)) => SelectedObjectKind::Pen,
         Some(GdiObject::Font(_)) => SelectedObjectKind::Font,
-        None => return 0,
+        None => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
     };
 
     let Some(dc) = state.dcs.get_mut(&hdc) else {
+        set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     };
 
@@ -680,6 +718,7 @@ pub unsafe fn delete_object(state: &mut GdiState, object: usize) -> BOOL {
 mod tests {
     use super::*;
     use crate::objects::GdiObject;
+    use crate::ops::{get_text_extent_point, text_out};
     use crate::state::{GDI_HANDLE_BASE, GdiState};
     use std::ffi::CString;
 
@@ -782,6 +821,68 @@ mod tests {
         // A released DC is gone from the table: double release fails.
         assert!(!unsafe { release_window_dc(&mut state, hdc, 0x111) });
         assert_eq!(unsafe { select_object(&mut state, hdc, 1) }, 0);
+    }
+
+    #[test]
+    fn destroying_a_window_drops_its_dcs_and_surface_from_the_table() {
+        let mut state = GdiState::default();
+        let first = unsafe { acquire_window_dc(&mut state, 0x111, 20, 10) };
+        let second = unsafe { acquire_window_dc(&mut state, 0x111, 20, 10) };
+        let other = unsafe { acquire_window_dc(&mut state, 0x222, 20, 10) };
+        let memory = unsafe { create_compatible_dc(&mut state, 0) };
+
+        // The window was destroyed without releasing its DCs: the records go
+        // with it, so a recycled HWND can never inherit them.
+        release_window_device_contexts(&mut state, 0x111);
+
+        // The released records reject every drawing and object call…
+        assert_eq!(text_out(&mut state, first, 0, 0, "x"), BOOL::FALSE);
+        assert_eq!(text_out(&mut state, second, 0, 0, "x"), BOOL::FALSE);
+        assert_eq!(unsafe { select_object(&mut state, first, 1) }, 0);
+        assert!(get_text_extent_point(&state, first, "x").is_none());
+        // …and the surface the window owned is gone, too.
+        assert!(state.window_surface(0x111).is_none());
+
+        // Other windows' and memory DCs stay usable.
+        assert!(get_text_extent_point(&state, other, "x").is_some());
+        let brush = unsafe { create_solid_brush(&mut state, 0x002040) };
+        assert_eq!(unsafe { select_object(&mut state, memory, brush) }, 0);
+    }
+
+    #[test]
+    fn released_records_report_the_documented_failure_with_last_error() {
+        let mut state = GdiState::default();
+        let window_dc = unsafe { acquire_window_dc(&mut state, 0x111, 20, 10) };
+        release_window_device_contexts(&mut state, 0x111);
+
+        rine_types::last_error::set_last_error(rine_types::errors::ERROR_SUCCESS);
+
+        assert_eq!(unsafe { select_object(&mut state, window_dc, 1) }, 0);
+        assert_eq!(
+            rine_types::last_error::get_last_error(),
+            rine_types::errors::ERROR_INVALID_HANDLE
+        );
+
+        // DeleteDC of a destroyed window's DC — and of the window DC while
+        // still bound — both fail as invalid-handle for the guest.
+        assert_eq!(unsafe { delete_dc(&mut state, window_dc) }, BOOL::FALSE);
+        assert_eq!(
+            rine_types::last_error::get_last_error(),
+            rine_types::errors::ERROR_INVALID_HANDLE
+        );
+        let live_dc = unsafe { acquire_window_dc(&mut state, 0x222, 20, 10) };
+        assert_eq!(unsafe { delete_dc(&mut state, live_dc) }, BOOL::FALSE);
+        assert_eq!(
+            rine_types::last_error::get_last_error(),
+            rine_types::errors::ERROR_INVALID_HANDLE
+        );
+
+        // Wrong-owner release fails the same documented way.
+        assert!(!release_window_dc(&mut state, live_dc, 0x333));
+        assert_eq!(
+            rine_types::last_error::get_last_error(),
+            rine_types::errors::ERROR_INVALID_HANDLE
+        );
     }
 
     #[test]

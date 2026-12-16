@@ -140,8 +140,10 @@ pub unsafe fn destroy_window(
     destroy_native_window(hwnd);
 
     if WINDOW_MANAGER.destroy_window(hwnd) {
-        // The window's surface belongs to the window: it goes with it.
-        rine_common_gdi32::release_window_surface(hwnd.as_raw());
+        // The window's device contexts and surface belong to the window: they
+        // go with it, so a recycled HWND never inherits their records.
+        rine_common_gdi32::release_window_device_contexts(hwnd.as_raw());
+        crate::device_context::discard_paint_sessions(hwnd);
         rine_types::dev_notify!(on_handle_closed(hwnd.as_raw() as i64));
         BOOL::TRUE
     } else {

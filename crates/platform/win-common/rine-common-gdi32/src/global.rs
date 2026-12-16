@@ -41,6 +41,10 @@ pub fn release_window_surface(hwnd: usize) {
     with_gdi_state(|state| ops::release_window_surface(state, hwnd))
 }
 
+pub fn release_window_device_contexts(hwnd: usize) {
+    with_gdi_state(|state| ops::release_window_device_contexts(state, hwnd))
+}
+
 pub fn window_surface_pixels(hwnd: usize) -> Option<(u32, u32, Vec<u32>)> {
     with_gdi_state(|state| ops::window_surface_pixels(state, hwnd))
 }

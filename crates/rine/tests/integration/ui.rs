@@ -4,3 +4,5 @@ mod dialogs;
 mod gdi;
 #[path = "ui/window.rs"]
 mod window;
+#[path = "ui/dc_lifecycle.rs"]
+mod dc_lifecycle;

@@ -1,4 +1,6 @@
 use super::*;
+use rine_types::errors::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
+use rine_types::last_error::set_last_error;
 
 /// The Device Context module's text drawing: `TextOut` inks the selected
 /// font's glyph coverage into the DC's drawing target — the window's own
@@ -20,6 +22,7 @@ use super::*;
 /// report, so the call fails rather than claiming an empty success.
 pub fn text_out(state: &mut GdiState, hdc: usize, x: i32, y: i32, text: &str) -> BOOL {
     let Some(dc) = state.dcs.get(&hdc) else {
+        set_last_error(ERROR_INVALID_HANDLE);
         return BOOL::FALSE;
     };
     // DcKind is Copy: the kind decides before `state` is borrowed mutably.
@@ -99,10 +102,12 @@ pub unsafe fn get_text_extent_point_a(
     size: *mut Size,
 ) -> BOOL {
     if size.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
         return BOOL::FALSE;
     }
 
     let Some(measured) = get_text_extent_point(state, hdc, text) else {
+        set_last_error(ERROR_INVALID_HANDLE);
         return BOOL::FALSE;
     };
 
@@ -155,10 +160,12 @@ pub unsafe fn write_text_extent_point32(
     size: *mut Size,
 ) -> BOOL {
     if size.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
         return BOOL::FALSE;
     }
 
     let Some(measured) = get_text_extent_point32(state, hdc, text) else {
+        set_last_error(ERROR_INVALID_HANDLE);
         return BOOL::FALSE;
     };
 
@@ -400,6 +407,22 @@ mod tests {
     fn text_out_rejects_unknown_dcs_and_windows_without_surfaces() {
         let mut state = GdiState::default();
         assert_eq!(text_out(&mut state, 0xDEADBEEF, 0, 0, "x"), BOOL::FALSE);
+        // The released/unknown handle reports the documented failure with a
+        // last-error value the guest can read.
+        assert_eq!(
+            rine_types::last_error::get_last_error(),
+            rine_types::errors::ERROR_INVALID_HANDLE
+        );
+
+        let mut measured = Size::default();
+        assert_eq!(
+            unsafe { get_text_extent_point_a(&state, 0xDEADBEEF, "x", &mut measured) },
+            BOOL::FALSE
+        );
+        assert_eq!(
+            rine_types::last_error::get_last_error(),
+            rine_types::errors::ERROR_INVALID_HANDLE
+        );
 
         // A window whose client area was unusable never got a surface; its
         // DC measures but cannot ink.

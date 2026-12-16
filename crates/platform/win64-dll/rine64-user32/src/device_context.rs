@@ -80,15 +80,18 @@ pub unsafe extern "win64" fn GetWindowDC(hwnd: HWND) -> HDC {
 ///
 /// # Returns
 /// 1 if the DC was released, 0 if the DC was not acquired for the given
-/// window or is not a valid window-DC handle.
+/// window, is not a window-DC handle, or was already released — with the
+/// last error set to `ERROR_INVALID_HANDLE`. A window that has been
+/// destroyed reports this way too: its device contexts and surface left the
+/// one DC table when the window was destroyed.
 ///
-/// # Notes — incomplete elements
+/// # Notes
 ///
 /// - Releases the DC's entry from the one DC table; objects still selected
 ///   into the DC are not deleted.
 /// - A memory DC from `CreateCompatibleDC` must be deleted with `DeleteDC`;
 ///   `ReleaseDC` fails for it, matching Win32.
-#[rine_dlls::partial]
+#[rine_dlls::implemented]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32 {
@@ -115,11 +118,18 @@ pub unsafe extern "win64" fn BeginPaint(hwnd: HWND, paint: *mut PaintStruct) -> 
     common::begin_paint(hwnd, paint)
 }
 
-/// EndPaint — ends a paint session started by `BeginPaint`.
+/// EndPaint — ends a paint session started by `BeginPaint` and presents the
+/// window's composited surface.
+///
+/// # Returns
+/// `BOOL::TRUE` when the session closed, `BOOL::FALSE` when `paint` names no
+/// paint session the window owns — including after the window's destroy
+/// released the session's device context and surface — with the last error
+/// set to `ERROR_INVALID_HANDLE`.
 ///
 /// # Safety
 /// The caller must pass a valid pointer to the `PaintStruct` received from `BeginPaint`.
-#[rine_dlls::partial]
+#[rine_dlls::implemented]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn EndPaint(hwnd: HWND, paint: *const PaintStruct) -> BOOL {

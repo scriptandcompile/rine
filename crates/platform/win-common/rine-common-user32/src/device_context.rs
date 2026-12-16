@@ -11,7 +11,8 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use rine_types::errors::BOOL;
+use rine_types::errors::{BOOL, ERROR_INVALID_HANDLE};
+use rine_types::last_error::set_last_error;
 use rine_types::windows::*;
 
 use crate::backend::present_native_window;
@@ -24,6 +25,18 @@ static PAINT_SESSIONS: OnceLock<Mutex<HashMap<HDC, HWND>>> = OnceLock::new();
 
 fn paint_sessions() -> &'static Mutex<HashMap<HDC, HWND>> {
     PAINT_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Discards the paint sessions begun for a window being destroyed.
+///
+/// The window's `PaintStruct` goes with it: the destroyed window's
+/// `EndPaint` reports no session, and the paint DC records themselves are
+/// released by the gdi32 device-context cleanup at window destroy.
+pub fn discard_paint_sessions(hwnd: HWND) {
+    paint_sessions()
+        .lock()
+        .unwrap()
+        .retain(|_, owner| *owner != hwnd);
 }
 
 fn top_level_host_hwnd(hwnd: HWND) -> Option<HWND> {
@@ -75,6 +88,7 @@ fn top_level_host_hwnd(hwnd: HWND) -> Option<HWND> {
 /// - No per-monitor DPI awareness; the DC always assumes the default DPI.
 pub fn get_dc(hwnd: HWND) -> HDC {
     let Some(state) = WINDOW_MANAGER.get_window(hwnd) else {
+        set_last_error(ERROR_INVALID_HANDLE);
         return HDC::NULL;
     };
     let client_width = state.client_rect.right - state.client_rect.left;
@@ -161,6 +175,7 @@ pub unsafe fn begin_paint(hwnd: HWND, paint: *mut PaintStruct) -> HDC {
     }
 
     let Some(window) = WINDOW_MANAGER.get_window(hwnd) else {
+        set_last_error(ERROR_INVALID_HANDLE);
         return HDC::NULL;
     };
     let paint_rect = window.client_rect;
@@ -216,6 +231,9 @@ pub unsafe fn end_paint(hwnd: HWND, paint: *const PaintStruct) -> BOOL {
         }
     };
     if !session_matches {
+        // No paint session this window owns: the documented EndPaint
+        // failure, with the last-error value behind it.
+        set_last_error(ERROR_INVALID_HANDLE);
         return BOOL::FALSE;
     }
 
@@ -440,5 +458,37 @@ mod tests {
             rine_common_gdi32::delete_object(second_pen);
         }
         WINDOW_MANAGER.destroy_window(hwnd);
+    }
+
+    #[test]
+    fn window_destroy_releases_its_dcs_and_paint_sessions_with_last_error() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+
+        let dc = get_dc(hwnd);
+        let mut ps = PaintStruct {
+            hdc: HDC::NULL,
+            f_erase: BOOL::FALSE,
+            rc_paint: Rect::default(),
+            f_restore: BOOL::FALSE,
+            f_inc_update: BOOL::FALSE,
+            rgb_reserved: [0; 32],
+        };
+        let paint = unsafe { begin_paint(hwnd, &mut ps) };
+        unsafe { crate::window_lifecycle::destroy_window(hwnd, |_, _, _, _, _| 0) };
+
+        // The released records report the documented failure — and the
+        // last-error value a guest can read through GetLastError.
+        rine_types::last_error::set_last_error(rine_types::errors::ERROR_SUCCESS);
+        assert_eq!(release_dc(hwnd, dc), 0);
+        assert_eq!(
+            rine_types::last_error::get_last_error(),
+            rine_types::errors::ERROR_INVALID_HANDLE
+        );
+        assert_eq!(unsafe { end_paint(hwnd, &ps) }, BOOL::FALSE);
+        assert_eq!(
+            rine_types::last_error::get_last_error(),
+            rine_types::errors::ERROR_INVALID_HANDLE
+        );
     }
 }

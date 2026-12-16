@@ -34,6 +34,24 @@ pub extern "C" fn rine_gdi_state_acquire() -> *const core::ffi::c_void {
     rine_common_gdi32::host_gdi_state_cell() as *const _ as *const core::ffi::c_void
 }
 
+/// Accessors for the one last-error value (issue #5).
+///
+/// Every reimplemented DLL image resolves the calling thread's last-error
+/// value through these host exports, so a failure reported by the user32 or
+/// gdi32 image is visible to a guest calling `GetLastError` in the kernel32
+/// image. The storage, its fallback rules, and the accessors' safety
+/// contract are documented on [`rine_types::last_error`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rine_last_error_set(error_code: u32) {
+    rine_types::last_error::set_thread_last_error(error_code);
+}
+
+/// Read the calling thread's last-error value; see [`rine_last_error_set`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rine_last_error_get() -> u32 {
+    rine_types::last_error::get_thread_last_error()
+}
+
 fn emit_registry_metrics(registry: &DllRegistry) {
     let metrics = registry.metrics();
     rine_types::dev_notify!(on_dll_registry_metrics(

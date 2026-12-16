@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-15T01:22:05.866785+00:00",
+  "generatedAt": "2026-12-16T05:08:02.357853+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -3164,12 +3164,12 @@
         {
           "name": "EndPaint",
           "x64": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "device_context::EndPaint",
             "source": "user32 - device_context.rs"
           },
           "x86": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "device_context::EndPaint",
             "source": "user32 - device_context.rs"
           }
@@ -3775,12 +3775,12 @@
         {
           "name": "ReleaseDC",
           "x64": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "device_context::ReleaseDC",
             "source": "user32 - device_context.rs"
           },
           "x86": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "device_context::ReleaseDC",
             "source": "user32 - device_context.rs"
           }
@@ -4090,14 +4090,14 @@
   "totals": {
     "functions": 310,
     "x64": {
-      "implemented": 107,
-      "partial": 167,
+      "implemented": 109,
+      "partial": 165,
       "stubbed": 36,
       "unimplemented": 0
     },
     "x86": {
-      "implemented": 107,
-      "partial": 167,
+      "implemented": 109,
+      "partial": 165,
       "stubbed": 36,
       "unimplemented": 0
     }
