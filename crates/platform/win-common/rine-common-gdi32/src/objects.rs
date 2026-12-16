@@ -20,6 +20,7 @@ impl Bitmap {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn index(&self, x: i32, y: i32) -> Option<usize> {
         if x < 0 || y < 0 {
             return None;
