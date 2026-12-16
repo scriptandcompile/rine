@@ -276,7 +276,7 @@ fn extract_string_slot_utf16(block_data: &[u8], slot: usize) -> Option<Vec<u16>>
 
         if idx == slot {
             let mut out = Vec::with_capacity(len);
-            for pair in raw.chunks_exact(2) {
+            for pair in raw.as_chunks::<2>().0 {
                 out.push(u16::from_le_bytes([pair[0], pair[1]]));
             }
             return Some(out);

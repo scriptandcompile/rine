@@ -235,7 +235,7 @@ fn load_accelerator_entries_from_main_module(resource_id: u16) -> Option<Vec<Acc
     let mut parsed = Vec::new();
     let mut skipped_non_virtual_key = 0usize;
 
-    for chunk in data.chunks_exact(ACCEL_TABLE_ENTRY_SIZE) {
+    for chunk in data.as_chunks::<ACCEL_TABLE_ENTRY_SIZE>().0 {
         let flags = u16::from_le_bytes([chunk[0], chunk[1]]);
         let key = u16::from_le_bytes([chunk[2], chunk[3]]);
         let cmd = u16::from_le_bytes([chunk[4], chunk[5]]);
