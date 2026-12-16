@@ -3695,6 +3695,7 @@ dependencies = [
  "libc",
  "memmap2 0.9.12",
  "nix 0.32.0",
+ "regex",
  "registry-runtime",
  "rine-channel",
  "rine-common-gdi32",

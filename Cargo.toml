@@ -115,6 +115,7 @@ bitflags = "2.13.2"
 thiserror = "2.0.21"
 syn = { version = "3.0.10", features = ["full"] }
 serial_test = "4.0.1"
+regex = "1.13.2"
 rfd = "0.18.0"
 winit = "0.30.13"
 chrono = "0.4.46"

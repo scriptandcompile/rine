@@ -75,3 +75,5 @@ repeated here.
 | export docs | The doc comment on an export: summary, `# Arguments`, `# Safety`, `# Returns`, and for `partial`/`stubbed` a "Missing implementation features" block. Parsed by tooling, so the shape is load-bearing. |
 | dll-support data | The generated JSON describing per-DLL function coverage, consumed by the project website. |
 | fixture | A C program under `tests/fixtures/src`, compiled to PE and run as a guest to assert end-to-end behavior. |
+| build revision | The short git SHA a build stamps into its binary at compile time; `unknown` when no git tree backs the build. Carries `-dirty` when the tree carried uncommitted changes. |
+| version string | The stamped version `--version` prints, as semver build metadata: `<semver>+<build revision>`. One line, stdout only; the launcher's `src/build_identity.rs` pattern describes it, and a preflight parses it to name the exact build. |

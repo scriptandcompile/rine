@@ -72,6 +72,18 @@ pub fn run_rine(fixture_path: &Path, extra_args: &[&str]) -> Output {
     cmd.output().expect("failed to execute rine")
 }
 
+/// Runs the built `rine` with only its own flags, never a guest path: rine
+/// answers some flags itself (issue #8 pins `--version`).
+pub fn run_rine_flags(flags: &[&str]) -> Output {
+    let rine = env!("CARGO_BIN_EXE_rine");
+    let mut cmd = Command::new(rine);
+    for flag in flags {
+        cmd.arg(flag);
+    }
+    cmd.env("RUST_LOG", "off");
+    cmd.output().expect("failed to execute rine")
+}
+
 pub fn run_rine_with_env(
     fixture_path: &Path,
     extra_args: &[&str],

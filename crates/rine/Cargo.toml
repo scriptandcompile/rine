@@ -31,3 +31,7 @@ memmap2 = { workspace = true }
 bitflags = { workspace = true }
 thiserror = { workspace = true }
 winit = "0.28.7"
+
+[dev-dependencies]
+# Parses the version string at both ends of the seam; see src/build_identity.rs.
+regex = { workspace = true }

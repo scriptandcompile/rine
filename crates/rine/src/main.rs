@@ -1,3 +1,4 @@
+mod build_identity;
 mod cli;
 mod commands;
 mod compat;

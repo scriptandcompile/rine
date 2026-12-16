@@ -8,7 +8,9 @@ use clap::Parser;
 #[derive(Parser, Debug)]
 #[command(
     name = "rine",
-    version,
+    // The build identity, not just the package semver: the preflight parses
+    // this version string to name the exact build (issue #8).
+    version = crate::build_identity::version_string(),
     about,
     override_usage = "rine [OPTIONS] <EXE_PATH> [EXE_ARGS]...\n       rine <--install-binfmt | --uninstall-binfmt | --binfmt-status>\n       rine <--install-desktop | --uninstall-desktop | --desktop-status>\n       rine <--install-context-menu | --uninstall-context-menu | --context-menu-status>"
 )]
