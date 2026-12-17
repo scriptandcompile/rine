@@ -423,6 +423,13 @@ fn run(exe_path: &Path, exe_args: &[String]) -> Result<i32, Run32Error> {
         size: image.size() as u64,
         relocation_delta: image.relocation_delta(),
     });
+
+    // Publish the main image's handle where the kernel32 plugin's loader
+    // can read it: GetModuleHandle(NULL) answers the helper's own mapping,
+    // which the plugin never sees (issue #17). The loader always owns the
+    // value, so it overwrites anything the dispatching runtime inherited.
+    // SAFETY: still single-threaded before PE entry.
+    unsafe { std::env::set_var("RINE_MAIN_IMAGE_BASE", image.base().as_usize().to_string()) };
     dev_emit!(dev_bridge, pe_loaded_event(&resolved, &parsed, &image));
 
     let report = match resolver::resolve_imports(&image, &parsed.pe, parsed.format, &registry) {

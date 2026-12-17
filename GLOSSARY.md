@@ -16,8 +16,9 @@ repeated here.
 | import resolution | Matching a guest's imported DLL functions to rine's implementations, then writing the pointers into the guest's IAT. Fails before entry if an import is unimplemented. |
 | entry point | The guest address execution starts at, after import resolution succeeds. |
 | app directory | The directory of the guest executable. The launcher publishes it (`RINE_APP_DIRECTORY`) so every image can name it; the loader searches there first when naming a DLL. |
-| module handle | The `HMODULE` rine returns for a DLL it mapped: the module's guest-visible image base. The one handle space whose handle value is the allocation's address — Win32 promises the base, not an allocator id. |
+| module handle | The `HMODULE` rine returns for a DLL module: its guest-visible image base when the loader mapped it, or the address of a leaked copy of its name when a plugin backs it. The one handle space whose handle value is an allocation's address — Win32 promises the base, not an allocator id. |
 | module table | The kernel32 image's registry of module handles to mapped regions. Until `FreeLibrary` reference counting unloads, the loader keeps each mapping for the process lifetime. |
+| plugin-backed module | A DLL module an implemented DLL plugin already carries in the process: its handle names no mapped image, and `GetProcAddress` answers the plugin's own exports through the DLL registry. |
 | attach notification | The `DLL_PROCESS_ATTACH` call a zero-flag `LoadLibrary` makes to a mapped DLL's entry point. It runs after the DLL's imports bind; in a chain of dependencies it runs deepest first, before the importing module's. |
 
 ## DLL layer

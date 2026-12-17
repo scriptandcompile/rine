@@ -32,3 +32,23 @@ fn load_library() {
          missing_procedure_dll: ok",
     );
 }
+
+#[test]
+fn module_handles() {
+    // A `disk_kernel32 dllmain: ran` line would say the kernel32.dll beside
+    // the exe was read: the plugin registry wins that load, so no line from
+    // the disk file appears. dll_add's and dll_caller's attach lines are
+    // unbuffered writes from the loader, so they lead the guest's buffered
+    // stdout: they belong to the test that loads dll_caller, proving a
+    // file-backed DLL still answers by name once mapped.
+    assert_run(
+        "module_handles",
+        0,
+        "loader_mapped_dll dllmain: ran\n\
+         loader_zero_dll dllmain: ran\n\
+         plugin_beats_disk: ok\n\
+         get_module_handle_by_name: ok\n\
+         get_module_handle_no_load_side_effect: ok\n\
+         get_module_handle_main_image: ok",
+    );
+}

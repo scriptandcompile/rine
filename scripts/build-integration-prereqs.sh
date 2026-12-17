@@ -65,10 +65,21 @@ build_shared_dll_arch() {
         return 1
     fi
 
+    # The fixture kernel32.dll (issue #17: a file an implemented plugin
+    # beats) must not sit in the -L'd output dir while the linked DLLs
+    # build: MinGW's implicit -lkernel32 resolves it over the system import
+    # library, and it exports none of the imports those DLLs need. It is
+    # built last, after the only -L link below, and a previous run's copy is
+    # removed first so reruns stay clean.
+    rm -f "$out_dir/kernel32.dll"
+
     for src in "$SHARED_DLL_DIR"/*.c; do
         local name
         name="$(basename "$src" .c)"
         if printf '%s\n' "${LINKED_DLLS[@]}" | grep -qx "$name"; then
+            continue
+        fi
+        if [[ "$name" == kernel32 ]]; then
             continue
         fi
         echo "  DLL [$arch] $name.c -> $out_dir/$name.dll"
@@ -97,6 +108,12 @@ build_shared_dll_arch() {
         "$cc" -shared -o "$out_dir/$name.dll" "$SRC_DIR/shared_dll/$name.c" \
             -I"$SRC_DIR" -O1 -L"$out_dir" -l"$link_lib"
     done
+
+    # No -L'd link needs the system kernel32 any more: shadow the import
+    # library with the fixture last, beside the guest exes that look it up.
+    echo "  DLL [$arch] kernel32.c -> $out_dir/kernel32.dll"
+    # shellcheck disable=SC2086
+    "$cc" -shared -o "$out_dir/kernel32.dll" "$SHARED_DLL_DIR/kernel32.c" -I"$SRC_DIR" -O1
 }
 
 build_arch() {

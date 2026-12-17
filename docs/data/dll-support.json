@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-17T07:00:54.846478+00:00",
+  "generatedAt": "2026-12-17T20:51:37.909140+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -1047,12 +1047,12 @@
         {
           "name": "GetModuleHandleA",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "process::GetModuleHandleA",
             "source": "kernel32 - process.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "process::GetModuleHandleA",
             "source": "kernel32 - process.rs"
           }
@@ -1060,12 +1060,12 @@
         {
           "name": "GetModuleHandleW",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "process::GetModuleHandleW",
             "source": "kernel32 - process.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "process::GetModuleHandleW",
             "source": "kernel32 - process.rs"
           }
@@ -4104,14 +4104,14 @@
     "functions": 311,
     "x64": {
       "implemented": 109,
-      "partial": 169,
-      "stubbed": 33,
+      "partial": 171,
+      "stubbed": 31,
       "unimplemented": 0
     },
     "x86": {
       "implemented": 109,
-      "partial": 169,
-      "stubbed": 33,
+      "partial": 171,
+      "stubbed": 31,
       "unimplemented": 0
     }
   }

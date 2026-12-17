@@ -496,6 +496,13 @@ pub fn run(
         size: image.size() as u64,
         relocation_delta: image.relocation_delta(),
     });
+
+    // Publish the main image's handle where the kernel32 plugin's loader
+    // can read it: GetModuleHandle(NULL) answers the launcher's own
+    // mapping, which the plugin never sees (issue #17). The loader always
+    // owns the value, so it overwrites anything an outer shell left behind.
+    // SAFETY: still single-threaded before PE entry.
+    unsafe { std::env::set_var("RINE_MAIN_IMAGE_BASE", image.base().as_usize().to_string()) };
     info!(
         base = format_args!("{}", image.base()),
         size = format_args!("{:#x}", image.size()),

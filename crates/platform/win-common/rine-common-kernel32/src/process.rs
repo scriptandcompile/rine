@@ -334,12 +334,17 @@ pub fn reap_child(
     cvar.notify_all();
 }
 
-/// A DLL module the loader mapped into the guest's address space.
+/// A DLL module the process holds: one the loader mapped into the guest's
+/// address space, or one an implemented DLL plugin already carries in the
+/// process.
 pub struct MappedModule {
     /// The module's guest-visible image base: the value Win32 hands back as
-    /// an `HMODULE`, and the address the guest reads exports at.
+    /// an `HMODULE`, and the address the guest reads exports at. A
+    /// plugin-backed module has no image base — its handle is a marker
+    /// address no PE image stands at (see [`plugin_module_handle`]).
     pub base: usize,
-    /// Size of the mapped region in bytes.
+    /// Size of the mapped region in bytes; zero for a plugin-backed module,
+    /// which has no mapped region.
     pub size: usize,
     /// Module name, lowercased (Windows module names are case-insensitive)
     /// and extension-qualified like the name the guest passed.
@@ -348,6 +353,11 @@ pub struct MappedModule {
     /// names shares this record, and a later `FreeLibrary` (issue #19) will
     /// decrement it and detach at zero.
     pub reference_count: usize,
+    /// True when the module is answered from its DLL plugin's export table
+    /// rather than a mapped image: `GetProcAddress` reads the registry, not
+    /// an image base, and the loader never mapped, protected, or ran
+    /// `DllMain` on anything for it.
+    pub plugin_backed: bool,
 }
 
 /// The process-wide table of DLL modules rine mapped itself.
@@ -358,9 +368,12 @@ pub struct MappedModule {
 /// base: handles are guest-visible image base addresses, allocated by the
 /// loader's image mapping — Win32's `HMODULE` contract is the module's base
 /// address, so unlike most rine handle spaces the handle value is the
-/// allocation's address, not a counter id. Its owner: the loader, which
-/// maps the module, registers it here, and keeps the mapping alive for the
-/// process lifetime until `FreeLibrary` reference counting can unload it.
+/// allocation's address, not a counter id. A plugin-backed module has no
+/// image: its handle is the address of a leaked copy of its name (see
+/// [`plugin_module_handle`]), an allocation no guest image or host shared
+/// object can collide with. Its owner: the loader, which maps the module,
+/// registers it here, and keeps the mapping alive for the process lifetime
+/// until `FreeLibrary` reference counting can unload it.
 static MODULE_TABLE: LazyLock<Mutex<Vec<MappedModule>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// The name the module table keys on: file name portion, lowercased, with
@@ -517,14 +530,47 @@ fn library_search_candidates(file_name: &str) -> Vec<PathBuf> {
     candidates
 }
 
-/// The handle of the module the table already holds under `file_name`, with
-/// its reference count bumped for the calling load.
-fn take_module_reference(file_name: &str) -> Option<usize> {
-    let name = module_name(file_name);
+/// The handle of the module the table already holds under the normalized
+/// `name`, with its reference count bumped for the calling load.
+fn take_module_reference(name: &str) -> Option<usize> {
+    let name = module_name(name);
     let mut table = MODULE_TABLE.lock().unwrap();
     let module = table.iter_mut().find(|module| module.name == name)?;
     module.reference_count += 1;
     Some(module.base)
+}
+
+/// The handle a plugin-backed module answers with: the address of a leaked
+/// copy of the module's name. No guest image stands at this address: guest
+/// images arrive at the base their compiler stamps in, and host shared
+/// objects map in the mmap region far above the heap this copy lives on.
+fn plugin_module_handle(name: &str) -> usize {
+    let marker: &mut String = Box::leak(Box::new(name.to_owned()));
+    marker as *const String as usize
+}
+
+/// The module table record for a DLL name the plugin registry covers: one
+/// handle answers every spelling of the name, and one record carries every
+/// load's reference. A load shares the record's reference count with its
+/// own load; a `GetModuleHandle` lookup takes none, and a record an earlier
+/// lookup registered still takes the load's reference.
+fn register_plugin_module(name: &str, takes_load_reference: bool) -> usize {
+    let mut table = MODULE_TABLE.lock().unwrap();
+    if let Some(module) = table.iter_mut().find(|module| module.name == name) {
+        if takes_load_reference {
+            module.reference_count += 1;
+        }
+        return module.base;
+    }
+    let base = plugin_module_handle(name);
+    table.push(MappedModule {
+        base,
+        size: 0,
+        name: name.to_owned(),
+        reference_count: takes_load_reference as usize,
+        plugin_backed: true,
+    });
+    base
 }
 
 /// The image base and size of `dll_name` when the module table already
@@ -567,11 +613,15 @@ fn find_loaded_dll(dll_name: &str) -> Option<(usize, usize)> {
 /// Missing implementation features:
 /// - No flag has loader semantics beyond zero and
 ///   `DONT_RESOLVE_DLL_REFERENCES`.
-/// - The search order is the app directory, then the current directory:
-///   rine's DLL plugins, the system directories, and PATH are not consulted
-///   (the plugin-first search is issue #17).
+/// - The search order consults the DLL plugin registry first, for names the
+///   implemented plugins cover, then the app directory, then the current
+///   directory: the system directories and PATH are not consulted. The
+///   registry consult reads the module name, not a path: a path-qualified
+///   load of an implemented DLL name answers the plugin too.
 /// - A DLL already loaded under the same name returns its existing handle
 ///   and bumps its reference count; `FreeLibrary`'s decrement is issue #19.
+/// - A plugin-backed module takes its handle answer under every flag: the
+///   plugin attached at plugin start, so no flag maps or binds anything.
 /// - A DLL already mapped by `DONT_RESOLVE_DLL_REFERENCES` shares its handle
 ///   with a later zero-flag load, but the earlier mapping keeps its imports
 ///   unbound and its `DllMain` unrun: Windows would upgrade the module,
@@ -657,6 +707,20 @@ unsafe fn load_module(
         return base;
     }
 
+    // A DLL name an implemented DLL plugin covers answers from the registry
+    // before the file search order: the plugin wins the load even when a
+    // file of that name sits beside the exe, and rine never reads the file.
+    // The plugin's module is already attached: nothing maps, binds, or runs
+    // DllMain for it under any flag.
+    let dll_name = module_name(file_name);
+    if DLL_PLUGINS.has_dll(&dll_name) {
+        debug!(
+            api = "LoadLibraryExW",
+            file_name, "plugin-backed module answers a DLL name an implemented plugin covers"
+        );
+        return register_plugin_module(&dll_name, true);
+    }
+
     let Some(path) = library_search_candidates(file_name)
         .into_iter()
         .find(|path| path.is_file())
@@ -717,8 +781,9 @@ unsafe fn load_module(
     MODULE_TABLE.lock().unwrap().push(MappedModule {
         base,
         size,
-        name: module_name(file_name),
+        name: dll_name,
         reference_count: 1,
+        plugin_backed: false,
     });
 
     debug!(
@@ -921,7 +986,23 @@ unsafe fn run_dll_process_attach(module: &PendingAttach, abi: &LoaderAbi) {
 /// - No module-handle validation beyond the module-table lookup.
 /// - No export lookup by ordinal is implemented.
 /// - Forwarded-export resolution is not implemented.
+/// - A plugin-backed module's data exports are not answered yet: the
+///   registry carries functions and ordinals, and the lookup reports only
+///   those.
 pub unsafe fn get_proc_address(module: usize, proc_name: &str) -> usize {
+    // A plugin-backed module reads the DLL plugin's export table, not an
+    // image base: the handle named no mapping to read exports from.
+    let plugin_dll = MODULE_TABLE
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|mapped| mapped.base == module)
+        .filter(|mapped| mapped.plugin_backed)
+        .map(|mapped| mapped.name.clone());
+    if let Some(dll_name) = plugin_dll {
+        return unsafe { registry_get_proc_address(&dll_name, proc_name) };
+    }
+
     let Some(size) = MODULE_TABLE
         .lock()
         .unwrap()
@@ -957,6 +1038,53 @@ pub unsafe fn get_proc_address(module: usize, proc_name: &str) -> usize {
         }
         Err(e) => {
             warn!(api = "GetProcAddress", error = %e, "failed to read the export table");
+            set_last_error(ERROR_PROC_NOT_FOUND);
+            0
+        }
+    }
+}
+
+/// `GetProcAddress`'s answer from a DLL plugin's export table: the maturity
+/// tag the export carries — implemented, partial, or stubbed — decides the
+/// log line the lookup leaves, mirroring the import resolver's report. An
+/// export the plugin lacks fails the lookup, so no disk file of the same
+/// name is ever searched.
+unsafe fn registry_get_proc_address(dll_name: &str, proc_name: &str) -> usize {
+    match DLL_PLUGINS.resolve_by_name(dll_name, proc_name) {
+        LookupResult::Found(func) => {
+            debug!(
+                api = "GetProcAddress",
+                dll = dll_name,
+                proc_name,
+                "plugin export answers by address"
+            );
+            func as usize
+        }
+        LookupResult::Partial(func) => {
+            warn!(
+                api = "GetProcAddress",
+                dll = dll_name,
+                proc_name,
+                "partial plugin export answers by address"
+            );
+            func as usize
+        }
+        LookupResult::Stub(func) => {
+            warn!(
+                api = "GetProcAddress",
+                dll = dll_name,
+                proc_name,
+                "stub plugin export answers by address"
+            );
+            func as usize
+        }
+        LookupResult::Unimplemented(_) => {
+            debug!(
+                api = "GetProcAddress",
+                dll = dll_name,
+                proc_name,
+                "no plugin export answers the lookup"
+            );
             set_last_error(ERROR_PROC_NOT_FOUND);
             0
         }
@@ -1231,32 +1359,76 @@ fn restore_fault_signal_handlers(previous: &[libc::sighandler_t; FATAL_SIGNALS.l
     }
 }
 
-/// Get a module handle by name. Currently only supports NULL (main executable) and returns 0 as a placeholder.
-///
-/// When `module_name` is NULL, returns the base address of the main
-/// executable. For now we return NULL (0) as a placeholder — the loader
-/// will need to provide the real image base once entry-point execution
-/// is wired up.
+/// Get a handle to a module already in the process, by name: the match is
+/// case-insensitive and the `.dll` extension the guest left off is restored
+/// the way the loader appends it (see [`module_name`]). A DLL the loader
+/// mapped answers with its image base; a DLL name an implemented plugin
+/// covers answers with the plugin-backed handle, registered without a load
+/// side effect: no file is mapped, and no load reference is taken.
 ///
 /// # Arguments
-/// * `module_name` - A pointer to a null-terminated ANSI string specifying the module name.
-///
-/// # Safety
-/// `module_name` must be null or a valid null-terminated ANSI string.
+/// * `spelling` - The module name to find, as the guest spelled it.
 ///
 /// # Returns
-/// If `module_name` is NULL, returns 0 as a placeholder for the main executable.
-/// For non-NULL `module_name`, also returns 0 as a placeholder since module lookup is not yet implemented.
+/// The module's handle, or 0 with `GetLastError` set when no module of that
+/// name is in the process.
 ///
 /// # Notes
 /// Missing implementation features:
-/// - `NULL` input does not yet return the actual main image base.
-/// - Name-based module lookup is not implemented.
-/// - Case-insensitive Windows module-name matching is not implemented.
-/// - No module table integration/reference tracking is performed.
-/// - Failure paths do not set Win32-accurate `GetLastError` values.
-pub unsafe fn get_module_handle(_module_name: &str) -> usize {
+/// - The main image does not answer by its file name yet: only
+///   [`main_image_handle`] yields its handle, and no module-table record
+///   names it.
+/// - Modules a side-by-side manifest loaded are not in the table at all.
+pub fn get_module_handle(spelling: &str) -> usize {
+    let name = module_name(spelling);
+    let found = MODULE_TABLE
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|module| module.name == name)
+        .map(|module| module.base);
+    if let Some(base) = found {
+        return base;
+    }
+
+    // Asking the registry does not load: a name the plugin covers gains a
+    // plugin-backed record at its first asking, and every later load and
+    // lookup of that name answers the same handle.
+    if DLL_PLUGINS.has_dll(&name) {
+        return register_plugin_module(&name, false);
+    }
+
+    debug!(
+        api = "GetModuleHandle",
+        spelling, "no module of that name is in the process"
+    );
+    set_last_error(ERROR_MOD_NOT_FOUND);
     0
+}
+
+/// The handle of the main image: the exe the launcher mapped. The launcher
+/// publishes its base in the environment the plugin's copy of the loader
+/// reads: this copy never sees the launcher's `LoadedImage`.
+///
+/// # Returns
+/// The main image's handle (its guest-visible base), or 0 with
+/// `GetLastError` set when the launcher published no base.
+pub fn main_image_handle() -> usize {
+    static MAIN_IMAGE: OnceLock<usize> = OnceLock::new();
+    let base = *MAIN_IMAGE.get_or_init(|| {
+        std::env::var("RINE_MAIN_IMAGE_BASE")
+            .ok()
+            .unwrap_or_default()
+            .parse::<usize>()
+            .unwrap_or_else(|e| {
+                warn!(api = "GetModuleHandle", error = %e, "the launcher published no readable main image base");
+                0
+            })
+    });
+    if base == 0 {
+        set_last_error(ERROR_MOD_NOT_FOUND);
+    }
+    base
 }
 
 // ---------------------------------------------------------------------------
@@ -1503,11 +1675,13 @@ mod tests {
         // The table answer, no file mapped: a name already registered hands
         // back its handle instead of mapping the DLL a second time, and the
         // second load bumps the one reference count the handle shares.
+        let _guard = TEST_GUARD.lock().unwrap();
         MODULE_TABLE.lock().unwrap().push(MappedModule {
             base: 0x1000_0000,
             size: 0x1000,
             name: "table_backed_module.dll".to_owned(),
             reference_count: 1,
+            plugin_backed: false,
         });
         assert_eq!(
             unsafe { load_library("table_backed_module.dll", &TEST_ABI) },
@@ -1526,7 +1700,67 @@ mod tests {
 
     #[test]
     fn get_proc_address_reports_an_unmapped_module() {
+        let _guard = TEST_GUARD.lock().unwrap();
         assert_eq!(unsafe { get_proc_address(usize::MAX, "any_export") }, 0);
+        assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn get_module_handle_reports_an_unknown_name() {
+        let _guard = TEST_GUARD.lock().unwrap();
+        assert_eq!(get_module_handle("nothing_like_this_module.dll"), 0);
+        assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn get_module_handle_answers_a_recorded_module_by_another_spelling() {
+        let _guard = TEST_GUARD.lock().unwrap();
+        MODULE_TABLE.lock().unwrap().push(MappedModule {
+            base: 0x2000_0000,
+            size: 0x1000,
+            name: "recorded_spelling.dll".to_owned(),
+            reference_count: 1,
+            plugin_backed: false,
+        });
+        // Case and extension aside, and the path the record was keyed by
+        // dropped: every spelling answers the one handle, and no load and
+        // no reference ride along.
+        assert_eq!(get_module_handle("RECORDED_SPELLING"), 0x2000_0000);
+        assert_eq!(
+            get_module_handle("sub/dir/RECORDED_SPELLING.Dll"),
+            0x2000_0000
+        );
+        let table = MODULE_TABLE.lock().unwrap();
+        let module = table
+            .iter()
+            .find(|module| module.name == "recorded_spelling.dll")
+            .expect("the answered lookup added no record of its own");
+        assert_eq!(module.reference_count, 1, "the lookup takes no reference");
+    }
+
+    #[test]
+    fn plugin_backed_modules_answer_lookups_from_the_registry() {
+        // The handle names no mapping: the lookup reads the plugin's export
+        // table, and an export that table lacks fails with an accurate
+        // error rather than searching the disk file of the same name.
+        let _guard = TEST_GUARD.lock().unwrap();
+        MODULE_TABLE.lock().unwrap().push(MappedModule {
+            base: 0x3000_0000,
+            size: 0,
+            name: "plugin_backed_module.dll".to_owned(),
+            reference_count: 1,
+            plugin_backed: true,
+        });
+        assert_eq!(get_module_handle("plugin_backed_module"), 0x3000_0000);
+        assert_eq!(unsafe { get_proc_address(0x3000_0000, "any_export") }, 0);
+        assert_eq!(get_last_error(), ERROR_PROC_NOT_FOUND);
+    }
+
+    #[test]
+    fn main_image_handle_without_a_launcher_answer_is_zero() {
+        // The unit test binary ran no launcher: with no base published, the
+        // answer is 0 with an accurate last error.
+        assert_eq!(main_image_handle(), 0);
         assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
     }
 

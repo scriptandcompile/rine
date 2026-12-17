@@ -72,9 +72,12 @@ static LOADER_ABI: common::process::LoaderAbi = common::process::LoaderAbi {
 ///
 /// # Notes
 /// Missing implementation features:
-/// - The search order consults the app directory (the guest executable's
-///   directory) and the current directory: rine's DLL plugins, the system
-///   directories, and PATH are not consulted yet.
+/// - The search order asks the DLL plugin registry first: a DLL name an
+///   implemented plugin covers answers a plugin-backed handle before any
+///   file is read (by the module name: a path-qualified load of one of
+///   these names answers the plugin too). Then the app directory (the guest
+///   executable's directory) and the current directory: the system
+///   directories and PATH are not consulted yet.
 /// - Dedup reads the name, not the file: two spellings of one path load the
 ///   DLL twice.
 #[rine_dlls::partial]
@@ -114,9 +117,12 @@ pub unsafe extern "stdcall" fn LoadLibraryA(file_name: LPCSTR) -> usize {
 ///
 /// # Notes
 /// Missing implementation features:
-/// - The search order consults the app directory (the guest executable's
-///   directory) and the current directory: rine's DLL plugins, the system
-///   directories, and PATH are not consulted yet.
+/// - The search order asks the DLL plugin registry first: a DLL name an
+///   implemented plugin covers answers a plugin-backed handle before any
+///   file is read (by the module name: a path-qualified load of one of
+///   these names answers the plugin too). Then the app directory (the guest
+///   executable's directory) and the current directory: the system
+///   directories and PATH are not consulted yet.
 /// - Dedup reads the name, not the file: two spellings of one path load the
 ///   DLL twice.
 #[rine_dlls::partial]
@@ -165,8 +171,10 @@ pub unsafe extern "stdcall" fn LoadLibraryW(file_name: LPCWSTR) -> usize {
 /// - Only zero flags and `DONT_RESOLVE_DLL_REFERENCES` have loader
 ///   semantics; other flags answer `GetLastError`
 ///   `ERROR_CALL_NOT_IMPLEMENTED` and map nothing.
-/// - The search order consults the app directory (the guest executable's directory) and the current directory:
-///   rine's DLL plugins, the system directories, and PATH are not consulted yet.
+/// - The search order asks the DLL plugin registry first: a DLL name an implemented plugin covers answers a
+///   plugin-backed handle before any file is read (by the module name: a path-qualified load of one of these
+///   names answers the plugin too). Then the app directory (the guest executable's directory) and the current
+///   directory: the system directories and PATH are not consulted yet.
 /// - Dedup reads the name, not the file: two spellings of one path load the DLL twice.
 /// - A module an earlier `DONT_RESOLVE_DLL_REFERENCES` load mapped shares its handle with a zero-flag
 ///   load, but keeps its imports unbound and its `DllMain` unrun; Windows would upgrade the module.
@@ -570,32 +578,22 @@ pub unsafe extern "stdcall" fn GetCurrentProcessId() -> u32 {
 /// The base address of the specified module, or NULL (0) if the module is not found.
 /// If `module_name` is NULL, returns the base address of the main executable.
 ///
-/// * Note
-///   When `module_name` is NULL, returns the base address of the main executable.
-///   For now we return NULL (0) as a placeholder — the loader will need to provide the real image base
-///   once entry-point execution is wired up.
-///
 /// # Notes
 /// Missing implementation features:
-/// - `NULL` input does not yet return the actual main image base.
-/// - Name-based module lookup is not implemented.
-/// - Case-insensitive Windows module-name matching is not implemented.
-/// - No module table integration/reference tracking is performed.
-/// - Failure paths do not set Win32-accurate `GetLastError` values.
-#[rine_dlls::stubbed]
+/// - The main image does not answer by its file name yet: only the NULL
+///   spelling yields its handle, published by the launcher at run time.
+/// - Modules a side-by-side manifest loaded are invisible: the module table
+///   and plugin registry cover everything the loader and plugins carry.
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "stdcall" fn GetModuleHandleA(module_name: LPCSTR) -> usize {
     if module_name.is_null() {
-        // TODO: return the actual image base once the loader exposes it.
-        tracing::debug!("GetModuleHandleA(NULL) — returning 0 (placeholder)");
-        return 0;
+        return common::process::main_image_handle();
     }
 
     unsafe {
         let name = module_name.read_string().unwrap_or_default();
-        tracing::warn!("GetModuleHandleA({name}) — returning 0 (stubbed)");
-
         common::process::get_module_handle(&name)
     }
 }
@@ -613,32 +611,22 @@ pub unsafe extern "stdcall" fn GetModuleHandleA(module_name: LPCSTR) -> usize {
 /// The base address of the specified module, or NULL (0) if the module is not found.
 /// If `module_name` is NULL, returns the base address of the main executable.
 ///
-/// * Note
-///   When `module_name` is NULL, returns the base address of the main executable.
-///   For now we return NULL (0) as a placeholder — the loader will need to provide the real image base
-///   once entry-point execution is wired up.
-///
 /// # Notes
 /// Missing implementation features:
-/// - `NULL` input does not yet return the actual main image base.
-/// - Name-based module lookup is not implemented.
-/// - Case-insensitive Windows module-name matching is not implemented.
-/// - No module table integration/reference tracking is performed.
-/// - Failure paths do not set Win32-accurate `GetLastError` values.
-#[rine_dlls::stubbed]
+/// - The main image does not answer by its file name yet: only the NULL
+///   spelling yields its handle, published by the launcher at run time.
+/// - Modules a side-by-side manifest loaded are invisible: the module table
+///   and plugin registry cover everything the loader and plugins carry.
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "stdcall" fn GetModuleHandleW(module_name: LPCWSTR) -> usize {
     if module_name.is_null() {
-        // TODO: return the actual image base once the loader exposes it.
-        tracing::debug!("GetModuleHandleW(NULL) — returning 0 (placeholder)");
-        return 0;
+        return common::process::main_image_handle();
     }
 
     unsafe {
         let name = module_name.read_string().unwrap_or_default();
-        tracing::warn!("GetModuleHandleW({name}) — returning 0 (stubbed)");
-
         common::process::get_module_handle(&name)
     }
 }
