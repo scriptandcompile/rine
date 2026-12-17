@@ -631,6 +631,81 @@ pub unsafe extern "stdcall" fn GetModuleHandleW(module_name: LPCWSTR) -> usize {
     }
 }
 
+/// Retrieve a handle for the specified module, either by name or by
+/// address: `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` names the module an
+/// address belongs to, and `GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT`
+/// answers the query without taking a reference rine's lookups never take.
+///
+/// # Arguments
+/// * `flags` - The query flags: zero, `FROM_ADDRESS`,
+///   `UNCHANGED_REFCOUNT`, and the pinning-style flags, which have no
+///   effect on a query.
+/// * `module_name_or_address` - A pointer to a null-terminated UTF-16LE
+///   string naming the module, or, with `FROM_ADDRESS`, any address
+///   belonging to the queried module. NULL names the main image.
+/// * `module_out` - A pointer that receives the module's handle.
+///
+/// # Safety
+/// `module_name_or_address` must be null, or a pointer to a valid
+/// null-terminated UTF-16LE string, or — with `FROM_ADDRESS` — an address
+/// belonging to a loaded module; `module_out` must point to writable memory
+/// for one `HMODULE`.
+///
+/// # Returns
+/// `BOOL::TRUE` with the module handle written to `module_out`, or
+/// `BOOL::FALSE` with `GetLastError` set: `ERROR_MOD_NOT_FOUND` when no
+/// loaded module answers the name or stands across the address,
+/// `ERROR_INVALID_PARAMETER` for an unsupported flag bit or a null
+/// `module_out`.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The main image answers by address and under the NULL name: its file
+///   name registers no module-table record.
+/// - Pinning-style flags answer the handle without pinning it: rine's
+///   loader never unloads a module it mapped, so there is nothing for the
+///   guest to pin yet (issue #19 decides unloading).
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn GetModuleHandleExW(
+    flags: u32,
+    module_name_or_address: LPCWSTR,
+    module_out: *mut usize,
+) -> BOOL {
+    if !common::process::module_handle_flags_supported(flags) {
+        return BOOL::FALSE;
+    }
+    if module_out.is_null() {
+        common::process::set_last_error(ERROR_INVALID_PARAMETER);
+        return BOOL::FALSE;
+    }
+
+    let handle = if flags & common::process::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS != 0 {
+        // With the flag the pointer value is the queried address itself:
+        // the loader never reads a string at it.
+        common::process::get_module_handle_for_address(module_name_or_address.as_ptr() as usize)
+    } else if module_name_or_address.is_null() {
+        common::process::main_image_handle()
+    } else {
+        match unsafe { module_name_or_address.read_string() } {
+            Some(name) => common::process::get_module_handle(&name),
+            None => {
+                common::process::set_last_error(ERROR_MOD_NOT_FOUND);
+                0
+            }
+        }
+    };
+
+    if handle == 0 {
+        return BOOL::FALSE;
+    }
+    // SAFETY: `module_out` passed the null check; the guest reserved one
+    // `HMODULE` for the answer.
+    unsafe { *module_out = handle };
+    BOOL::TRUE
+}
+
 /// Gets the pseudo-handle for the current process, which is currently always -1 in our implementation.
 ///
 /// # Safety

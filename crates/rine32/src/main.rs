@@ -430,6 +430,10 @@ fn run(exe_path: &Path, exe_args: &[String]) -> Result<i32, Run32Error> {
     // value, so it overwrites anything the dispatching runtime inherited.
     // SAFETY: still single-threaded before PE entry.
     unsafe { std::env::set_var("RINE_MAIN_IMAGE_BASE", image.base().as_usize().to_string()) };
+    // ... and the mapped size beside it: `GetModuleHandleExW` answers an
+    // address only when the launcher's base and this size both bound it
+    // (issue #18).
+    unsafe { std::env::set_var("RINE_MAIN_IMAGE_SIZE", image.size().to_string()) };
     dev_emit!(dev_bridge, pe_loaded_event(&resolved, &parsed, &image));
 
     let report = match resolver::resolve_imports(&image, &parsed.pe, parsed.format, &registry) {

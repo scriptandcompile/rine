@@ -19,6 +19,7 @@ repeated here.
 | module handle | The `HMODULE` rine returns for a DLL module: its guest-visible image base when the loader mapped it, or the address of a leaked copy of its name when a plugin backs it. The one handle space whose handle value is an allocation's address — Win32 promises the base, not an allocator id. |
 | module table | The kernel32 image's registry of module handles to mapped regions. Until `FreeLibrary` reference counting unloads, the loader keeps each mapping for the process lifetime. |
 | plugin-backed module | A DLL module an implemented DLL plugin already carries in the process: its handle names no mapped image, and `GetProcAddress` answers the plugin's own exports through the DLL registry. |
+| export address index | The loader's map from the registered export addresses of every plugin-backed module to that module's handle, filled once per DLL name. It answers `GetModuleHandleExW(FROM_ADDRESS)` for an export address without resolving each export name on every query. |
 | attach notification | The `DLL_PROCESS_ATTACH` call a zero-flag `LoadLibrary` makes to a mapped DLL's entry point. It runs after the DLL's imports bind; in a chain of dependencies it runs deepest first, before the importing module's. |
 
 ## DLL layer

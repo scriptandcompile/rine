@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::panic::{UnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
@@ -12,7 +12,8 @@ use rine_runtime_core::loader::resolver::{self, ImportedFunction};
 use rine_runtime_core::pe::exports::{self, ExportEntry};
 use rine_runtime_core::pe::parser::{ParsedPe, PeFormat};
 use rine_types::errors::{
-    BOOL, ERROR_BAD_FORMAT, ERROR_CALL_NOT_IMPLEMENTED, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND,
+    BOOL, ERROR_BAD_FORMAT, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_PARAMETER,
+    ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND,
 };
 use rine_types::handles::{
     HANDLE, HandleEntry, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, handle_table,
@@ -392,6 +393,36 @@ fn module_name(file_name: &str) -> String {
 }
 
 const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x0000_0001;
+
+/// `GetModuleHandleExW`'s `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS`: the
+/// query names an address, not a module name, and the answer is the module
+/// that address belongs to.
+pub const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+
+/// `GetModuleHandleExW`'s `GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT`:
+/// the query takes no reference. rine's module lookups already take none; a
+/// load's reference stays pinned to the module until `FreeLibrary`
+/// reference counting (issue #19) can decide otherwise.
+pub const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+
+/// `GetModuleHandleExW`'s `GET_MODULE_HANDLE_EX_FLAG_PIN`: pinning has no
+/// effect in rine, because unloading stays rine's decision and no guest can
+/// force one.
+pub const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x0000_0001;
+
+/// True when every bit `flags` sets names behavior rine's
+/// `GetModuleHandleExW` implements; false, with `ERROR_INVALID_PARAMETER`
+/// set, when `flags` carries a bit it does not.
+pub fn module_handle_flags_supported(flags: u32) -> bool {
+    const SUPPORTED: u32 = GET_MODULE_HANDLE_EX_FLAG_PIN
+        | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
+        | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS;
+    if flags & !SUPPORTED != 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    true
+}
 
 /// Recursion allowance for the preload of dependent DLLs: a chain deeper
 /// than this is refused as missing. An import cycle shares the refusal;
@@ -1406,6 +1437,95 @@ pub fn get_module_handle(spelling: &str) -> usize {
     0
 }
 
+/// The handle of the module an address belongs to — `GetModuleHandleExW`'s
+/// `FROM_ADDRESS` answer (issue #18). Three kinds of module answer an
+/// address. A mapped DLL stands across every address of its image; so does
+/// the main image the launcher mapped. An implemented DLL plugin owns the
+/// addresses of the exports its DLL registry carries, and
+/// [`plugin_module_for_address`] answers those through the loader's export
+/// address index.
+///
+/// # Returns
+/// The owning module's handle, or 0 with `GetLastError` set to
+/// `ERROR_MOD_NOT_FOUND` when no loaded module stands across the address.
+pub fn get_module_handle_for_address(address: usize) -> usize {
+    if address != 0 {
+        if let Some(base) = mapped_module_handle_for_address(address) {
+            return base;
+        }
+        let base = main_image_base();
+        if base != 0 && address >= base && address < base + main_image_size() {
+            return base;
+        }
+        if let Some(handle) = plugin_module_for_address(address) {
+            return handle;
+        }
+    }
+    debug!(
+        api = "GetModuleHandleExW",
+        address = format_args!("{address:#x}"),
+        "no loaded module stands across the address"
+    );
+    set_last_error(ERROR_MOD_NOT_FOUND);
+    0
+}
+
+/// The handle of the module-table record whose mapped image stands across
+/// `address`, or `None` when the table holds no such record. A
+/// plugin-backed record names no image to stand across anything.
+fn mapped_module_handle_for_address(address: usize) -> Option<usize> {
+    MODULE_TABLE
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|module| {
+            !module.plugin_backed && address >= module.base && address < module.base + module.size
+        })
+        .map(|module| module.base)
+}
+
+/// The loader's reverse index from registered export addresses to their
+/// module: a DLL plugin hands out its exports as host addresses inside the
+/// provider library that implements them, and the guest passes those same
+/// addresses back to `GetModuleHandleExW(FROM_ADDRESS)`. The index maps
+/// every registered export address of every plugin-backed module in the
+/// table to that module's handle, filled once per DLL name at the first
+/// address query that needs it.
+static PLUGIN_EXPORT_ADDRESSES: LazyLock<Mutex<HashMap<usize, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The DLL names whose registered export addresses the index already
+/// carries: a later query asks the DLL registry once per name.
+static PLUGIN_EXPORT_INDEXED_DLLS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// The handle of the plugin-backed module whose DLL registry registered an
+/// export at `address`. The module table records a plugin-backed module at
+/// the name's first load or lookup, and the index fills itself from the DLL
+/// registry once per such name: a later query answers from the index
+/// instead of reading the registry again.
+fn plugin_module_for_address(address: usize) -> Option<usize> {
+    let plugin_backed: Vec<(String, usize)> = MODULE_TABLE
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|module| module.plugin_backed)
+        .map(|module| (module.name.clone(), module.base))
+        .collect();
+
+    let mut index = PLUGIN_EXPORT_ADDRESSES.lock().unwrap();
+    let mut indexed = PLUGIN_EXPORT_INDEXED_DLLS.lock().unwrap();
+    for (dll_name, handle) in plugin_backed {
+        if !indexed.contains(dll_name.as_str()) {
+            for export_address in DLL_PLUGINS.export_addresses(&dll_name) {
+                index.insert(export_address, handle);
+            }
+            indexed.insert(dll_name);
+        }
+    }
+    index.get(&address).copied()
+}
+
 /// The handle of the main image: the exe the launcher mapped. The launcher
 /// publishes its base in the environment the plugin's copy of the loader
 /// reads: this copy never sees the launcher's `LoadedImage`.
@@ -1414,8 +1534,18 @@ pub fn get_module_handle(spelling: &str) -> usize {
 /// The main image's handle (its guest-visible base), or 0 with
 /// `GetLastError` set when the launcher published no base.
 pub fn main_image_handle() -> usize {
+    let base = main_image_base();
+    if base == 0 {
+        set_last_error(ERROR_MOD_NOT_FOUND);
+    }
+    base
+}
+
+/// The main image's guest-visible base, read once from the launcher's
+/// published environment.
+fn main_image_base() -> usize {
     static MAIN_IMAGE: OnceLock<usize> = OnceLock::new();
-    let base = *MAIN_IMAGE.get_or_init(|| {
+    *MAIN_IMAGE.get_or_init(|| {
         std::env::var("RINE_MAIN_IMAGE_BASE")
             .ok()
             .unwrap_or_default()
@@ -1424,11 +1554,24 @@ pub fn main_image_handle() -> usize {
                 warn!(api = "GetModuleHandle", error = %e, "the launcher published no readable main image base");
                 0
             })
-    });
-    if base == 0 {
-        set_last_error(ERROR_MOD_NOT_FOUND);
-    }
-    base
+    })
+}
+
+/// The main image's mapped size in bytes, read once from the environment
+/// the launcher publishes beside the base. An address belongs to the image
+/// only inside both bounds (issue #18).
+fn main_image_size() -> usize {
+    static MAIN_IMAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *MAIN_IMAGE_SIZE.get_or_init(|| {
+        std::env::var("RINE_MAIN_IMAGE_SIZE")
+            .ok()
+            .unwrap_or_default()
+            .parse::<usize>()
+            .unwrap_or_else(|e| {
+                warn!(api = "GetModuleHandleExW", error = %e, "the launcher published no readable main image size");
+                0
+            })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1736,6 +1879,48 @@ mod tests {
             .find(|module| module.name == "recorded_spelling.dll")
             .expect("the answered lookup added no record of its own");
         assert_eq!(module.reference_count, 1, "the lookup takes no reference");
+    }
+
+    #[test]
+    fn address_inside_a_recorded_mapped_module_answers_its_handle() {
+        // The FROM_ADDRESS answer (issue #18): a mapped DLL stands across
+        // every address in its image, so interior addresses name its one
+        // handle — the base inclusive, the size exclusive.
+        let _guard = TEST_GUARD.lock().unwrap();
+        MODULE_TABLE.lock().unwrap().push(MappedModule {
+            base: 0x4_1000_000,
+            size: 0x2000,
+            name: "address_owner.dll".to_owned(),
+            reference_count: 1,
+            plugin_backed: false,
+        });
+        assert_eq!(get_module_handle_for_address(0x4_1000_000), 0x4_1000_000);
+        assert_eq!(get_module_handle_for_address(0x4_1000_120), 0x4_1000_000);
+        assert_eq!(get_module_handle_for_address(0x4_1001_fff), 0x4_1000_000);
+        let table = MODULE_TABLE.lock().unwrap();
+        let record = table
+            .iter()
+            .find(|record| record.name == "address_owner.dll")
+            .expect("the query left its own record behind");
+        assert_eq!(
+            record.reference_count, 1,
+            "the address query takes no reference"
+        );
+        drop(table);
+        assert_eq!(get_module_handle_for_address(0x4_1002_000), 0);
+        assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn address_outside_every_loaded_module_reports_mod_not_found() {
+        // No loaded module stands across the address: FALSE with an
+        // accurate last error, and a NULL address belongs to no module
+        // either (issue #18).
+        let _guard = TEST_GUARD.lock().unwrap();
+        assert_eq!(get_module_handle_for_address(0xdead_beef), 0);
+        assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
+        assert_eq!(get_module_handle_for_address(0), 0);
+        assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
     }
 
     #[test]

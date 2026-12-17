@@ -503,6 +503,10 @@ pub fn run(
     // owns the value, so it overwrites anything an outer shell left behind.
     // SAFETY: still single-threaded before PE entry.
     unsafe { std::env::set_var("RINE_MAIN_IMAGE_BASE", image.base().as_usize().to_string()) };
+    // ... and the mapped size beside it: `GetModuleHandleExW` answers an
+    // address only when the launcher's base and this size both bound it
+    // (issue #18).
+    unsafe { std::env::set_var("RINE_MAIN_IMAGE_SIZE", image.size().to_string()) };
     info!(
         base = format_args!("{}", image.base()),
         size = format_args!("{:#x}", image.size()),

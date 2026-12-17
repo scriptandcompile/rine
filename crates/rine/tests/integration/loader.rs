@@ -34,6 +34,25 @@ fn load_library() {
 }
 
 #[test]
+fn get_module_handle_exw() {
+    // GetModuleHandleExW answers the module an address belongs to: the
+    // guest's own callback lands in the main image, an export address of a
+    // mapped DLL and of an implemented DLL land in theirs, and the handles
+    // compared across address, name, and NULL queries are one per module.
+    // Nothing prints from the loader: the fixture's loads stay
+    // `DONT_RESOLVE_DLL_REFERENCES`, and no query maps or attaches a file.
+    assert_run(
+        "get_module_handle_exw",
+        0,
+        "from_address_main_image: ok\n\
+         from_address_mapped_dll: ok\n\
+         from_address_implemented_dll_export: ok\n\
+         from_address_unowned: ok\n\
+         flags_answer_queries: ok",
+    );
+}
+
+#[test]
 fn module_handles() {
     // A `disk_kernel32 dllmain: ran` line would say the kernel32.dll beside
     // the exe was read: the plugin registry wins that load, so no line from

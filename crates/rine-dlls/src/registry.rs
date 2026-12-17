@@ -285,6 +285,31 @@ impl DllRegistry {
         dlls.contains_key(key.as_str())
     }
 
+    /// The addresses of the exports this registry carries for `dll`: named
+    /// functions, partials, stubs, data exports, and ordinal functions,
+    /// each as the host address inside the provider library that
+    /// implements it. The loader indexes these to answer which module an
+    /// address belongs to without resolving each export name on every
+    /// query (issue #18). A DLL the registry lacks answers empty.
+    pub fn export_addresses(&self, dll: &str) -> Vec<usize> {
+        let key = normalize_dll_name(dll);
+        self.ensure_dll_loaded(&key);
+
+        let dlls = self
+            .dlls
+            .read()
+            .expect("dll registry read lock poisoned in export_addresses");
+        let Some(module) = dlls.get(key.as_str()) else {
+            return Vec::new();
+        };
+        module
+            .by_name
+            .values()
+            .chain(module.by_ordinal.values())
+            .map(|&func| func as *const () as usize)
+            .collect()
+    }
+
     fn insert_module_for_dll(
         &self,
         dll_name: &str,
@@ -572,6 +597,50 @@ mod tests {
             reg.resolve_by_name("test.dll", "Missing"),
             LookupResult::Unimplemented(_)
         ));
+    }
+
+    #[test]
+    fn export_addresses_indexes_registered_exports() {
+        // The loader indexes a plugin-backed DLL's export addresses to
+        // answer which module an address belongs to (issue #18): every
+        // registered export, functions and ordinals alike, answers as the
+        // host address it was registered with.
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "win64" fn indexed_named() {}
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "win64" fn indexed_ordinal() {}
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "C" fn indexed_named() {}
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "C" fn indexed_ordinal() {}
+
+        let reg = DllRegistry::from_plugins(&[]);
+        assert_eq!(reg.export_addresses("indexed.dll"), Vec::new());
+
+        struct IndexedPlugin;
+        impl DllPlugin for IndexedPlugin {
+            fn dll_names(&self) -> &[&str] {
+                &["indexed.dll"]
+            }
+            fn exports(&self) -> Vec<Export> {
+                vec![
+                    Export::Func("IndexedNamed", indexed_named),
+                    Export::Ordinal(7, indexed_ordinal),
+                ]
+            }
+        }
+        let reg = DllRegistry::from_plugins(&[&IndexedPlugin]);
+        let mut expected = vec![
+            indexed_named as *const () as usize,
+            indexed_ordinal as *const () as usize,
+        ];
+        expected.sort();
+        let mut addresses = reg.export_addresses("indexed.dll");
+        addresses.sort();
+        assert_eq!(
+            addresses, expected,
+            "registered export addresses answer as registered"
+        );
     }
 
     #[test]
