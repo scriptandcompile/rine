@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 
 use rine_common_kernel32 as common;
+use rine_dlls::WinApiFunc;
 use rine_types::errors::{
     BOOL, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND,
 };
@@ -15,109 +16,141 @@ use text::{read_cstr, read_wstr};
 
 use tracing::warn;
 
-/// Load a DLL into the process's address space.
+/// Wraps a guest-visible address in the function pointer the resolver
+/// writes into a mapped DLL's import table.
+fn func_for_address(address: usize) -> WinApiFunc {
+    // SAFETY: `address` names an export the loader read from a mapped DLL;
+    // the loader keeps that mapping for the process lifetime, so calling
+    // through the pointer answers while the module stays loaded. The common
+    // loader core never transmutes function pointers itself.
+    unsafe { std::mem::transmute::<usize, WinApiFunc>(address) }
+}
+
+/// Runs a PE32+ DLL's entry point as its `DllMain`: this plugin's guests
+/// are 64-bit, so a mapped DLL's entry point answers the 64-bit
+/// convention.
+fn call_dllmain(entry: usize, module_base: usize, reason: u32) {
+    // SAFETY: the loader bounds-checked `entry` inside a mapped, protected
+    // DLL image, and the image reaches its final protections before the
+    // call.
+    unsafe {
+        let dll_main: unsafe extern "win64" fn(usize, u32, usize) -> i32 =
+            std::mem::transmute(entry);
+        dll_main(module_base, reason, 0);
+    }
+}
+
+/// The loader half this bitness owns: building function pointers and
+/// calling entry points, which the shared loader core delegates here.
+static LOADER_ABI: common::process::LoaderAbi = common::process::LoaderAbi {
+    func_for_address,
+    call_pe32plus_dllmain: call_dllmain,
+    // A 64-bit plugin is handed no PE32 DLL's entry point: no 64-bit
+    // guest image imports from one, so this arm only answers for maps.
+    call_pe32_dllmain: |_entry, _module_base, _reason| {
+        warn!(
+            api = "LoadLibraryExW",
+            "cannot run DLL_PROCESS_ATTACH for a PE32 DLL under a 64-bit plugin"
+        );
+    },
+};
+
+/// Load a DLL into the process's address space: the ordinary load, like
+/// calling `LoadLibraryExW` with zero flags.
 ///
 /// # Arguments
-/// * `_file_name` - A pointer to a null-terminated ANSI string specifying the name of the DLL to load.
-///   If the string does not specify an absolute path, the system searches for the DLL in a specific order of directories.
-///   If the function fails to find the DLL, it returns NULL (0).
+/// * `file_name` - A pointer to a null-terminated ANSI string specifying the name of the DLL to load.
+///   If the string does not specify an absolute path, the loader searches for the DLL in a specific order of directories.
 ///
 /// # Safety
 /// This function is unsafe because it involves raw pointer parameters that must be used correctly by the caller.
-/// The caller must ensure that the `library_name` parameter is either null or points to a valid null-terminated
+/// The caller must ensure that the `file_name` parameter is either null or points to a valid null-terminated
 /// ANSI string representing the name of the library to load.
-/// Additionally, the caller must handle the returned handle correctly, as it is a raw pointer that may need to
-/// be closed with `FreeLibrary` when it is no longer needed. Misuse of the returned handle can lead to resource
-/// leaks or other unintended consequences.
+/// The module handle the loader returns names the mapped DLL's guest-visible
+/// image base; it stays valid until a later `FreeLibrary` unmaps the module.
 ///
 /// # Returns
-/// A handle to the loaded DLL module, or NULL (0) if the function fails to find the DLL.
-/// The returned handle can be used in subsequent calls to `GetProcAddress` and `FreeLibrary`.
+/// A handle to the loaded DLL module (its guest-visible image base), or NULL
+/// (0) if the function fails, with `GetLastError` set. The returned handle
+/// can be used in subsequent calls to `GetProcAddress` and `FreeLibrary`.
 ///
 /// # Notes
 /// Missing implementation features:
-/// - No DLL search-path resolution or module loading is performed.
-/// - No module handle/reference-count tracking is maintained.
-/// - No integration with loader notifications (`DllMain` process/thread attach)
-///   exists.
-/// - Failure paths do not set Win32-accurate `GetLastError` values.
-#[rine_dlls::stubbed]
+/// - The search order consults the app directory (the guest executable's
+///   directory) and the current directory: rine's DLL plugins, the system
+///   directories, and PATH are not consulted yet.
+/// - Dedup reads the name, not the file: two spellings of one path load the
+///   DLL twice.
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn LoadLibraryA(_file_name: LPCSTR) -> u32 {
-    tracing::warn!(
-        api = "LoadLibraryA",
-        dll = "kernel32",
-        "LoadLibraryA stub called"
-    );
+pub unsafe extern "win64" fn LoadLibraryA(file_name: LPCSTR) -> usize {
+    let file_name = if file_name.is_null() {
+        common::process::set_last_error(ERROR_MOD_NOT_FOUND);
+        return 0;
+    } else {
+        unsafe { file_name.read_string().unwrap_or_default() }
+    };
 
-    unsafe {
-        let file_name = if _file_name.is_null() {
-            return 0;
-        } else {
-            _file_name.read_string().unwrap_or_default()
-        };
-
-        common::process::load_library(&file_name)
-    }
+    // SAFETY: the loader keeps the mapped DLL named by `file_name` for the
+    // process lifetime (see MODULE_TABLE's handle-space notes).
+    unsafe { common::process::load_library(&file_name, &LOADER_ABI) }
 }
 
-/// Load a DLL into the process's address space.
+/// Load a DLL into the process's address space: the ordinary load, like
+/// calling `LoadLibraryExW` with zero flags.
 ///
 /// # Arguments
-/// * `_file_name` - A pointer to a null-terminated UTF-16LE string specifying the name of the DLL to load.
-///   If the string does not specify an absolute path, the system searches for the DLL in a specific order of directories.
-///   If the function fails to find the DLL, it returns NULL (0).
+/// * `file_name` - A pointer to a null-terminated UTF-16LE string specifying the name of the DLL to load.
+///   If the string does not specify an absolute path, the loader searches for the DLL in a specific order of directories.
 ///
 /// # Safety
 /// This function is unsafe because it involves raw pointer parameters that must be used correctly by the caller.
-/// The caller must ensure that the `library_name` parameter is either null or points to a valid null-terminated
+/// The caller must ensure that the `file_name` parameter is either null or points to a valid null-terminated
 /// UTF-16LE string representing the name of the library to load.
-/// Additionally, the caller must handle the returned handle correctly, as it is a raw pointer that may need to
-/// be closed with `FreeLibrary` when it is no longer needed. Misuse of the returned handle can lead to resource
-/// leaks or other unintended consequences.
+/// The module handle the loader returns names the mapped DLL's guest-visible
+/// image base; it stays valid until a later `FreeLibrary` unmaps the module.
 ///
 /// # Returns
-/// A handle to the loaded DLL module, or NULL (0) if the function fails to find the DLL.
-/// The returned handle can be used in subsequent calls to `GetProcAddress` and `FreeLibrary`.
+/// A handle to the loaded DLL module (its guest-visible image base), or NULL
+/// (0) if the function fails, with `GetLastError` set. The returned handle
+/// can be used in subsequent calls to `GetProcAddress` and `FreeLibrary`.
 ///
 /// # Notes
 /// Missing implementation features:
-/// - No DLL search-path resolution or module loading is performed.
-/// - No module handle/reference-count tracking is maintained.
-/// - No integration with loader notifications (`DllMain` process/thread attach)
-///   exists.
-/// - Failure paths do not set Win32-accurate `GetLastError` values.
-#[rine_dlls::stubbed]
+/// - The search order consults the app directory (the guest executable's
+///   directory) and the current directory: rine's DLL plugins, the system
+///   directories, and PATH are not consulted yet.
+/// - Dedup reads the name, not the file: two spellings of one path load the
+///   DLL twice.
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn LoadLibraryW(_file_name: LPCWSTR) -> u32 {
-    tracing::warn!(
-        api = "LoadLibraryW",
-        dll = "kernel32",
-        "LoadLibraryW stub called"
-    );
+pub unsafe extern "win64" fn LoadLibraryW(file_name: LPCWSTR) -> usize {
+    let file_name = if file_name.is_null() {
+        common::process::set_last_error(ERROR_MOD_NOT_FOUND);
+        return 0;
+    } else {
+        unsafe { file_name.read_string().unwrap_or_default() }
+    };
 
-    unsafe {
-        let file_name = if _file_name.is_null() {
-            return 0;
-        } else {
-            _file_name.read_string().unwrap_or_default()
-        };
-
-        common::process::load_library(&file_name)
-    }
+    // SAFETY: as with `LoadLibraryA`: the mapping outlives the guest call.
+    unsafe { common::process::load_library(&file_name, &LOADER_ABI) }
 }
 
-/// Load a DLL into the process's address space without resolving its DLL
-/// references.
+/// Load a DLL with `LoadLibraryExW`'s flags: zero flags run the ordinary
+/// load, mapping the image, resolving its imports, and running its
+/// `DllMain` with `DLL_PROCESS_ATTACH`; `DONT_RESOLVE_DLL_REFERENCES` is
+/// the escape hatch that maps the DLL and applies base relocations only,
+/// letting `GetProcAddress` read its exports without the module's `DllMain`
+/// running.
 ///
 /// # Arguments
 /// * `lib_file_name` - A pointer to a null-terminated UTF-16LE string specifying the name of the DLL to map.
 ///   If the string does not specify an absolute path, the loader searches for the DLL in a specific order of directories.
 /// * `file_handle` - A reserved parameter; must be `NULL`.
-/// * `flags` - Controls how the loader maps the DLL. `DONT_RESOLVE_DLL_REFERENCES` maps the DLL and lets
-///   `GetProcAddress` read its exports without running the module's `DllMain` or resolving its imports.
+/// * `flags` - Controls how the loader maps the DLL: zero for the ordinary
+///   load, or `DONT_RESOLVE_DLL_REFERENCES` for the map-only spike.
 ///
 /// # Safety
 /// This function is unsafe because it involves raw pointer parameters that must be used correctly by the caller.
@@ -133,13 +166,16 @@ pub unsafe extern "win64" fn LoadLibraryW(_file_name: LPCWSTR) -> u32 {
 ///
 /// # Notes
 /// Missing implementation features:
-/// - Only `DONT_RESOLVE_DLL_REFERENCES` has loader semantics; other flags, including 0 (which runs the module's
-///   `DllMain`), do not yet map the DLL as Windows would.
+/// - Only zero flags and `DONT_RESOLVE_DLL_REFERENCES` have loader
+///   semantics; other flags answer `GetLastError`
+///   `ERROR_CALL_NOT_IMPLEMENTED` and map nothing.
 /// - The search order consults the app directory (the guest executable's directory) and the current directory:
 ///   rine's DLL plugins, the system directories, and PATH are not consulted yet.
-/// - Dedup reads the name, not the file: two spellings of one path map the DLL twice.
-/// - No module handle/reference-count tracking is maintained; mapping the same DLL name twice returns the same handle.
-/// - No integration with loader notifications (`DllMain` process/thread attach) exists.
+/// - Dedup reads the name, not the file: two spellings of one path load the DLL twice.
+/// - A module an earlier `DONT_RESOLVE_DLL_REFERENCES` load mapped shares its handle with a zero-flag
+///   load, but keeps its imports unbound and its `DllMain` unrun; Windows would upgrade the module.
+/// - `FreeLibrary`'s reference-count decrement is not implemented yet; a loaded DLL's handle answers
+///   for every load of that name.
 #[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
@@ -156,7 +192,7 @@ pub unsafe extern "win64" fn LoadLibraryExW(
         }
     };
 
-    unsafe { common::process::load_library_exw(&file_name, flags) }
+    unsafe { common::process::load_library_exw(&file_name, flags, &LOADER_ABI) }
 }
 
 /// Retrieve the address of an exported function or variable from a loaded

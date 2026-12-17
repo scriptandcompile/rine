@@ -6,9 +6,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 
+use rine_dlls::{DllRegistry, LookupResult, WinApiFunc};
 use rine_runtime_core::loader::memory::LoadedImage;
+use rine_runtime_core::loader::resolver::{self, ImportedFunction};
 use rine_runtime_core::pe::exports::{self, ExportEntry};
-use rine_runtime_core::pe::parser::ParsedPe;
+use rine_runtime_core::pe::parser::{ParsedPe, PeFormat};
 use rine_types::errors::{
     BOOL, ERROR_BAD_FORMAT, ERROR_CALL_NOT_IMPLEMENTED, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND,
 };
@@ -342,6 +344,10 @@ pub struct MappedModule {
     /// Module name, lowercased (Windows module names are case-insensitive)
     /// and extension-qualified like the name the guest passed.
     pub name: String,
+    /// LoadLibrary's reference count: every successful load of the module
+    /// names shares this record, and a later `FreeLibrary` (issue #19) will
+    /// decrement it and detach at zero.
+    pub reference_count: usize,
 }
 
 /// The process-wide table of DLL modules rine mapped itself.
@@ -373,6 +379,107 @@ fn module_name(file_name: &str) -> String {
 }
 
 const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x0000_0001;
+
+/// Recursion allowance for the preload of dependent DLLs: a chain deeper
+/// than this is refused as missing. An import cycle shares the refusal;
+/// rine does not yet track which chain each load is walking.
+const LOAD_LIBRARY_MAX_DEPTH: usize = 16;
+
+/// `DllMain`'s reason for the moment a module was just mapped by an
+/// ordinary (zero-flag) load.
+const DLL_PROCESS_ATTACH: u32 = 1;
+
+/// The bitness half of a DLL load: building and calling function pointers
+/// belongs to the bitness crate that calls into this shared loader core,
+/// because the common crate never transmutes function pointers itself.
+/// Each plugin builds one for the ABIs its guests call through.
+pub struct LoaderAbi {
+    /// Wraps a guest-visible address in the function pointer the resolver
+    /// writes into the DLL's import table.
+    pub func_for_address: fn(usize) -> WinApiFunc,
+    /// Runs a PE32+ DLL's entry point as its `DllMain`.
+    pub call_pe32plus_dllmain: fn(entry: usize, module_base: usize, reason: u32),
+    /// Runs a PE32 DLL's entry point as its `DllMain`.
+    pub call_pe32_dllmain: fn(entry: usize, module_base: usize, reason: u32),
+}
+
+/// The kernel32 plugin's view of the DLL registry: its own exports, as
+/// providers of the DLL names the plugin covers. The launcher registered
+/// this shared object when it dlopen'd the plugin at startup. Now the
+/// plugin asks the dynamic linker which file hosts its code, and registers
+/// that file as a dynamic provider: guest DLL imports of the provided
+/// names then resolve to the plugin's own exports.
+static DLL_PLUGINS: LazyLock<DllRegistry> = LazyLock::new(|| {
+    let mut registry = DllRegistry::new_lazy();
+    // One plugin image sits beside this crate today, and it is the kernel32
+    // one; a second plugin would carry its own names through a sibling
+    // registry like this one.
+    if let Some(path) = plugin_library_path() {
+        registry.register_dynamic_provider_library(&["kernel32.dll"], path.clone());
+
+        // A zero-flag load maps fixture DLLs whose own imports the plugin
+        // resolves through the launcher's DLL plugins (msvcrt's mem
+        // functions among them). The plugin registers the sibling files
+        // that live beside it, naming each after its crate:
+        // `librine64_msvcrt.so` answers `msvcrt.dll`.
+        let prefix = plugin_prefix(&path).unwrap_or_default();
+        if let Some(dir) = path.parent()
+            && let Ok(entries) = std::fs::read_dir(dir)
+        {
+            for entry in entries.flatten() {
+                let file = entry.path();
+                let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let Some(stem) = name
+                    .strip_prefix(prefix.as_str())
+                    .and_then(|rest| rest.strip_suffix(".so"))
+                else {
+                    continue;
+                };
+                if stem == "kernel32" {
+                    continue;
+                }
+                let dll_name: &'static str = Box::leak(format!("{stem}.dll").into_boxed_str());
+                registry.register_dynamic_provider_library(&[dll_name], file);
+            }
+        }
+    }
+    registry
+});
+
+/// The name prefix the plugin's sibling libraries share: `librine64_` for
+/// `librine64_kernel32.so`, the 64-bit marker and an underscore.
+fn plugin_prefix(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let rest = name.strip_prefix("librine")?;
+    let underscore = rest.find('_')?;
+    Some(name[..("librine".len() + underscore + 1)].to_owned())
+}
+
+/// The file of the shared object that runs this code: the dynamic linker
+/// answers from the address of a function in this crate, letting the plugin
+/// re-register its exports by their own path.
+fn plugin_library_path() -> Option<PathBuf> {
+    extern "C" fn this_image_probe() {}
+
+    let mut info = libc::Dl_info {
+        dli_fname: std::ptr::null_mut(),
+        dli_fbase: std::ptr::null_mut(),
+        dli_sname: std::ptr::null_mut(),
+        dli_saddr: std::ptr::null_mut(),
+    };
+    // SAFETY: dladdr writes the name of the shared object hosting
+    // this_image_probe through info, which lives on the caller's stack.
+    let found = unsafe { libc::dladdr(this_image_probe as *const _, &mut info) };
+    if found == 0 || info.dli_fname.is_null() {
+        return None;
+    }
+    // SAFETY: dladdr filled dli_fname with a NUL-terminated path that
+    // lives as long as the shared object stays mapped.
+    let name = unsafe { CStr::from_ptr(info.dli_fname) };
+    Some(PathBuf::from(name.to_str().ok()?))
+}
 
 /// Names a DLL load can try, in search order: the app directory (the
 /// directory of the guest exe, seeded by the launcher) first, then the
@@ -410,25 +517,40 @@ fn library_search_candidates(file_name: &str) -> Vec<PathBuf> {
     candidates
 }
 
-/// The base of the module the table already holds under `file_name`.
-fn find_mapped_module(file_name: &str) -> Option<usize> {
+/// The handle of the module the table already holds under `file_name`, with
+/// its reference count bumped for the calling load.
+fn take_module_reference(file_name: &str) -> Option<usize> {
     let name = module_name(file_name);
+    let mut table = MODULE_TABLE.lock().unwrap();
+    let module = table.iter_mut().find(|module| module.name == name)?;
+    module.reference_count += 1;
+    Some(module.base)
+}
+
+/// The image base and size of `dll_name` when the module table already
+/// holds a module the loader mapped. The pair is copied while the table
+/// lock is held, so no borrow outlives the guard.
+fn find_loaded_dll(dll_name: &str) -> Option<(usize, usize)> {
+    let name = module_name(dll_name);
     let table = MODULE_TABLE.lock().unwrap();
     table
         .iter()
         .find(|module| module.name == name)
-        .map(|module| module.base)
+        .map(|module| (module.base, module.size))
 }
 
-/// Load a DLL with `LoadLibraryExW`'s `DONT_RESOLVE_DLL_REFERENCES`: map
-/// the image and apply base relocations, without resolving its imports and
-/// without running its `DllMain`, and register the module's handle.
+/// Load a DLL with `LoadLibraryExW`'s flags: zero flags run the ordinary
+/// load — map the image, resolve its imports, and call its `DllMain` with
+/// `DLL_PROCESS_ATTACH` — while `DONT_RESOLVE_DLL_REFERENCES` is the escape
+/// hatch that maps the DLL and applies base relocations only.
 ///
 /// # Arguments
 /// * `file_name` - The name of the DLL to map, searched in the app
 ///   directory first.
-/// * `flags` - The `LoadLibraryExW` flags; only `DONT_RESOLVE_DLL_REFERENCES`
-///   has loader support.
+/// * `flags` - The `LoadLibraryExW` flags; zero and
+///   `DONT_RESOLVE_DLL_REFERENCES` have loader support.
+/// * `abi` - The bitness half of the loader, built by the plugin crate
+///   whose guests this load answers.
 ///
 /// # Safety
 /// This function is unsafe because it maps a DLL into the guest's address
@@ -443,22 +565,95 @@ fn find_mapped_module(file_name: &str) -> Option<usize> {
 ///
 /// # Notes
 /// Missing implementation features:
-/// - No flag has loader semantics beyond `DONT_RESOLVE_DLL_REFERENCES`.
+/// - No flag has loader semantics beyond zero and
+///   `DONT_RESOLVE_DLL_REFERENCES`.
 /// - The search order is the app directory, then the current directory:
-///   rine's DLL plugins, the system directories, and PATH are not consulted.
-/// - A DLL already mapped under the same name returns its existing handle;
-///   reference counting is not implemented, so `FreeLibrary` never unmaps.
-pub unsafe fn load_library_exw(file_name: &str, flags: u32) -> usize {
-    if flags != DONT_RESOLVE_DLL_REFERENCES {
+///   rine's DLL plugins, the system directories, and PATH are not consulted
+///   (the plugin-first search is issue #17).
+/// - A DLL already loaded under the same name returns its existing handle
+///   and bumps its reference count; `FreeLibrary`'s decrement is issue #19.
+/// - A DLL already mapped by `DONT_RESOLVE_DLL_REFERENCES` shares its handle
+///   with a later zero-flag load, but the earlier mapping keeps its imports
+///   unbound and its `DllMain` unrun: Windows would upgrade the module,
+///   rine does not yet.
+pub unsafe fn load_library_exw(file_name: &str, flags: u32, abi: &LoaderAbi) -> usize {
+    if flags != 0 && flags != DONT_RESOLVE_DLL_REFERENCES {
         warn!(
             api = "LoadLibraryExW",
-            flags, "only DONT_RESOLVE_DLL_REFERENCES has loader support"
+            flags, "only zero flags and DONT_RESOLVE_DLL_REFERENCES have loader support"
         );
         set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
         return 0;
     }
 
-    if let Some(base) = find_mapped_module(file_name) {
+    let mut pending = Vec::new();
+    let base = unsafe { load_module(file_name, flags, LOAD_LIBRARY_MAX_DEPTH, abi, &mut pending) };
+    if base != 0 {
+        unsafe { run_pending_attach(&pending, abi) };
+    }
+    base
+}
+
+/// Runs the attach notifications an ordinary load queued, deepest
+/// dependency first — the load that mapped them has bound every import.
+///
+/// # Safety
+/// Each queued base names a mapped, protected DLL image.
+unsafe fn run_pending_attach(pending: &[PendingAttach], abi: &LoaderAbi) {
+    for module in pending {
+        unsafe { run_dll_process_attach(module, abi) };
+    }
+}
+
+/// Load a DLL the ordinary way: `LoadLibraryA`/`LoadLibraryW` are zero-flag
+/// `LoadLibraryExW` calls.
+///
+/// # Safety
+/// See [`load_library_exw`]: the mapping stays in the guest's address space
+/// for the process lifetime.
+///
+/// # Returns
+/// The module handle (its guest-visible image base), or 0 on failure, with
+/// `GetLastError` set.
+pub unsafe fn load_library(file_name: &str, abi: &LoaderAbi) -> usize {
+    let mut pending = Vec::new();
+    let base = unsafe { load_module(file_name, 0, LOAD_LIBRARY_MAX_DEPTH, abi, &mut pending) };
+    if base != 0 {
+        unsafe { run_pending_attach(&pending, abi) };
+    }
+    base
+}
+
+/// A mapped DLL whose attach notification has not run yet. Windows binds
+/// every module's imports before any module's entry point runs, so an
+/// ordinary load queues notifications and runs them after the root load's
+/// imports have bound, deepest dependency first.
+struct PendingAttach {
+    base: usize,
+    size: usize,
+    entry_rva: u32,
+    format: PeFormat,
+}
+
+/// The load both entry points share. `flags` names the mapping behavior
+/// (zero: ordinary; `DONT_RESOLVE_DLL_REFERENCES`: map only); `depth` is the
+/// recursion allowance left for the imports of dependent DLLs this load
+/// pulls in; `pending` collects queued attach notifications for the load
+/// that started the walk.
+///
+/// # Safety
+/// See [`load_library_exw`].
+unsafe fn load_module(
+    file_name: &str,
+    flags: u32,
+    depth: usize,
+    abi: &LoaderAbi,
+    pending: &mut Vec<PendingAttach>,
+) -> usize {
+    // A module already in the process shares one handle and reference
+    // count: every load after the first takes a reference, and the attach
+    // notification belongs to the load that mapped it.
+    if let Some(base) = take_module_reference(file_name) {
         return base;
     }
 
@@ -497,8 +692,16 @@ pub unsafe fn load_library_exw(file_name: &str, flags: u32) -> usize {
         }
     };
 
-    // The spike never resolves the module's imports, so the sections reach
-    // their final protections straight after mapping.
+    // An ordinary load binds the DLL's imports while its memory is still
+    // writable, before the sections reach their final protections. A failed
+    // resolution drops the mapping (the LoadedImage unmaps as it leaves).
+    if flags == 0
+        && let Err(error_code) = unsafe { bind_dll_imports(&image, &parsed, depth, abi, pending) }
+    {
+        set_last_error(error_code);
+        return 0;
+    }
+
     if let Err(e) = image.protect(&parsed.pe) {
         warn!(api = "LoadLibraryExW", path = %path.display(), error = %e, "failed to protect DLL sections");
         set_last_error(ERROR_BAD_FORMAT);
@@ -509,51 +712,191 @@ pub unsafe fn load_library_exw(file_name: &str, flags: u32) -> usize {
     let size = image.size();
 
     // The loader owns the mapping for the process lifetime: `FreeLibrary`
-    // reference counting unloads later (issue #15 family).
+    // reference counting unloads later (issue #19).
     std::mem::forget(image);
     MODULE_TABLE.lock().unwrap().push(MappedModule {
         base,
         size,
         name: module_name(file_name),
+        reference_count: 1,
     });
 
     debug!(
         api = "LoadLibraryExW",
         path = %path.display(),
         base = format_args!("{base:#x}"),
-        "mapped DLL with DONT_RESOLVE_DLL_REFERENCES"
+        "mapped DLL"
     );
+
+    if flags == 0 {
+        pending.push(PendingAttach {
+            base,
+            size,
+            entry_rva: parsed.pe.entry,
+            format: parsed.format,
+        });
+    }
     base
 }
 
-/// Load a DLL into the process's address space.
-///
-/// # Arguments
-/// * `_file_name` - A string slice specifying the name of the DLL to load.
-///   If the string does not specify an absolute path, the system searches for the DLL in a specific order of directories.
-///   If the function fails to find the DLL, it returns NULL (0).
+/// Bind the DLL's imports, loading the dependent DLLs beside the exe first.
+/// `image`'s memory is writable here: the loader patches the IAT before
+/// protections land. Returns the Win32 last-error value to report on failure.
 ///
 /// # Safety
-/// This function is unsafe because it involves raw pointer parameters that must be used correctly by the caller.
-/// The caller must ensure that the `library_name` parameter is either null or points to a valid null-terminated
-/// ANSI string representing the name of the library to load.
-/// Additionally, the caller must handle the returned handle correctly, as it is a raw pointer that may need to
-/// be closed with `FreeLibrary` when it is no longer needed. Misuse of the returned handle can lead to resource
-/// leaks or other unintended consequences.
+/// `image` names a mapped DLL whose imports the loader patches.
+unsafe fn bind_dll_imports(
+    image: &LoadedImage,
+    parsed: &ParsedPe,
+    depth: usize,
+    abi: &LoaderAbi,
+    pending: &mut Vec<PendingAttach>,
+) -> Result<(), u32> {
+    let Some(import_data) = parsed.pe.import_data.as_ref() else {
+        return Ok(());
+    };
+
+    // An imported DLL the process does not hold yet loads recursively as a
+    // dependent module: its imports bind before the importer's, and its
+    // attach notification runs before the importing module's.
+    for entry in &import_data.import_data {
+        let dll_name = entry.name;
+        if find_loaded_dll(dll_name).is_some() || DLL_PLUGINS.has_dll(dll_name) {
+            continue;
+        }
+        if depth == 0 {
+            warn!(
+                api = "LoadLibraryExW",
+                dll = dll_name,
+                "DLL import chain too deep"
+            );
+            return Err(ERROR_MOD_NOT_FOUND);
+        }
+        if unsafe { load_module(dll_name, 0, depth - 1, abi, pending) } == 0 {
+            debug!(
+                api = "LoadLibraryExW",
+                dll = dll_name,
+                "imported DLL neither in the process nor beside the exe"
+            );
+            return Err(ERROR_MOD_NOT_FOUND);
+        }
+    }
+
+    match resolver::resolve_imports_with_lookup(
+        image,
+        &parsed.pe,
+        parsed.format,
+        &mut |dll_name, function| resolve_mapped_import(dll_name, function, abi),
+    ) {
+        Ok(report) => {
+            debug!(
+                api = "LoadLibraryExW",
+                resolved = report.total_resolved,
+                "DLL imports bound"
+            );
+            Ok(())
+        }
+        Err(resolver::ResolverError::UnimplementedImports { imports, .. }) => {
+            warn!(
+                api = "LoadLibraryExW",
+                imports = ?imports, "DLL imports an unimplemented procedure"
+            );
+            Err(ERROR_PROC_NOT_FOUND)
+        }
+        Err(e) => {
+            warn!(api = "LoadLibraryExW", error = %e, "failed to bind DLL imports");
+            Err(ERROR_BAD_FORMAT)
+        }
+    }
+}
+
+/// Resolve one import slot: through the export table if `dll_name` names a
+/// mapped module (the guest DLLs the loader registered), through rine's DLL
+/// plugins otherwise.
+fn resolve_mapped_import(
+    dll_name: &str,
+    function: ImportedFunction<'_>,
+    abi: &LoaderAbi,
+) -> LookupResult {
+    if let Some((base, size)) = find_loaded_dll(dll_name) {
+        let func_name = match function {
+            // A mapped DLL resolves by name only: ordinal-keyed export
+            // tables are issue #21's pick-up. The plugin lookup below
+            // answers the ordinal unimplemented, failing the load.
+            ImportedFunction::Ordinal(ordinal) => {
+                warn!(
+                    api = "LoadLibraryExW",
+                    dll = dll_name,
+                    "ordinal imports of mapped DLLs are not resolved yet"
+                );
+                return DLL_PLUGINS.resolve_by_ordinal(dll_name, ordinal);
+            }
+            ImportedFunction::Name(name) => name,
+        };
+        // SAFETY: the module table holds only mappings the loader keeps for
+        // the process lifetime (see MODULE_TABLE's handle-space notes).
+        let image = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
+        if let Ok(Some(ExportEntry::Address(address))) = exports::find_export(image, func_name) {
+            return LookupResult::Found((abi.func_for_address)(address));
+        }
+        // The mapped DLL does not export `func_name`; the plugin lookup
+        // answers unimplemented, and the load fails with ERROR_PROC_NOT_FOUND.
+        return DLL_PLUGINS.resolve_by_name(dll_name, func_name);
+    }
+
+    match function {
+        ImportedFunction::Name(name) => DLL_PLUGINS.resolve_by_name(dll_name, name),
+        ImportedFunction::Ordinal(ordinal) => DLL_PLUGINS.resolve_by_ordinal(dll_name, ordinal),
+    }
+}
+
+/// The attach notification of one queued module: the loader calls the
+/// mapped DLL's entry point as Windows' loader does,
+/// `DllMain(hinst, DLL_PROCESS_ATTACH, reserved)`. The guest fixtures'
+/// traces (issue #16) show this notification running before the guest's
+/// first call into the module.
 ///
-/// # Returns
-/// A handle to the loaded DLL module, or NULL (0) if the function fails to find the DLL.
-/// The returned handle can be used in subsequent calls to `GetProcAddress` and `FreeLibrary`.
-///
-/// # Notes
-/// Missing implementation features:
-/// - No DLL search-path resolution or module loading is performed.
-/// - No module handle/reference-count tracking is maintained.
-/// - No integration with loader notifications (`DllMain` process/thread attach)
-///   exists.
-/// - Failure paths do not set Win32-accurate `GetLastError` values.
-pub unsafe fn load_library(_file_name: &str) -> u32 {
-    0
+/// # Safety
+/// `module.base` names a mapped, protected DLL image; `module.size` bounds
+/// its image.
+unsafe fn run_dll_process_attach(module: &PendingAttach, abi: &LoaderAbi) {
+    let entry_rva = module.entry_rva;
+    if entry_rva == 0 {
+        debug!(
+            api = "LoadLibraryExW",
+            "DLL has no entry point: no attach notification"
+        );
+        return;
+    }
+    if entry_rva as usize >= module.size {
+        warn!(
+            api = "LoadLibraryExW",
+            rva = format_args!("{entry_rva:#x}"),
+            "DLL entry point outside the image: skipping attach notification"
+        );
+        return;
+    }
+
+    match module.format {
+        PeFormat::Pe32Plus => {
+            // The plugin crate owns the transmute and call through its
+            // own DllMain convention; the entry point is bounds-checked.
+            (abi.call_pe32plus_dllmain)(
+                module.base + entry_rva as usize,
+                module.base,
+                DLL_PROCESS_ATTACH,
+            );
+        }
+        PeFormat::Pe32 => {
+            // As above; the plugin decides whether a PE32 entry point can
+            // run in this plugin's bitness.
+            (abi.call_pe32_dllmain)(
+                module.base + entry_rva as usize,
+                module.base,
+                DLL_PROCESS_ATTACH,
+            );
+        }
+    }
 }
 
 /// Retrieve the address of an exported function or variable from a loaded
@@ -1116,18 +1459,40 @@ mod tests {
 
     // ── load_library_exw and get_proc_address ───────────────────
 
+    fn address_dllmain(address: usize) -> WinApiFunc {
+        // A test stand-in: never calls through the address.
+        unsafe { std::mem::transmute::<usize, WinApiFunc>(address) }
+    }
+
+    fn dummy_dllmain(_entry: usize, _module_base: usize, _reason: u32) {}
+
+    static TEST_ABI: LoaderAbi = LoaderAbi {
+        func_for_address: address_dllmain,
+        call_pe32plus_dllmain: dummy_dllmain,
+        call_pe32_dllmain: dummy_dllmain,
+    };
+
     #[test]
     fn load_library_exw_rejects_unsupported_flags() {
-        // Flags other than DONT_RESOLVE_DLL_REFERENCES (including 0, which
-        // would run the module's DllMain) map nothing and say so.
-        assert_eq!(unsafe { load_library_exw("none.dll", 0) }, 0);
+        // A flag mix that neither zero nor `DONT_RESOLVE_DLL_REFERENCES`
+        // answers for maps nothing and says so.
+        assert_eq!(
+            unsafe { load_library_exw("none.dll", 0x0000_0040, &TEST_ABI) },
+            0
+        );
         assert_eq!(get_last_error(), ERROR_CALL_NOT_IMPLEMENTED);
     }
 
     #[test]
     fn load_library_exw_reports_a_missing_dll() {
         assert_eq!(
-            unsafe { load_library_exw("rine_no_such_dll.dll", DONT_RESOLVE_DLL_REFERENCES) },
+            unsafe {
+                load_library_exw(
+                    "rine_no_such_dll.dll",
+                    DONT_RESOLVE_DLL_REFERENCES,
+                    &TEST_ABI,
+                )
+            },
             0
         );
         assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
@@ -1136,15 +1501,26 @@ mod tests {
     #[test]
     fn mapping_a_module_name_twice_returns_one_handle() {
         // The table answer, no file mapped: a name already registered hands
-        // back its handle instead of mapping the DLL a second time.
+        // back its handle instead of mapping the DLL a second time, and the
+        // second load bumps the one reference count the handle shares.
         MODULE_TABLE.lock().unwrap().push(MappedModule {
             base: 0x1000_0000,
             size: 0x1000,
             name: "table_backed_module.dll".to_owned(),
+            reference_count: 1,
         });
         assert_eq!(
-            unsafe { load_library_exw("table_backed_module.dll", DONT_RESOLVE_DLL_REFERENCES) },
+            unsafe { load_library("table_backed_module.dll", &TEST_ABI) },
             0x1000_0000
+        );
+        let table = MODULE_TABLE.lock().unwrap();
+        let module = table
+            .iter()
+            .find(|module| module.name == "table_backed_module.dll")
+            .expect("the module table holds the mapped module");
+        assert_eq!(
+            module.reference_count, 2,
+            "the second load takes a reference"
         );
     }
 

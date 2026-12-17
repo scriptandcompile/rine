@@ -66,6 +66,13 @@ pub struct ResolutionReport {
     pub total_unimplemented: usize,
 }
 
+/// One import slot's function, as named by the lookup table.
+#[derive(Debug)]
+pub enum ImportedFunction<'a> {
+    Name(&'a str),
+    Ordinal(u16),
+}
+
 /// Resolve all imports in a loaded PE image, writing function pointers into the IAT.
 ///
 /// This function:
@@ -81,6 +88,28 @@ pub fn resolve_imports(
     pe: &PE,
     pe_format: PeFormat,
     registry: &DllRegistry,
+) -> Result<ResolutionReport, ResolverError> {
+    resolve_imports_with_lookup(
+        image,
+        pe,
+        pe_format,
+        &mut |dll_name, function| match function {
+            ImportedFunction::Name(name) => registry.resolve_by_name(dll_name, name),
+            ImportedFunction::Ordinal(ordinal) => registry.resolve_by_ordinal(dll_name, ordinal),
+        },
+    )
+}
+
+/// The same pass over the import directory as [`resolve_imports`], with the
+/// lookup moved into the caller's hands. The loader resolves an exe's imports
+/// through the DLL registry; a `LoadLibrary` load also consults the modules
+/// it already mapped, whose exports live in mapped memory rather than in the
+/// registry.
+pub fn resolve_imports_with_lookup(
+    image: &LoadedImage,
+    pe: &PE,
+    pe_format: PeFormat,
+    lookup: &mut dyn FnMut(&str, ImportedFunction<'_>) -> LookupResult,
 ) -> Result<ResolutionReport, ResolverError> {
     let import_data = pe.import_data.as_ref().ok_or(ResolverError::NoImportData)?;
 
@@ -114,9 +143,8 @@ pub fn resolve_imports(
             imports: Vec::new(),
         };
 
-        if !registry.has_dll(dll_name) {
-            warn!(dll = dll_name, "unknown DLL - all imports will be stubbed");
-        }
+        // A DLL unknown to every provider leaves its slots for the lookup to
+        // stub: the exe path stubs them, a LoadLibrary load refuses the load.
 
         let lookup_table = match &entry.import_lookup_table {
             Some(table) => table,
@@ -140,11 +168,11 @@ pub fn resolve_imports(
             let (func_name, result) = match lookup_entry {
                 SyntheticImportLookupTableEntry::HintNameTableRVA((_rva, hint_entry)) => {
                     let name = hint_entry.name;
-                    let result = registry.resolve_by_name(dll_name, name);
+                    let result = lookup(dll_name, ImportedFunction::Name(name));
                     (name.to_string(), result)
                 }
                 SyntheticImportLookupTableEntry::OrdinalNumber(ordinal) => {
-                    let result = registry.resolve_by_ordinal(dll_name, *ordinal);
+                    let result = lookup(dll_name, ImportedFunction::Ordinal(*ordinal));
                     (format!("#{ordinal}"), result)
                 }
             };

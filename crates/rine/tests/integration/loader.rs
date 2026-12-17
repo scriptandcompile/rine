@@ -13,3 +13,22 @@ fn load_library_exw() {
          map_same_dll_twice: ok",
     );
 }
+
+#[test]
+fn load_library() {
+    // The trace lines interleave as the loader works. dll_add's attach
+    // notification arrives as dll_caller's dependency, and dll_caller's own
+    // attach lands before the guest's first call through the chain. The
+    // failing loads print nothing: a DLL whose imports cannot resolve never
+    // reaches its DllMain.
+    assert_run(
+        "load_library",
+        0,
+        "loader_mapped_dll dllmain: ran\n\
+         loader_zero_dll dllmain: ran\n\
+         chain_and_attach: ok\n\
+         two_loads_one_handle: ok\n\
+         missing_dependency_dll: ok\n\
+         missing_procedure_dll: ok",
+    );
+}

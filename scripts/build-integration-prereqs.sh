@@ -11,6 +11,8 @@ CC_X64="${MINGW_CC_X64:-${MINGW_CC:-x86_64-w64-mingw32-gcc}}"
 CC_X86="${MINGW_CC_X86:-i686-w64-mingw32-gcc}"
 WINDRES_X64="${MINGW_WINDRES_X64:-x86_64-w64-mingw32-windres}"
 WINDRES_X86="${MINGW_WINDRES_X86:-i686-w64-mingw32-windres}"
+DLLTOOL_X64="${MINGW_DLLTOOL_X64:-x86_64-w64-mingw32-dlltool}"
+DLLTOOL_X86="${MINGW_DLLTOOL_X86:-i686-w64-mingw32-dlltool}"
 
 assert_unique_fixture_names() {
     local duplicates
@@ -31,17 +33,69 @@ assert_unique_fixture_names() {
 # app-directory search.
 SHARED_DLL_DIR="$SRC_DIR/shared_dll"
 
+# DLLs that statically import a sibling fixture DLL (issue #16): their
+# import tables pin a dependency the loader binds at map time, and the
+# import libraries below carry the names of those dependencies.
+LINKED_DLLS=(dll_caller dll_broken dll_missing_export)
+
+write_def() {
+    local arch="$1"
+    local out_dir="$2"
+    local def_name="$3"
+    local export_name="$4"
+    local symbol="$export_name"
+
+    # On i386 the C symbol carries a leading underscore; the export name
+    # the loader reads does not.
+    if [[ "$arch" == "x86" ]]; then
+        symbol="$export_name=_$export_name"
+    fi
+
+    printf 'EXPORTS\n    %s\n' "$symbol" > "$out_dir/$def_name.def"
+}
+
 build_shared_dll_arch() {
     local arch="$1"
     local cc="$2"
+    local dlltool="$3"
     local out_dir="$BIN_DIR/$arch"
+
+    if ! command -v "$dlltool" &>/dev/null; then
+        echo "error: $dlltool not found. Install binutils-mingw-w64 for $arch." >&2
+        return 1
+    fi
 
     for src in "$SHARED_DLL_DIR"/*.c; do
         local name
         name="$(basename "$src" .c)"
+        if printf '%s\n' "${LINKED_DLLS[@]}" | grep -qx "$name"; then
+            continue
+        fi
         echo "  DLL [$arch] $name.c -> $out_dir/$name.dll"
         # shellcheck disable=SC2086
         "$cc" -shared -o "$out_dir/$name.dll" "$src" -I"$SRC_DIR" -O1
+    done
+
+    # Import libraries pinning the DLL-to-DLL chains: the dependency name
+    # in the import table is what the loader resolves at map time.
+    write_def "$arch" "$out_dir" dll_add dll_add
+    "$dlltool" -D dll_add.dll -d "$out_dir/dll_add.def" -l "$out_dir/libdll_add.dll.a"
+    write_def "$arch" "$out_dir" dll_ghost dll_ghost
+    "$dlltool" -D dll_ghost.dll -d "$out_dir/dll_ghost.def" -l "$out_dir/libdll_ghost.dll.a"
+    write_def "$arch" "$out_dir" dll_missing dll_ok_bad
+    "$dlltool" -D dll_ok.dll -d "$out_dir/dll_missing.def" -l "$out_dir/libdll_ok.dll.a"
+
+    local name link_lib
+    for name in "${LINKED_DLLS[@]}"; do
+        link_lib="$name"
+        case "$name" in
+            dll_caller) link_lib=dll_add ;;
+            dll_broken) link_lib=dll_ghost ;;
+            dll_missing_export) link_lib=dll_ok ;;
+        esac
+        echo "  DLL [$arch] $name.c -> $out_dir/$name.dll (imports $link_lib.dll)"
+        "$cc" -shared -o "$out_dir/$name.dll" "$SRC_DIR/shared_dll/$name.c" \
+            -I"$SRC_DIR" -O1 -L"$out_dir" -l"$link_lib"
     done
 }
 
@@ -102,8 +156,8 @@ assert_unique_fixture_names
 mkdir -p "$BIN_DIR"
 build_arch x64 "$CC_X64" "$WINDRES_X64"
 build_arch x86 "$CC_X86" "$WINDRES_X86"
-build_shared_dll_arch x64 "$CC_X64"
-build_shared_dll_arch x86 "$CC_X86"
+build_shared_dll_arch x64 "$CC_X64" "$DLLTOOL_X64"
+build_shared_dll_arch x86 "$CC_X86" "$DLLTOOL_X86"
 
 echo "Integration prerequisites completed successfully."
 echo "  fixtures: tests/fixtures/bin/{x64,x86}"

@@ -18,6 +18,7 @@ repeated here.
 | app directory | The directory of the guest executable. The launcher publishes it (`RINE_APP_DIRECTORY`) so every image can name it; the loader searches there first when naming a DLL. |
 | module handle | The `HMODULE` rine returns for a DLL it mapped: the module's guest-visible image base. The one handle space whose handle value is the allocation's address — Win32 promises the base, not an allocator id. |
 | module table | The kernel32 image's registry of module handles to mapped regions. Until `FreeLibrary` reference counting unloads, the loader keeps each mapping for the process lifetime. |
+| attach notification | The `DLL_PROCESS_ATTACH` call a zero-flag `LoadLibrary` makes to a mapped DLL's entry point. It runs after the DLL's imports bind; in a chain of dependencies it runs deepest first, before the importing module's. |
 
 ## DLL layer
 
