@@ -35,7 +35,7 @@ and error text on those exact terms. ADRs live in `docs/adr/` (none yet).
 ### Commits
 
 Match the existing history: plain English, lowercase subject, a past-tense
-verb doing a plain verb to a plain object — `added <thing>`, `fixed <thing>`,
+verb doing a plain verb to a plain object — `closed #: <thing>`, `added <thing>`, `fixed <thing>`,
 `made <thing> async so that <why>`. Name the crate or area when plain words
 need the precision. Add a body only when it says why the change exists; the
 body must be readable by someone who has never read the glossary. Reference
