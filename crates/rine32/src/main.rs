@@ -363,6 +363,15 @@ fn run(exe_path: &Path, exe_args: &[String]) -> Result<i32, Run32Error> {
         }
     );
 
+    // Seed the app directory: the guest executable's directory, which the
+    // kernel32 loader searches first when `LoadLibraryExW` names a DLL. The
+    // launcher owns the guest path, so it publishes it where every DLL
+    // image can read it (issue #15).
+    if let Some(dir) = resolved.parent().or_else(|| exe_path.parent()) {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        set_var_if_absent("RINE_APP_DIRECTORY", &dir.to_string_lossy());
+    }
+
     for (key, value) in &app_config.environment {
         // SAFETY: invoked before PE execution while runtime is single-threaded.
         unsafe { std::env::set_var(key, value) };

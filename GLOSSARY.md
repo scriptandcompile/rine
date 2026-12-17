@@ -15,6 +15,9 @@ repeated here.
 | loader | The part of rine that maps the guest image, applies relocations, and resolves imports. |
 | import resolution | Matching a guest's imported DLL functions to rine's implementations, then writing the pointers into the guest's IAT. Fails before entry if an import is unimplemented. |
 | entry point | The guest address execution starts at, after import resolution succeeds. |
+| app directory | The directory of the guest executable. The launcher publishes it (`RINE_APP_DIRECTORY`) so every image can name it; the loader searches there first when naming a DLL. |
+| module handle | The `HMODULE` rine returns for a DLL it mapped: the module's guest-visible image base. The one handle space whose handle value is the allocation's address — Win32 promises the base, not an allocator id. |
+| module table | The kernel32 image's registry of module handles to mapped regions. Until `FreeLibrary` reference counting unloads, the loader keeps each mapping for the process lifetime. |
 
 ## DLL layer
 

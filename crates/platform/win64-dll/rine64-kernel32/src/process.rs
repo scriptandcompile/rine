@@ -1,9 +1,13 @@
 //! kernel32 process functions: ExitProcess, CreateProcessA/W,
 //! GetCommandLineA/W, GetModuleHandleA/W, GetCurrentProcessId,
-//! GetExitCodeProcess.
+//! GetExitCodeProcess, LoadLibraryExW, GetProcAddress.
+
+use std::ffi::c_void;
 
 use rine_common_kernel32 as common;
-use rine_types::errors::{BOOL, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
+use rine_types::errors::{
+    BOOL, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND,
+};
 use rine_types::handles::HANDLE;
 use rine_types::os::{ProcessInformation, StartupInfoA, StartupInfoW};
 use rine_types::strings::{LPCSTR, LPCWSTR};
@@ -105,19 +109,70 @@ pub unsafe extern "win64" fn LoadLibraryW(_file_name: LPCWSTR) -> u32 {
     }
 }
 
-/// Retrieve the address of an exported function or variable from a loaded DLL module.
+/// Load a DLL into the process's address space without resolving its DLL
+/// references.
 ///
 /// # Arguments
-/// * `_module` - A handle to the loaded DLL module that contains the function or variable.
-///   This handle must have been returned by a previous call to `LoadLibraryA` or `LoadLibraryW`.
-/// * `_proc_name` - A pointer to a null-terminated ANSI string specifying the name of the function or variable to retrieve.
+/// * `lib_file_name` - A pointer to a null-terminated UTF-16LE string specifying the name of the DLL to map.
+///   If the string does not specify an absolute path, the loader searches for the DLL in a specific order of directories.
+/// * `file_handle` - A reserved parameter; must be `NULL`.
+/// * `flags` - Controls how the loader maps the DLL. `DONT_RESOLVE_DLL_REFERENCES` maps the DLL and lets
+///   `GetProcAddress` read its exports without running the module's `DllMain` or resolving its imports.
+///
+/// # Safety
+/// This function is unsafe because it involves raw pointer parameters that must be used correctly by the caller.
+/// The caller must ensure that the `lib_file_name` parameter is either null or points to a valid null-terminated
+/// UTF-16LE string representing the name of the DLL to map.
+/// The returned module handle names the mapping: rine keeps the module mapped for the
+/// process lifetime, so the handle stays usable until a later `FreeLibrary`
+/// unmaps it.
+///
+/// # Returns
+/// A handle to the mapped DLL module (its guest-visible image base), or NULL (0) if the function fails to find the
+/// DLL. The returned handle can be used in subsequent calls to `GetProcAddress` and `FreeLibrary`.
+///
+/// # Notes
+/// Missing implementation features:
+/// - Only `DONT_RESOLVE_DLL_REFERENCES` has loader semantics; other flags, including 0 (which runs the module's
+///   `DllMain`), do not yet map the DLL as Windows would.
+/// - The search order consults the app directory (the guest executable's directory) and the current directory:
+///   rine's DLL plugins, the system directories, and PATH are not consulted yet.
+/// - Dedup reads the name, not the file: two spellings of one path map the DLL twice.
+/// - No module handle/reference-count tracking is maintained; mapping the same DLL name twice returns the same handle.
+/// - No integration with loader notifications (`DllMain` process/thread attach) exists.
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn LoadLibraryExW(
+    lib_file_name: LPCWSTR,
+    _file_handle: *const c_void,
+    flags: u32,
+) -> usize {
+    let file_name = match unsafe { lib_file_name.read_string() } {
+        Some(file_name) => file_name,
+        None => {
+            common::process::set_last_error(ERROR_MOD_NOT_FOUND);
+            return 0;
+        }
+    };
+
+    unsafe { common::process::load_library_exw(&file_name, flags) }
+}
+
+/// Retrieve the address of an exported function or variable from a loaded
+/// DLL module.
+///
+/// # Arguments
+/// * `module` - A handle to the loaded DLL module that contains the function or variable.
+///   This handle must have been returned by a previous call to `LoadLibraryExW`.
+/// * `proc_name` - A pointer to a null-terminated ANSI string specifying the name of the function or variable to retrieve.
 ///   If the string specifies an ordinal value, it must be in the form of `#123` where `123` is the ordinal number of the
 ///   function or variable.
 ///
 /// # Safety
 /// This function is unsafe because it involves raw pointer parameters that must be used correctly by the caller.
 /// The caller must ensure that the `module` parameter is a valid handle returned by a previous call to
-/// `LoadLibraryA` or `LoadLibraryW`, and that it has not already been freed.
+/// `LoadLibraryExW`, and that it has not already been freed.
 /// The caller must also ensure that the `proc_name` parameter is a valid null-terminated ANSI string representing the
 /// name of the function or variable to retrieve, or a valid ordinal string in the form of `#123`.
 ///
@@ -127,22 +182,21 @@ pub unsafe extern "win64" fn LoadLibraryW(_file_name: LPCWSTR) -> u32 {
 ///
 /// # Notes
 /// Missing implementation features:
-/// - No module-handle validation is performed.
-/// - No export lookup by ANSI name is implemented.
 /// - No export lookup by ordinal is implemented.
 /// - Forwarded-export resolution is not implemented.
-/// - Failure paths do not set Win32-accurate `GetLastError` values.
-#[rine_dlls::stubbed]
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetProcAddress() -> u32 {
-    tracing::warn!(
-        api = "GetProcAddress",
-        dll = "kernel32",
-        "GetProcAddress stub called"
-    );
+pub unsafe extern "win64" fn GetProcAddress(module: *const c_void, proc_name: LPCSTR) -> usize {
+    let proc_name = match unsafe { proc_name.read_string() } {
+        Some(proc_name) => proc_name,
+        None => {
+            common::process::set_last_error(ERROR_PROC_NOT_FOUND);
+            return 0;
+        }
+    };
 
-    unsafe { common::process::get_proc_address() }
+    unsafe { common::process::get_proc_address(module as usize, &proc_name) }
 }
 
 /// ExitProcess — terminate the current process.

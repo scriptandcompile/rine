@@ -32,6 +32,9 @@ pub enum PeError {
     #[error("binary is a DLL, not an executable")]
     IsDll,
 
+    #[error("binary is not a DLL")]
+    NotDll,
+
     #[error("PE has no entry point")]
     NoEntryPoint,
 }
@@ -68,16 +71,42 @@ impl ParsedPe {
             path
         };
 
-        let file = File::open(open_path).map_err(|e| PeError::Io {
+        let parsed = Self::parse_mmap(open_path)?;
+        validate(&parsed.pe)?;
+        Ok(parsed)
+    }
+
+    /// Parse and validate a PE file that `LoadLibraryExW` maps as a DLL
+    /// module.
+    ///
+    /// Validates:
+    /// - The file is a valid PE binary (goblin handles this)
+    /// - It is PE32 or PE32+
+    /// - It carries the DLL characteristic
+    ///
+    /// Unlike [`Self::load`], no entry point is required: the loader maps
+    /// DLLs with `DONT_RESOLVE_DLL_REFERENCES`, which never runs the
+    /// module's `DllMain`.
+    pub fn load_library(path: &Path) -> Result<Self, PeError> {
+        let parsed = Self::parse_mmap(path)?;
+        if !characteristic::is_dll(parsed.pe.header.coff_header.characteristics) {
+            return Err(PeError::NotDll);
+        }
+        Ok(parsed)
+    }
+
+    /// Parse the PE at `path` without validating its kind.
+    fn parse_mmap(path: &Path) -> Result<Self, PeError> {
+        let file = File::open(path).map_err(|e| PeError::Io {
             source: e,
-            path: open_path.to_path_buf(),
+            path: path.to_path_buf(),
         })?;
         // SAFETY: The file must not be modified while mapped. This is a
         // reasonable assumption for PE loading - the file is read-only input.
         let mmap = unsafe {
             Mmap::map(&file).map_err(|e| PeError::Io {
                 source: e,
-                path: open_path.to_path_buf(),
+                path: path.to_path_buf(),
             })?
         };
 
@@ -88,8 +117,6 @@ impl ParsedPe {
         let bytes: &'static [u8] = unsafe { &*(mmap.as_ref() as *const [u8]) };
         let pe = PE::parse(bytes)?;
         let format = PeFormat::from_pe(&pe);
-
-        validate(&pe)?;
 
         Ok(ParsedPe {
             pe,

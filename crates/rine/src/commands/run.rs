@@ -453,6 +453,15 @@ pub fn run(
         }
     );
 
+    // Seed the app directory: the guest executable's directory, which the
+    // kernel32 loader searches first when `LoadLibraryExW` names a DLL. The
+    // launcher owns the guest path, so it publishes it where every DLL
+    // image can read it (issue #15).
+    if let Some(dir) = exe_path.parent() {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        set_var_if_absent("RINE_APP_DIRECTORY", &dir.to_string_lossy());
+    }
+
     // Inject environment overrides from the config.
     for (key, value) in &app_config.environment {
         // SAFETY: rine is single-threaded at this point (before PE entry).

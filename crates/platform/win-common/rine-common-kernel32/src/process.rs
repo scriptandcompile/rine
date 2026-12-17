@@ -1,11 +1,17 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsStr};
 use std::panic::{UnwindSafe, catch_unwind, resume_unwind};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 
-use rine_types::errors::BOOL;
+use rine_runtime_core::loader::memory::LoadedImage;
+use rine_runtime_core::pe::exports::{self, ExportEntry};
+use rine_runtime_core::pe::parser::ParsedPe;
+use rine_types::errors::{
+    BOOL, ERROR_BAD_FORMAT, ERROR_CALL_NOT_IMPLEMENTED, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND,
+};
 use rine_types::handles::{
     HANDLE, HandleEntry, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, handle_table,
 };
@@ -326,6 +332,200 @@ pub fn reap_child(
     cvar.notify_all();
 }
 
+/// A DLL module the loader mapped into the guest's address space.
+pub struct MappedModule {
+    /// The module's guest-visible image base: the value Win32 hands back as
+    /// an `HMODULE`, and the address the guest reads exports at.
+    pub base: usize,
+    /// Size of the mapped region in bytes.
+    pub size: usize,
+    /// Module name, lowercased (Windows module names are case-insensitive)
+    /// and extension-qualified like the name the guest passed.
+    pub name: String,
+}
+
+/// The process-wide table of DLL modules rine mapped itself.
+///
+/// # Handle space
+///
+/// Module handles form a handle space whose records this table keeps. Its
+/// base: handles are guest-visible image base addresses, allocated by the
+/// loader's image mapping — Win32's `HMODULE` contract is the module's base
+/// address, so unlike most rine handle spaces the handle value is the
+/// allocation's address, not a counter id. Its owner: the loader, which
+/// maps the module, registers it here, and keeps the mapping alive for the
+/// process lifetime until `FreeLibrary` reference counting can unload it.
+static MODULE_TABLE: LazyLock<Mutex<Vec<MappedModule>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// The name the module table keys on: file name portion, lowercased, with
+/// the extension the guest left off restored the way the loader appends it.
+fn module_name(file_name: &str) -> String {
+    let path = Path::new(file_name);
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| file_name.to_string());
+    if path.extension().is_none() {
+        name.push_str(".dll");
+    }
+    name.make_ascii_lowercase();
+    name
+}
+
+const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x0000_0001;
+
+/// Names a DLL load can try, in search order: the app directory (the
+/// directory of the guest exe, seeded by the launcher) first, then the
+/// current directory, then the name as given. An extension-less name gains
+/// the ".dll" suffix Windows appends.
+fn library_search_candidates(file_name: &str) -> Vec<PathBuf> {
+    let path = Path::new(file_name);
+    if path.is_absolute() {
+        let mut candidates = vec![path.to_path_buf()];
+        if path.extension().is_none() {
+            candidates.push(path.with_extension("dll"));
+        }
+        return candidates;
+    }
+
+    let mut names = vec![file_name.to_string()];
+    if path.extension().is_none() {
+        names.push(format!("{file_name}.dll"));
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::var_os("RINE_APP_DIRECTORY") {
+        for name in &names {
+            candidates.push(Path::new(&dir).join(name));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for name in &names {
+            candidates.push(cwd.join(name));
+        }
+    }
+    for name in names {
+        candidates.push(PathBuf::from(name));
+    }
+    candidates
+}
+
+/// The base of the module the table already holds under `file_name`.
+fn find_mapped_module(file_name: &str) -> Option<usize> {
+    let name = module_name(file_name);
+    let table = MODULE_TABLE.lock().unwrap();
+    table
+        .iter()
+        .find(|module| module.name == name)
+        .map(|module| module.base)
+}
+
+/// Load a DLL with `LoadLibraryExW`'s `DONT_RESOLVE_DLL_REFERENCES`: map
+/// the image and apply base relocations, without resolving its imports and
+/// without running its `DllMain`, and register the module's handle.
+///
+/// # Arguments
+/// * `file_name` - The name of the DLL to map, searched in the app
+///   directory first.
+/// * `flags` - The `LoadLibraryExW` flags; only `DONT_RESOLVE_DLL_REFERENCES`
+///   has loader support.
+///
+/// # Safety
+/// This function is unsafe because it maps a DLL into the guest's address
+/// space while the guest runs. The `file_name` must name a DLL whose image
+/// stays mapped for as long as the guest can call through it: the loader
+/// forgets the mapping rather than unloading it (see `MODULE_TABLE`'s
+/// handle-space notes).
+///
+/// # Returns
+/// The module handle (its guest-visible image base), or 0 on failure, with
+/// `GetLastError` set.
+///
+/// # Notes
+/// Missing implementation features:
+/// - No flag has loader semantics beyond `DONT_RESOLVE_DLL_REFERENCES`.
+/// - The search order is the app directory, then the current directory:
+///   rine's DLL plugins, the system directories, and PATH are not consulted.
+/// - A DLL already mapped under the same name returns its existing handle;
+///   reference counting is not implemented, so `FreeLibrary` never unmaps.
+pub unsafe fn load_library_exw(file_name: &str, flags: u32) -> usize {
+    if flags != DONT_RESOLVE_DLL_REFERENCES {
+        warn!(
+            api = "LoadLibraryExW",
+            flags, "only DONT_RESOLVE_DLL_REFERENCES has loader support"
+        );
+        set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
+        return 0;
+    }
+
+    if let Some(base) = find_mapped_module(file_name) {
+        return base;
+    }
+
+    let Some(path) = library_search_candidates(file_name)
+        .into_iter()
+        .find(|path| path.is_file())
+    else {
+        debug!(
+            api = "LoadLibraryExW",
+            file_name, "DLL not found in the search order"
+        );
+        set_last_error(ERROR_MOD_NOT_FOUND);
+        return 0;
+    };
+
+    let parsed = match ParsedPe::load_library(&path) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            warn!(
+                api = "LoadLibraryExW",
+                path = %path.display(),
+                error = %e,
+                "failed to parse DLL"
+            );
+            set_last_error(ERROR_BAD_FORMAT);
+            return 0;
+        }
+    };
+
+    let image = match LoadedImage::load(&parsed) {
+        Ok(image) => image,
+        Err(e) => {
+            warn!(api = "LoadLibraryExW", path = %path.display(), error = %e, "failed to map DLL");
+            set_last_error(ERROR_BAD_FORMAT);
+            return 0;
+        }
+    };
+
+    // The spike never resolves the module's imports, so the sections reach
+    // their final protections straight after mapping.
+    if let Err(e) = image.protect(&parsed.pe) {
+        warn!(api = "LoadLibraryExW", path = %path.display(), error = %e, "failed to protect DLL sections");
+        set_last_error(ERROR_BAD_FORMAT);
+        return 0;
+    }
+
+    let base = image.base().as_usize();
+    let size = image.size();
+
+    // The loader owns the mapping for the process lifetime: `FreeLibrary`
+    // reference counting unloads later (issue #15 family).
+    std::mem::forget(image);
+    MODULE_TABLE.lock().unwrap().push(MappedModule {
+        base,
+        size,
+        name: module_name(file_name),
+    });
+
+    debug!(
+        api = "LoadLibraryExW",
+        path = %path.display(),
+        base = format_args!("{base:#x}"),
+        "mapped DLL with DONT_RESOLVE_DLL_REFERENCES"
+    );
+    base
+}
+
 /// Load a DLL into the process's address space.
 ///
 /// # Arguments
@@ -356,35 +556,68 @@ pub unsafe fn load_library(_file_name: &str) -> u32 {
     0
 }
 
-/// Retrieve the address of an exported function or variable from a loaded DLL module.
+/// Retrieve the address of an exported function or variable from a loaded
+/// DLL module.
 ///
 /// # Arguments
-/// * `_module` - A handle to the loaded DLL module that contains the function or variable.
-///   This handle must have been returned by a previous call to `LoadLibraryA` or `LoadLibraryW`.
-/// * `_proc_name` - A pointer to a null-terminated ANSI string specifying the name of the function or variable to retrieve.
-///   If the string specifies an ordinal value, it must be in the form of `#123` where `123` is the ordinal number of the
-///   function or variable.
+/// * `module` - The module handle returned by `LoadLibraryExW`.
+/// * `proc_name` - The exported name to look up in the module's export table.
 ///
 /// # Safety
-/// This function is unsafe because it involves raw pointer parameters that must be used correctly by the caller.
-/// The caller must ensure that the `module` parameter is a valid handle returned by a previous call to
-/// `LoadLibraryA` or `LoadLibraryW`, and that it has not already been freed.
-/// The caller must also ensure that the `proc_name` parameter is a valid null-terminated ANSI string representing the
-/// name of the function or variable to retrieve, or a valid ordinal string in the form of `#123`.
+/// This function is unsafe because it reads the module's mapped image from
+/// raw memory. The `module` handle must come from `LoadLibraryExW` and name
+/// a mapping the loader still holds; no rine code unmaps a module while the
+/// guest can call through it (see [`MODULE_TABLE`]'s handle space notes).
 ///
 /// # Returns
-/// If the function succeeds, the return value is the address of the specified function or variable.
-/// If the function fails, the return value is NULL (0). To get extended error information, call `GetLastError`.
+/// The export's guest-visible address, or 0 with `GetLastError` set when the
+/// module or the export is not found.
 ///
 /// # Notes
 /// Missing implementation features:
-/// - No module-handle validation is performed.
-/// - No export lookup by ANSI name is implemented.
+/// - No module-handle validation beyond the module-table lookup.
 /// - No export lookup by ordinal is implemented.
 /// - Forwarded-export resolution is not implemented.
-/// - Failure paths do not set Win32-accurate `GetLastError` values.
-pub unsafe fn get_proc_address() -> u32 {
-    0
+pub unsafe fn get_proc_address(module: usize, proc_name: &str) -> usize {
+    let Some(size) = MODULE_TABLE
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|mapped| mapped.base == module)
+        .map(|mapped| mapped.size)
+    else {
+        set_last_error(ERROR_MOD_NOT_FOUND);
+        return 0;
+    };
+
+    // SAFETY: the loader registered this mapping and forgets the
+    // LoadedImage so it stays mapped for the process lifetime (see
+    // MODULE_TABLE's handle space notes).
+    let image = unsafe { std::slice::from_raw_parts(module as *const u8, size) };
+    match exports::find_export(image, proc_name) {
+        Ok(Some(ExportEntry::Address(address))) => {
+            debug!(api = "GetProcAddress", proc_name, "export found");
+            address
+        }
+        Ok(Some(ExportEntry::Forwarder(forwarder))) => {
+            warn!(
+                api = "GetProcAddress",
+                forwarder = %forwarder,
+                "forwarded exports are not resolved yet"
+            );
+            set_last_error(ERROR_PROC_NOT_FOUND);
+            0
+        }
+        Ok(None) => {
+            set_last_error(ERROR_PROC_NOT_FOUND);
+            0
+        }
+        Err(e) => {
+            warn!(api = "GetProcAddress", error = %e, "failed to read the export table");
+            set_last_error(ERROR_PROC_NOT_FOUND);
+            0
+        }
+    }
 }
 
 /// Free a loaded DLL module.
@@ -879,6 +1112,52 @@ mod tests {
         let block: Vec<u16> = "KEY=val\0\0".encode_utf16().collect();
         let env = unsafe { parse_env_block_wide(block.as_ptr()) };
         assert_eq!(env.get("KEY").unwrap(), "val");
+    }
+
+    // ── load_library_exw and get_proc_address ───────────────────
+
+    #[test]
+    fn load_library_exw_rejects_unsupported_flags() {
+        // Flags other than DONT_RESOLVE_DLL_REFERENCES (including 0, which
+        // would run the module's DllMain) map nothing and say so.
+        assert_eq!(unsafe { load_library_exw("none.dll", 0) }, 0);
+        assert_eq!(get_last_error(), ERROR_CALL_NOT_IMPLEMENTED);
+    }
+
+    #[test]
+    fn load_library_exw_reports_a_missing_dll() {
+        assert_eq!(
+            unsafe { load_library_exw("rine_no_such_dll.dll", DONT_RESOLVE_DLL_REFERENCES) },
+            0
+        );
+        assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn mapping_a_module_name_twice_returns_one_handle() {
+        // The table answer, no file mapped: a name already registered hands
+        // back its handle instead of mapping the DLL a second time.
+        MODULE_TABLE.lock().unwrap().push(MappedModule {
+            base: 0x1000_0000,
+            size: 0x1000,
+            name: "table_backed_module.dll".to_owned(),
+        });
+        assert_eq!(
+            unsafe { load_library_exw("table_backed_module.dll", DONT_RESOLVE_DLL_REFERENCES) },
+            0x1000_0000
+        );
+    }
+
+    #[test]
+    fn get_proc_address_reports_an_unmapped_module() {
+        assert_eq!(unsafe { get_proc_address(usize::MAX, "any_export") }, 0);
+        assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn module_name_appends_dll_and_lowercases() {
+        assert_eq!(module_name("dll_add"), "dll_add.dll");
+        assert_eq!(module_name("sub/dir/DLL_A.DLL"), "dll_a.dll");
     }
 
     #[test]

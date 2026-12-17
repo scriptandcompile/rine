@@ -26,6 +26,25 @@ assert_unique_fixture_names() {
     fi
 }
 
+# The shared-DLL fixtures are built to .dll, not run as .exe; they live in
+# their own directory and the guest reaches them through the loader's
+# app-directory search.
+SHARED_DLL_DIR="$SRC_DIR/shared_dll"
+
+build_shared_dll_arch() {
+    local arch="$1"
+    local cc="$2"
+    local out_dir="$BIN_DIR/$arch"
+
+    for src in "$SHARED_DLL_DIR"/*.c; do
+        local name
+        name="$(basename "$src" .c)"
+        echo "  DLL [$arch] $name.c -> $out_dir/$name.dll"
+        # shellcheck disable=SC2086
+        "$cc" -shared -o "$out_dir/$name.dll" "$src" -I"$SRC_DIR" -O1
+    done
+}
+
 build_arch() {
     local arch="$1"
     local cc="$2"
@@ -62,7 +81,7 @@ build_arch() {
         echo "  CC  [$arch] $name.c -> $exe"
         # shellcheck disable=SC2086
         "$cc" -o "$exe" "$src" $extra_obj -I"$SRC_DIR" -O1 -static -mconsole -lgdi32 -lcomdlg32
-    done < <(find "$SRC_DIR" -type f -name '*.c' -print0 | sort -z)
+    done < <(find "$SRC_DIR" -type f -name '*.c' -not -path "$SRC_DIR/shared_dll/*" -print0 | sort -z)
 }
 
 cd "$REPO_ROOT"
@@ -83,6 +102,8 @@ assert_unique_fixture_names
 mkdir -p "$BIN_DIR"
 build_arch x64 "$CC_X64" "$WINDRES_X64"
 build_arch x86 "$CC_X86" "$WINDRES_X86"
+build_shared_dll_arch x64 "$CC_X64"
+build_shared_dll_arch x86 "$CC_X86"
 
 echo "Integration prerequisites completed successfully."
 echo "  fixtures: tests/fixtures/bin/{x64,x86}"

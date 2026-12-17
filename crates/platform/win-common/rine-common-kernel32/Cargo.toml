@@ -12,6 +12,7 @@ text = { workspace = true }
 environment-runtime = { workspace = true }
 threading-runtime = { workspace = true }
 rine-types = { workspace = true }
+rine-runtime-core = { workspace = true }
 libc = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true }

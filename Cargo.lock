@@ -3776,6 +3776,7 @@ dependencies = [
  "environment-runtime",
  "libc",
  "registry-utils",
+ "rine-runtime-core",
  "rine-types",
  "text",
  "threading-runtime",
