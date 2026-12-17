@@ -113,8 +113,8 @@ static int test_from_address_unowned(void) {
 
 static int test_flags_answer_queries(void) {
     // UNCHANGED_REFCOUNT: the query answers the handle and takes no
-    // reference — rine's lookups take none until FreeLibrary's refcounting
-    // (issue #19) gives the reference counts something to decrement.
+    // reference: the count belongs to the loads alone, and FreeLibrary
+    // decrements those (issue #19).
     HMODULE mod = NULL;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             L"kernel32.dll", &mod))

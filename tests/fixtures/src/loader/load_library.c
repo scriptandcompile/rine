@@ -30,7 +30,7 @@ static int test_chain_and_attach(void) {
 // ── Two loads share one handle and reference count ─────────────────────────
 
 static int test_two_loads_one_handle(void) {
-    // FreeLibrary's decrement (issue #19) will observe the shared count;
+    // One handle, one reference count that FreeLibrary decrements:
     // every load below answers with the handle of the one mapping.
     HMODULE again_a = LoadLibraryA("dll_caller.dll");
     HMODULE again_w = LoadLibraryW(L"dll_caller");

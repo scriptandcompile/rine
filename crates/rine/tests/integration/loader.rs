@@ -53,6 +53,31 @@ fn get_module_handle_exw() {
 }
 
 #[test]
+fn free_library() {
+    // FreeLibrary drops the load references a module's handle counts; at
+    // the last one the DLL's detach notification runs, and the record and
+    // its mapping leave the process. Lookups by name, address, and export
+    // stop answering the freed module, and a fresh load maps the file
+    // again and attaches again. dll_freed's notification lines — three
+    // attach/detach pairs — are unbuffered writes, so they lead the
+    // guest's buffered stdout.
+    assert_run(
+        "free_library",
+        0,
+        "free_lib dllmain: attach ran\n\
+         free_lib dllmain: detach ran\n\
+         free_lib dllmain: attach ran\n\
+         free_lib dllmain: detach ran\n\
+         free_lib dllmain: attach ran\n\
+         free_lib dllmain: detach ran\n\
+         outstanding_references_keep_module: ok\n\
+         reload_reruns_attach: ok\n\
+         invalid_handle_keeps_live_module: ok\n\
+         over_free_clean_failure: ok",
+    );
+}
+
+#[test]
 fn module_handles() {
     // A `disk_kernel32 dllmain: ran` line would say the kernel32.dll beside
     // the exe was read: the plugin registry wins that load, so no line from

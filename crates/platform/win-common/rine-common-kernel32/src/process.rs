@@ -351,14 +351,30 @@ pub struct MappedModule {
     /// and extension-qualified like the name the guest passed.
     pub name: String,
     /// LoadLibrary's reference count: every successful load of the module
-    /// names shares this record, and a later `FreeLibrary` (issue #19) will
-    /// decrement it and detach at zero.
+    /// names shares this record, and `FreeLibrary` decrements one of its
+    /// references at a time, detaching and dropping the record at zero.
     pub reference_count: usize,
     /// True when the module is answered from its DLL plugin's export table
     /// rather than a mapped image: `GetProcAddress` reads the registry, not
     /// an image base, and the loader never mapped, protected, or ran
     /// `DllMain` on anything for it.
     pub plugin_backed: bool,
+    /// The image's entry-point RVA as the loader read it — `DllMain`'s
+    /// address in `base` units — the address the attach and, for a module a
+    /// zero-flag load attached, the detach notification both call.
+    pub entry_rva: u32,
+    /// `Some` only when the module reached the process by a zero-flag load,
+    /// which runs the attach notification: the matching detach, at the last
+    /// reference, calls the same entry through the same callout. `None`
+    /// answers that no notification runs: a plugin-backed module has no
+    /// entry to call, and a `DONT_RESOLVE_DLL_REFERENCES` mapping answers
+    /// neither attach nor detach.
+    pub format: Option<PeFormat>,
+    /// The mapping the record owns, when this loader mapped the module; a
+    /// plugin-backed module has none. Dropping the record at `FreeLibrary`'s
+    /// last reference drops `LoadedImage` with it, which unmaps the image —
+    /// after the detach notification ran inside it.
+    pub image: Option<LoadedImage>,
 }
 
 /// The process-wide table of DLL modules rine mapped itself.
@@ -373,8 +389,9 @@ pub struct MappedModule {
 /// image: its handle is the address of a leaked copy of its name (see
 /// [`plugin_module_handle`]), an allocation no guest image or host shared
 /// object can collide with. Its owner: the loader, which maps the module,
-/// registers it here, and keeps the mapping alive for the process lifetime
-/// until `FreeLibrary` reference counting can unload it.
+/// registers it here, and owns the mapping through the record: `FreeLibrary`
+/// drops both once the module's last load reference has run its detach
+/// notification (issue #19).
 static MODULE_TABLE: LazyLock<Mutex<Vec<MappedModule>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// The name the module table keys on: file name portion, lowercased, with
@@ -400,9 +417,9 @@ const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x0000_0001;
 pub const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
 
 /// `GetModuleHandleExW`'s `GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT`:
-/// the query takes no reference. rine's module lookups already take none; a
-/// load's reference stays pinned to the module until `FreeLibrary`
-/// reference counting (issue #19) can decide otherwise.
+/// the query takes no reference. No rine module lookup does: the reference
+/// count is exactly the loads a module has answered under, and
+/// `FreeLibrary` decrements them one at a time (issue #19 pins this).
 pub const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
 
 /// `GetModuleHandleExW`'s `GET_MODULE_HANDLE_EX_FLAG_PIN`: pinning has no
@@ -432,6 +449,11 @@ const LOAD_LIBRARY_MAX_DEPTH: usize = 16;
 /// `DllMain`'s reason for the moment a module was just mapped by an
 /// ordinary (zero-flag) load.
 const DLL_PROCESS_ATTACH: u32 = 1;
+
+/// `DllMain`'s reason for the moment `FreeLibrary`'s last reference drops
+/// the module: Windows names it zero, and unlike the attach it runs from
+/// inside the module's own image, just before the loader unmaps it.
+const DLL_PROCESS_DETACH: u32 = 0;
 
 /// The bitness half of a DLL load: building and calling function pointers
 /// belongs to the bitness crate that calls into this shared loader core,
@@ -600,6 +622,9 @@ fn register_plugin_module(name: &str, takes_load_reference: bool) -> usize {
         name: name.to_owned(),
         reference_count: takes_load_reference as usize,
         plugin_backed: true,
+        entry_rva: 0,
+        format: None,
+        image: None,
     });
     base
 }
@@ -632,9 +657,9 @@ fn find_loaded_dll(dll_name: &str) -> Option<(usize, usize)> {
 /// # Safety
 /// This function is unsafe because it maps a DLL into the guest's address
 /// space while the guest runs. The `file_name` must name a DLL whose image
-/// stays mapped for as long as the guest can call through it: the loader
-/// forgets the mapping rather than unloading it (see `MODULE_TABLE`'s
-/// handle-space notes).
+/// stays mapped while the table answers its handle: the record owns the
+/// mapping, and `FreeLibrary` unloads it at the last reference (see
+/// `MODULE_TABLE`'s handle-space notes).
 ///
 /// # Returns
 /// The module handle (its guest-visible image base), or 0 on failure, with
@@ -650,7 +675,8 @@ fn find_loaded_dll(dll_name: &str) -> Option<(usize, usize)> {
 ///   registry consult reads the module name, not a path: a path-qualified
 ///   load of an implemented DLL name answers the plugin too.
 /// - A DLL already loaded under the same name returns its existing handle
-///   and bumps its reference count; `FreeLibrary`'s decrement is issue #19.
+///   and bumps its reference count; `FreeLibrary` decrements one reference
+///   at a time and the handle answers while the count is above zero.
 /// - A plugin-backed module takes its handle answer under every flag: the
 ///   plugin attached at plugin start, so no flag maps or binds anything.
 /// - A DLL already mapped by `DONT_RESOLVE_DLL_REFERENCES` shares its handle
@@ -806,15 +832,19 @@ unsafe fn load_module(
     let base = image.base().as_usize();
     let size = image.size();
 
-    // The loader owns the mapping for the process lifetime: `FreeLibrary`
-    // reference counting unloads later (issue #19).
-    std::mem::forget(image);
+    // The record owns the mapping until `FreeLibrary` drops it at the last
+    // reference (issue #19).
     MODULE_TABLE.lock().unwrap().push(MappedModule {
         base,
         size,
         name: dll_name,
         reference_count: 1,
         plugin_backed: false,
+        entry_rva: parsed.pe.entry,
+        // Only an ordinary load runs attach, so only one detaches: a
+        // `DONT_RESOLVE_DLL_REFERENCES` mapping answers no notification.
+        format: (flags == 0).then_some(parsed.format),
+        image: Some(image),
     });
 
     debug!(
@@ -929,8 +959,8 @@ fn resolve_mapped_import(
             }
             ImportedFunction::Name(name) => name,
         };
-        // SAFETY: the module table holds only mappings the loader keeps for
-        // the process lifetime (see MODULE_TABLE's handle-space notes).
+        // SAFETY: the module table answers only mappings the loader owns
+        // until they free (see MODULE_TABLE's handle-space notes).
         let image = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
         if let Ok(Some(ExportEntry::Address(address))) = exports::find_export(image, func_name) {
             return LookupResult::Found((abi.func_for_address)(address));
@@ -946,6 +976,57 @@ fn resolve_mapped_import(
     }
 }
 
+/// The one `DllMain` call the loader makes for a mapped DLL: it guards the
+/// entry point the loader read from the image, then calls it through the
+/// plugin's bitness convention callback with `reason`. `api` and
+/// `notification` fill the log lines that report a DLL whose entry point
+/// is missing or outside the image bounds.
+///
+/// # Safety
+/// `base` names a mapped, protected DLL image; `size` bounds its image;
+/// `entry_rva` names its entry point or bounds-checks away. The image
+/// stays mapped for the duration of the call: the caller's record outlives
+/// it.
+unsafe fn run_dllmain(
+    api: &str,
+    notification: &str,
+    base: usize,
+    size: usize,
+    entry_rva: u32,
+    format: PeFormat,
+    reason: u32,
+    abi: &LoaderAbi,
+) {
+    if entry_rva == 0 {
+        debug!(
+            api = api,
+            "DLL has no entry point: no {notification} notification"
+        );
+        return;
+    }
+    if entry_rva as usize >= size {
+        warn!(
+            api = api,
+            rva = format_args!("{entry_rva:#x}"),
+            "DLL entry point outside the image: skipping {notification} notification"
+        );
+        return;
+    }
+
+    match format {
+        PeFormat::Pe32Plus => {
+            // The plugin crate owns the transmute and call through its
+            // own DllMain convention; the entry point is bounds-checked.
+            (abi.call_pe32plus_dllmain)(base + entry_rva as usize, base, reason);
+        }
+        PeFormat::Pe32 => {
+            // As above; the plugin decides whether a PE32 entry point can
+            // run in this plugin's bitness.
+            (abi.call_pe32_dllmain)(base + entry_rva as usize, base, reason);
+        }
+    }
+}
+
 /// The attach notification of one queued module: the loader calls the
 /// mapped DLL's entry point as Windows' loader does,
 /// `DllMain(hinst, DLL_PROCESS_ATTACH, reserved)`. The guest fixtures'
@@ -956,43 +1037,46 @@ fn resolve_mapped_import(
 /// `module.base` names a mapped, protected DLL image; `module.size` bounds
 /// its image.
 unsafe fn run_dll_process_attach(module: &PendingAttach, abi: &LoaderAbi) {
-    let entry_rva = module.entry_rva;
-    if entry_rva == 0 {
-        debug!(
-            api = "LoadLibraryExW",
-            "DLL has no entry point: no attach notification"
-        );
-        return;
-    }
-    if entry_rva as usize >= module.size {
-        warn!(
-            api = "LoadLibraryExW",
-            rva = format_args!("{entry_rva:#x}"),
-            "DLL entry point outside the image: skipping attach notification"
-        );
-        return;
-    }
+    run_dllmain(
+        "LoadLibraryExW",
+        "attach",
+        module.base,
+        module.size,
+        module.entry_rva,
+        module.format,
+        DLL_PROCESS_ATTACH,
+        abi,
+    )
+}
 
-    match module.format {
-        PeFormat::Pe32Plus => {
-            // The plugin crate owns the transmute and call through its
-            // own DllMain convention; the entry point is bounds-checked.
-            (abi.call_pe32plus_dllmain)(
-                module.base + entry_rva as usize,
-                module.base,
-                DLL_PROCESS_ATTACH,
-            );
-        }
-        PeFormat::Pe32 => {
-            // As above; the plugin decides whether a PE32 entry point can
-            // run in this plugin's bitness.
-            (abi.call_pe32_dllmain)(
-                module.base + entry_rva as usize,
-                module.base,
-                DLL_PROCESS_ATTACH,
-            );
-        }
-    }
+/// The detach notification of a module whose last load reference dropped:
+/// the loader calls the mapped DLL's entry point as Windows' loader does,
+/// `DllMain(hinst, DLL_PROCESS_DETACH, reserved)`, from inside the image the
+/// record is about to unmap. Only a module an ordinary load attached reaches
+/// this call (see `MappedModule`'s `format`), and a detach that loads a
+/// DLL name again answers a fresh record from then on.
+///
+/// # Safety
+/// `record.base` names a mapped, protected DLL image; `record.size` bounds
+/// its image. The image stays mapped for the duration of the call: the
+/// record outlives it.
+unsafe fn run_dll_process_detach(record: &MappedModule, abi: &LoaderAbi) {
+    // A module that ran no attach runs no detach: a plugin-backed module
+    // has no entry point to call, and a DONT_RESOLVE_DLL_REFERENCES
+    // mapping attached nothing to detach (see `MappedModule`'s `format`).
+    let Some(format) = record.format else {
+        return;
+    };
+    run_dllmain(
+        "FreeLibrary",
+        "detach",
+        record.base,
+        record.size,
+        record.entry_rva,
+        format,
+        DLL_PROCESS_DETACH,
+        abi,
+    )
 }
 
 /// Retrieve the address of an exported function or variable from a loaded
@@ -1005,8 +1089,9 @@ unsafe fn run_dll_process_attach(module: &PendingAttach, abi: &LoaderAbi) {
 /// # Safety
 /// This function is unsafe because it reads the module's mapped image from
 /// raw memory. The `module` handle must come from `LoadLibraryExW` and name
-/// a mapping the loader still holds; no rine code unmaps a module while the
-/// guest can call through it (see [`MODULE_TABLE`]'s handle space notes).
+/// a mapping the table still answers: `FreeLibrary` drops the record before
+/// it unmaps, so an answered handle names a mapped image (see
+/// [`MODULE_TABLE`]'s handle space notes).
 ///
 /// # Returns
 /// The export's guest-visible address, or 0 with `GetLastError` set when the
@@ -1045,9 +1130,8 @@ pub unsafe fn get_proc_address(module: usize, proc_name: &str) -> usize {
         return 0;
     };
 
-    // SAFETY: the loader registered this mapping and forgets the
-    // LoadedImage so it stays mapped for the process lifetime (see
-    // MODULE_TABLE's handle space notes).
+    // SAFETY: the record holds the mapping it answers, so an answered
+    // handle names a mapped image (see MODULE_TABLE's handle space notes).
     let image = unsafe { std::slice::from_raw_parts(module as *const u8, size) };
     match exports::find_export(image, proc_name) {
         Ok(Some(ExportEntry::Address(address))) => {
@@ -1122,38 +1206,85 @@ unsafe fn registry_get_proc_address(dll_name: &str, proc_name: &str) -> usize {
     }
 }
 
-/// Free a loaded DLL module.
+/// Free a loaded DLL module: drop one of the module's load references, and
+/// at zero references drop the module from the process.
 ///
 /// # Arguments
-/// * `_module` - A handle to the loaded DLL module to be freed.
-///   This handle must have been returned by a previous call to `LoadLibraryA` or `LoadLibraryW`.
+/// * `module` - The module handle a previous load answered: the value
+///   `LoadLibraryA`/`LoadLibraryW`/`LoadLibraryExW` returned, matched
+///   against the module table by that handle.
+/// * `abi` - The bitness half of the loader, built by the plugin whose
+///   guest frees this module: the detach notification at zero references
+///   calls the module's entry point through its callbacks.
 ///
 /// # Safety
-/// This function is unsafe because it involves raw pointer parameters that must be used correctly by the caller.
-/// The caller must ensure that the `module` parameter is a valid handle returned by a previous call
-/// to `LoadLibraryA` or `LoadLibraryW`, and that it has not already been freed.
-/// Additionally, the caller must handle the return value correctly, as it indicates whether the operation succeeded or failed.
-/// Misuse of the returned value can lead to incorrect assumptions about the state of the loaded module and
-/// potential resource leaks if the module is not properly freed when it is no longer needed.
+/// A guest freeing a handle must stop calling through it and through
+/// anything it answered (export addresses, dependent imports) when this
+/// call returns: the detach notification runs from inside the module's own
+/// image, then the record and its mapping are gone. A detach that loads the
+/// same DLL name again maps a fresh record at its own handle.
 ///
 /// # Returns
-/// If the function succeeds, the return value is `BOOL::TRUE`.
-/// If the function fails, the return value is `BOOL::FALSE`.
-/// To get extended error information, call `GetLastError`.
+/// `BOOL::TRUE` when the handle answered a module and its reference count
+/// dropped; `BOOL::FALSE` with `GetLastError` set when the handle answered
+/// no module — an already detached module, the main image, a bogus handle —
+/// and no live module's count changed.
 ///
 /// # Notes
 /// Missing implementation features:
-/// - No module-handle validation is performed.
-/// - No module reference-count decrement/unload is implemented.
-/// - No detach notifications (`DllMain` process/thread detach) are issued.
-/// - Failure paths do not set Win32-accurate `GetLastError` values.
-pub fn free_library(_module: u32) -> BOOL {
-    tracing::warn!(
-        api = "FreeLibrary",
-        dll = "kernel32",
-        "FreeLibrary stub called"
-    );
-    BOOL::FALSE
+/// - Thread notifications (`DLL_THREAD_ATTACH`/`DLL_THREAD_DETACH`) never
+///   run: rine models no per-thread module attach and detach yet.
+/// - Only loads count references: a module another mapped module imports
+///   statically carries no reference of its own for the importer, so
+///   freeing its last load reference detaches and unmaps an image an
+///   importer's bound import table may still call. Windows pins those
+///   references; rine does not yet.
+/// - The loader unmaps as soon as the detach returns, not deferring the
+///   unload as Windows does: a `FreeLibrary` issued from code inside the
+///   module being freed would return into unmapped memory.
+pub unsafe fn free_library(module: usize, abi: &LoaderAbi) -> BOOL {
+    let mut table = MODULE_TABLE.lock().unwrap();
+    let index = match table.iter().position(|record| record.base == module) {
+        Some(index) => index,
+        None => {
+            debug!(
+                api = "FreeLibrary",
+                handle = format_args!("{module:#x}"),
+                "no module answers the handle"
+            );
+            set_last_error(ERROR_MOD_NOT_FOUND);
+            return BOOL::FALSE;
+        }
+    };
+
+    if table[index].reference_count > 1 {
+        table[index].reference_count -= 1;
+        return BOOL::TRUE;
+    }
+
+    // The last reference: the record leaves the table before the detach
+    // runs, so name and address lookups answer the module no longer and a
+    // detach that loads the name again starts a fresh record.
+    let record = table.remove(index);
+    drop(table);
+
+    if record.plugin_backed {
+        // The reverse export index may still map this module's registered
+        // export addresses to its dropped handle: forget the name so the
+        // next address query refills the index, and drop the stale entries.
+        let mut addresses = PLUGIN_EXPORT_ADDRESSES.lock().unwrap();
+        let mut indexed = PLUGIN_EXPORT_INDEXED_DLLS.lock().unwrap();
+        addresses.retain(|_, handle| *handle != record.base);
+        indexed.remove(record.name.as_str());
+    }
+
+    // SAFETY: the record holds the image it names; it outlives the call.
+    // A module that ran no attach — a plugin-backed module or a mapping
+    // with no `format` — runs no detach, only the drop below.
+    unsafe { run_dll_process_detach(&record, abi) };
+    // Dropping `record` here drops its `LoadedImage`, unmapping the image
+    // the detach notification just left.
+    BOOL::TRUE
 }
 
 /// Gets the pseudo-handle for the current process, which is currently always -1 in our implementation.
@@ -1787,6 +1918,36 @@ mod tests {
         call_pe32_dllmain: dummy_dllmain,
     };
 
+    static LAST_DLLMAIN_REASON: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    fn record_dllmain(_entry: usize, _module_base: usize, reason: u32) {
+        LAST_DLLMAIN_REASON.store(reason as usize, Ordering::SeqCst);
+    }
+
+    static RECORD_ABI: LoaderAbi = LoaderAbi {
+        func_for_address: address_dllmain,
+        call_pe32plus_dllmain: record_dllmain,
+        call_pe32_dllmain: record_dllmain,
+    };
+
+    fn pushed_mapped_module(
+        name: &str,
+        base: usize,
+        reference_count: usize,
+        format: Option<PeFormat>,
+    ) {
+        MODULE_TABLE.lock().unwrap().push(MappedModule {
+            base,
+            size: 0x1000,
+            name: name.to_owned(),
+            reference_count,
+            plugin_backed: false,
+            entry_rva: 0x10,
+            format,
+            image: None,
+        });
+    }
+
     #[test]
     fn load_library_exw_rejects_unsupported_flags() {
         // A flag mix that neither zero nor `DONT_RESOLVE_DLL_REFERENCES`
@@ -1825,6 +1986,9 @@ mod tests {
             name: "table_backed_module.dll".to_owned(),
             reference_count: 1,
             plugin_backed: false,
+            entry_rva: 0,
+            format: None,
+            image: None,
         });
         assert_eq!(
             unsafe { load_library("table_backed_module.dll", &TEST_ABI) },
@@ -1864,6 +2028,9 @@ mod tests {
             name: "recorded_spelling.dll".to_owned(),
             reference_count: 1,
             plugin_backed: false,
+            entry_rva: 0,
+            format: None,
+            image: None,
         });
         // Case and extension aside, and the path the record was keyed by
         // dropped: every spelling answers the one handle, and no load and
@@ -1893,6 +2060,9 @@ mod tests {
             name: "address_owner.dll".to_owned(),
             reference_count: 1,
             plugin_backed: false,
+            entry_rva: 0,
+            format: None,
+            image: None,
         });
         assert_eq!(get_module_handle_for_address(0x4_1000_000), 0x4_1000_000);
         assert_eq!(get_module_handle_for_address(0x4_1000_120), 0x4_1000_000);
@@ -1935,10 +2105,93 @@ mod tests {
             name: "plugin_backed_module.dll".to_owned(),
             reference_count: 1,
             plugin_backed: true,
+            entry_rva: 0,
+            format: None,
+            image: None,
         });
         assert_eq!(get_module_handle("plugin_backed_module"), 0x3000_0000);
         assert_eq!(unsafe { get_proc_address(0x3000_0000, "any_export") }, 0);
         assert_eq!(get_last_error(), ERROR_PROC_NOT_FOUND);
+    }
+
+    #[test]
+    fn free_library_detaches_at_the_last_reference() {
+        // The reference count is one record per handle: `FreeLibrary` drops
+        // one load reference at a time, and the last one runs the detach
+        // notification inside the image before the record — and with it the
+        // name and address lookups — leave the table.
+        let _guard = TEST_GUARD.lock().unwrap();
+        LAST_DLLMAIN_REASON.store(usize::MAX, Ordering::SeqCst);
+        pushed_mapped_module(
+            "refcounted_detach.dll",
+            0x5500_0000,
+            2,
+            Some(PeFormat::Pe32Plus),
+        );
+
+        // One reference still outstanding: no detach ran, and the module
+        // answers name and address lookups as before.
+        assert!(unsafe { free_library(0x5500_0000, &RECORD_ABI) } == BOOL::TRUE);
+        assert_eq!(LAST_DLLMAIN_REASON.load(Ordering::SeqCst), usize::MAX);
+        assert_eq!(get_module_handle("refcounted_detach"), 0x5500_0000);
+
+        // The last reference detaches, then answers nothing.
+        assert!(unsafe { free_library(0x5500_0000, &RECORD_ABI) } == BOOL::TRUE);
+        assert_eq!(
+            LAST_DLLMAIN_REASON.load(Ordering::SeqCst),
+            DLL_PROCESS_DETACH as usize
+        );
+        assert_eq!(get_module_handle("refcounted_detach"), 0);
+        assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
+        assert_eq!(get_module_handle_for_address(0x5500_0000), 0);
+        assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
+        unsafe { get_proc_address(0x5500_0000, "any_export") };
+        assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
+
+        // Over-decrementing the freed handle fails clean, it never crashes
+        // and reaches no other module (the main image answers nothing).
+        assert!(unsafe { free_library(0x5500_0000, &RECORD_ABI) } == BOOL::FALSE);
+        assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn free_library_of_an_unanswered_handle_leaves_live_modules_alone() {
+        let _guard = TEST_GUARD.lock().unwrap();
+        LAST_DLLMAIN_REASON.store(usize::MAX, Ordering::SeqCst);
+        pushed_mapped_module(
+            "live_after_bad_free.dll",
+            0x5600_0000,
+            1,
+            Some(PeFormat::Pe32Plus),
+        );
+
+        assert!(unsafe { free_library(0xdead_beef, &RECORD_ABI) } == BOOL::FALSE);
+        assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
+        assert!(unsafe { free_library(0, &RECORD_ABI) } == BOOL::FALSE);
+        assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
+
+        // The live module answers as before: the refused frees touched
+        // neither its count nor its entry point.
+        assert_eq!(get_module_handle("live_after_bad_free"), 0x5600_0000);
+        assert_eq!(get_module_handle_for_address(0x5600_0000), 0x5600_0000);
+        assert_eq!(LAST_DLLMAIN_REASON.load(Ordering::SeqCst), usize::MAX);
+
+        assert!(unsafe { free_library(0x5600_0000, &RECORD_ABI) } == BOOL::TRUE);
+    }
+
+    #[test]
+    fn a_mapping_that_ran_no_attach_gets_no_detach() {
+        // A `DONT_RESOLVE_DLL_REFERENCES` mapping answers no notification at
+        // either end: its entry point never ran, so `FreeLibrary` unloads it
+        // without calling, and the record leaves the table all the same.
+        let _guard = TEST_GUARD.lock().unwrap();
+        LAST_DLLMAIN_REASON.store(usize::MAX, Ordering::SeqCst);
+        pushed_mapped_module("map_only_detach.dll", 0x5700_0000, 1, None);
+
+        assert!(unsafe { free_library(0x5700_0000, &RECORD_ABI) } == BOOL::TRUE);
+        assert_eq!(LAST_DLLMAIN_REASON.load(Ordering::SeqCst), usize::MAX);
+        assert_eq!(get_module_handle("map_only_detach"), 0);
+        assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
     }
 
     #[test]

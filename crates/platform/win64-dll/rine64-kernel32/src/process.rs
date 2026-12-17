@@ -264,36 +264,47 @@ pub unsafe extern "win64" fn ExitProcess(exit_code: u32) -> ! {
     std::process::exit(exit_code as i32);
 }
 
-/// Free a loaded DLL module.
+/// Free a loaded DLL module: drop one of the module's load references, and
+/// at zero references run the module's detach notification and drop its
+/// record and its mapping from the process.
 ///
 /// # Arguments
-/// * `_module` - A handle to the loaded DLL module to be freed.
-///   This handle must have been returned by a previous call to `LoadLibraryA` or `LoadLibraryW`.
+/// * `module` - A module handle a previous load answered: the value
+///   `LoadLibraryA`/`LoadLibraryW`/`LoadLibraryExW` returned, matched
+///   against the module table by that handle.
 ///
 /// # Safety
 /// This function is unsafe because it involves raw pointer parameters that must be used correctly by the caller.
 /// The caller must ensure that the `module` parameter is a valid handle returned by a previous call
-/// to `LoadLibraryA` or `LoadLibraryW`, and that it has not already been freed.
-/// Additionally, the caller must handle the return value correctly, as it indicates whether the operation succeeded or failed.
-/// Misuse of the returned value can lead to incorrect assumptions about the state of the loaded module and
-/// potential resource leaks if the module is not properly freed when it is no longer needed.
+/// to `LoadLibraryA`, `LoadLibraryW`, or `LoadLibraryExW`, and that it has not already been freed.
+/// A guest that frees must stop calling through the handle and through anything it answered
+/// (export addresses, dependent imports) when this call returns: the detach notification runs
+/// from inside the module's own image, then the record and its mapping are gone.
 ///
 /// # Returns
-/// If the function succeeds, the return value is `BOOL::TRUE`.
-/// If the function fails, the return value is `BOOL::FALSE`.
-/// To get extended error information, call `GetLastError`.
+/// If the function succeeds, the return value is `BOOL::TRUE`: the handle answered a module and
+/// its reference count dropped. If the function fails, the return value is `BOOL::FALSE`, with
+/// `GetLastError` set to `ERROR_MOD_NOT_FOUND`: the handle answered no module — an already
+/// detached module, the main image, a bogus handle — and no live module's count changed.
 ///
 /// # Notes
 /// Missing implementation features:
-/// - No module-handle validation is performed.
-/// - No module reference-count decrement/unload is implemented.
-/// - No detach notifications (`DllMain` process/thread detach) are issued.
-/// - Failure paths do not set Win32-accurate `GetLastError` values.
-#[rine_dlls::stubbed]
+/// - Thread notifications (`DllMain`'s `DLL_THREAD_ATTACH` and
+///   `DLL_THREAD_DETACH`) never run: rine models no per-thread module
+///   attach and detach yet.
+/// - Only loads count references: a module another mapped module imports
+///   statically carries no reference of its own for the importer, so
+///   freeing its last load reference detaches and unmaps an image an
+///   importer's bound import table may still call. Windows pins those
+///   references; rine does not yet.
+/// - The loader unmaps as soon as the detach returns, not deferring the
+///   unload as Windows does: a `FreeLibrary` issued from code inside the
+///   module being freed would return into unmapped memory.
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn FreeLibrary(_module: u32) -> BOOL {
-    common::process::free_library(_module)
+pub unsafe extern "win64" fn FreeLibrary(module: *const c_void) -> BOOL {
+    unsafe { common::process::free_library(module as usize, &LOADER_ABI) }
 }
 
 /// Gets a pointer to the ANSI command-line string.

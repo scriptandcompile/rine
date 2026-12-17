@@ -17,10 +17,12 @@ repeated here.
 | entry point | The guest address execution starts at, after import resolution succeeds. |
 | app directory | The directory of the guest executable. The launcher publishes it (`RINE_APP_DIRECTORY`) so every image can name it; the loader searches there first when naming a DLL. |
 | module handle | The `HMODULE` rine returns for a DLL module: its guest-visible image base when the loader mapped it, or the address of a leaked copy of its name when a plugin backs it. The one handle space whose handle value is an allocation's address — Win32 promises the base, not an allocator id. |
-| module table | The kernel32 image's registry of module handles to mapped regions. Until `FreeLibrary` reference counting unloads, the loader keeps each mapping for the process lifetime. |
+| module table | The kernel32 image's registry of module handles to mapped regions. A record owns its mapping: `FreeLibrary` drops the record and unmaps the image once the module's last load reference has run its detach notification. |
 | plugin-backed module | A DLL module an implemented DLL plugin already carries in the process: its handle names no mapped image, and `GetProcAddress` answers the plugin's own exports through the DLL registry. |
 | export address index | The loader's map from the registered export addresses of every plugin-backed module to that module's handle, filled once per DLL name. It answers `GetModuleHandleExW(FROM_ADDRESS)` for an export address without resolving each export name on every query. |
 | attach notification | The `DLL_PROCESS_ATTACH` call a zero-flag `LoadLibrary` makes to a mapped DLL's entry point. It runs after the DLL's imports bind; in a chain of dependencies it runs deepest first, before the importing module's. |
+| detach notification | The `DLL_PROCESS_DETACH` call the `FreeLibrary` that drops a mapped DLL's last load reference makes to its entry point, while the image is still mapped. A module that never ran an attach notification — plugin-backed, or mapped with `DONT_RESOLVE_DLL_REFERENCES` — runs no detach. |
+| load reference | One successful `LoadLibrary` of a DLL name; the module table record counts them, and `FreeLibrary` drops one per call. |
 
 ## DLL layer
 
