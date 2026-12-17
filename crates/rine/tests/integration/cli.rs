@@ -5,10 +5,9 @@
 
 #[path = "../../src/build_identity.rs"]
 mod build_identity;
-#[path = "../../build_stamp.rs"]
-mod build_stamp;
 
 use regex::Regex;
+use rine_build_stamp::BuildStamp;
 
 use super::common::{run_rine_flags, unique_temp_dir};
 
@@ -48,7 +47,7 @@ fn version_answers_the_build_identity_on_a_clean_wire() {
 fn build_stamp_falls_back_to_unknown_without_a_git_tree() {
     let outside = unique_temp_dir("rine-no-git-tree");
 
-    let stamp = build_stamp::BuildStamp::capture(&outside);
+    let stamp = BuildStamp::capture(&outside);
 
     assert_eq!(stamp.revision, "unknown");
     assert!(!stamp.dirty);

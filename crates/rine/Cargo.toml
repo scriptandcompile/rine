@@ -9,6 +9,11 @@ description = "Windows PE executable loader for Linux"
 default = ["dev"]
 dev = ["dep:rine-dev-bridge"]
 
+[build-dependencies]
+# Stamps this build's revision and host triple, which `--version` and the run
+# record name.
+rine-build-stamp = { workspace = true }
+
 [dependencies]
 rine-dlls = { workspace = true }
 registry-runtime = { workspace = true }
@@ -37,3 +42,5 @@ winit = "0.28.7"
 regex = { workspace = true }
 # The process-seam record test recomputes the guest digest from fixture bytes.
 sha2 = { workspace = true }
+# The version-string test reads a stamp the same build script captured.
+rine-build-stamp = { workspace = true }

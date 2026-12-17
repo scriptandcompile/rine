@@ -49,15 +49,15 @@ impl ConfigManager {
 
     /// Return the on-disk path where the config for `exe_path` is stored.
     pub fn config_path(&self, exe_path: &Path) -> PathBuf {
-        let hash = config::app_hash(exe_path);
-        self.root.join(&hash).join("config.toml")
+        self.app_dir(exe_path).join("config.toml")
     }
 
     /// Return the app state directory for `exe_path`: the directory that
-    /// holds the app's config, registry state, and default run record.
+    /// holds the app's config, registry state, and default run record. The
+    /// launcher and the x86 helper runtime agree on this layout for the
+    /// default root, where [`config::app_dir`] names it.
     pub fn app_dir(&self, exe_path: &Path) -> PathBuf {
-        let hash = config::app_hash(exe_path);
-        self.root.join(&hash)
+        self.root.join(config::app_hash(exe_path))
     }
 }
 

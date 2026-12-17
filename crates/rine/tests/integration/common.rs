@@ -48,7 +48,10 @@ fn fixture_path_for_arch(name: &str, arch: &str) -> PathBuf {
         .join(format!("{name}.exe"))
 }
 
-fn helper_path_for_x86() -> Option<PathBuf> {
+/// The x86 helper runtime the build staged: `build-rine32`/`build-integration-
+/// prereqs` build it for the i686 target, and a real x86 guest is dispatched
+/// to it. When the build never built the helper, the tests that need it skip.
+pub fn x86_helper() -> Option<PathBuf> {
     let candidate = workspace_root()
         .join("target/i686-unknown-linux-gnu/debug")
         .join("rine32");
@@ -72,7 +75,7 @@ pub fn run_rine(fixture_path: &Path, extra_args: &[&str]) -> Output {
     without_harness_logging(&mut cmd);
     if fixture_arch() == "x86"
         && std::env::var_os("RINE_RINE32_HELPER").is_none()
-        && let Some(helper) = helper_path_for_x86()
+        && let Some(helper) = x86_helper()
     {
         cmd.env("RINE_RINE32_HELPER", helper);
     }
@@ -105,7 +108,7 @@ pub fn run_rine_with_env(
     without_harness_logging(&mut cmd);
     if fixture_arch() == "x86"
         && std::env::var_os("RINE_RINE32_HELPER").is_none()
-        && let Some(helper) = helper_path_for_x86()
+        && let Some(helper) = x86_helper()
     {
         cmd.env("RINE_RINE32_HELPER", helper);
     }

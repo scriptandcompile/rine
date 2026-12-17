@@ -6,7 +6,7 @@
 use serde_json::Value;
 use std::path::Path;
 
-use crate::common::{fixture, fixture_arch, run_rine_with_env, unique_temp_dir};
+use crate::common::{fixture, fixture_arch, run_rine_with_env, unique_temp_dir, x86_helper};
 
 /// Reads a record field the way any consumer reads one: a missing or wrongly-typed
 /// field becomes `None`, so the assertion names the field it checks.
@@ -562,5 +562,186 @@ fn the_terminate_crash_route_writes_the_record_before_terminating() {
         field(&record, "outcome", "exit_code").and_then(Value::as_i64),
         Some(139),
         "the record's outcome names the terminating exit"
+    );
+}
+
+// ── Issue #13: the x86 helper runtime stamps its own run, under the same ──
+// ── schema and with the helper's build identity                           ──
+
+/// The revision stamp is git's short form, or `unknown` for a build with no
+/// git tree behind it.
+fn is_revision_stamp(value: &str) -> bool {
+    value == "unknown" || (value.len() >= 4 && value.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+#[test]
+fn an_x86_run_stamps_the_helpers_record_where_the_lane_asks() {
+    // The helper runtime is the binary that ran the guest, so the record it
+    // writes names the helper's build, not the launcher's.
+    if fixture_arch() != "x86" {
+        return;
+    }
+    let Some(_helper) = x86_helper() else {
+        panic!(
+            "the x86 record lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    };
+
+    let guest = fixture("exit_code");
+    let home = unique_temp_dir("x86-record-home");
+    let record_path = unique_temp_dir("x86-record").join("run.json");
+    let output = run_rine_with_env(
+        &guest,
+        &[],
+        &[
+            (
+                "RINE_RUN_RECORD",
+                record_path
+                    .to_str()
+                    .expect("a temp path that is plain UTF-8"),
+            ),
+            (
+                "HOME",
+                home.to_str().expect("a temp path that is plain UTF-8"),
+            ),
+        ],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "the guest's exit code must reach the harness, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "a record must not write to the guest's stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let record = record_in_file(&record_path);
+    assert_eq!(
+        record.get("schema").and_then(Value::as_str),
+        Some("rine-run-record/v1"),
+        "both arches hand the consumer one schema"
+    );
+
+    // The host triple says which runtime served the run: the x86 helper is
+    // built for the i686 triple, and its stamp comes from its own build.
+    assert_eq!(
+        field(&record, "rine", "host_triple").and_then(Value::as_str),
+        Some("i686-unknown-linux-gnu"),
+        "the record names the runtime that ran the guest"
+    );
+    let build_hash = field(&record, "rine", "build_hash")
+        .and_then(Value::as_str)
+        .expect("the helper stamps its own revision");
+    assert!(
+        is_revision_stamp(build_hash),
+        "the helper carries a revision, not the launcher's: {build_hash}"
+    );
+    // The lane checks a git tree out, so a helper stamped `unknown` never read
+    // its own tree and never named the build that ran the guest.
+    assert_ne!(
+        build_hash, "unknown",
+        "the checkout backs the helper's revision stamp"
+    );
+
+    assert_eq!(
+        field(&record, "guest", "machine").and_then(Value::as_str),
+        Some("i386"),
+        "the record names the machine the helper ran"
+    );
+    let guest_bytes = std::fs::read(&guest).expect("the fixture must be readable");
+    assert_eq!(
+        field(&record, "guest", "sha256").and_then(Value::as_str),
+        Some(digest_of(&guest_bytes).as_str()),
+        "the digest names the bytes the helper executed"
+    );
+    assert!(
+        field(&record, "config", "sha256")
+            .and_then(Value::as_str)
+            .is_some_and(is_sha256_hex),
+        "the helper hashes the config identity the run consumed"
+    );
+    assert!(
+        field(&record, "loaded", "actual_base")
+            .and_then(Value::as_str)
+            .is_some(),
+        "the helper names the image its loader mapped"
+    );
+    assert_eq!(
+        field(&record, "outcome", "exit_code").and_then(Value::as_i64),
+        Some(42),
+        "the helper's record names the exit that ended the run"
+    );
+}
+
+#[test]
+fn an_x86_run_without_a_destination_keeps_the_record_in_the_app_state_directory() {
+    // The launcher routes by value, and an unset destination means the run's
+    // own app state directory for both runtimes.
+    if fixture_arch() != "x86" {
+        return;
+    }
+    let Some(_helper) = x86_helper() else {
+        panic!(
+            "the x86 record lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    };
+
+    let guest = fixture("exit_code");
+    let home = unique_temp_dir("x86-default-home");
+    let output = run_rine_with_env(
+        &guest,
+        &[],
+        &[(
+            "HOME",
+            home.to_str().expect("a temp path that is plain UTF-8"),
+        )],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "the guest's exit code must reach the harness, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The helper keys the app state directory by a hash its own 32-bit build
+    // computes over the guest path, and that key is not the harness's: i686
+    // std hashes a path to different bytes than x86_64 std. The run leaves one
+    // app state directory behind, so the assertion reads that directory
+    // instead of rederiving the key.
+    let app_state_dir = home.join(".rine").join("apps");
+    let mut app_dirs: Vec<_> = std::fs::read_dir(&app_state_dir)
+        .unwrap_or_else(|error| {
+            panic!(
+                "{} must hold the app state: {error}",
+                app_state_dir.display()
+            )
+        })
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(
+        app_dirs.len(),
+        1,
+        "one guest run makes one app state directory"
+    );
+    let record = record_in_file(&app_dirs.remove(0).join(RECORD_FILE_NAME));
+    assert_eq!(
+        record.get("schema").and_then(Value::as_str),
+        Some("rine-run-record/v1")
+    );
+    assert_eq!(
+        field(&record, "rine", "host_triple").and_then(Value::as_str),
+        Some("i686-unknown-linux-gnu")
+    );
+    assert_eq!(
+        field(&record, "outcome", "exit_code").and_then(Value::as_i64),
+        Some(42)
     );
 }

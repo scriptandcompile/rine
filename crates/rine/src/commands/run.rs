@@ -345,41 +345,6 @@ impl DevBridgeObserver for SnapshotObserver {
     }
 }
 
-/// The config identity this run's record stamps. A config file on disk hashes
-/// over its own bytes and names its path; with none, the digest covers the
-/// canonical serialization of the default config the run executed, stable
-/// across runs of the same fixture and state.
-fn config_identity(
-    mgr: &ConfigManager,
-    exe_path: &Path,
-    app_config: &AppConfig,
-) -> run_record::ConfigRun {
-    let path = mgr.config_path(exe_path);
-    if !path.exists() {
-        return run_record::ConfigRun {
-            path: None,
-            sha256: run_record::sha256_hex(&canonical_config_bytes(app_config)),
-        };
-    }
-    // The run loaded this file — ConfigManager::load already read it — so
-    // this read fails only across a deletion race, and the canonical bytes
-    // then hash the config this run did consume.
-    let bytes = std::fs::read(&path).unwrap_or_else(|_| canonical_config_bytes(app_config));
-    run_record::ConfigRun {
-        path: Some(path.display().to_string()),
-        sha256: run_record::sha256_hex(&bytes),
-    }
-}
-
-/// The canonical form of a config: `serde_json`'s `Value` tree is key-ordered
-/// internally, so going through it sorts every map in the config — equal
-/// configs serialize to equal bytes whatever order their HashMaps hold their
-/// entries in, across processes as well as within one.
-fn canonical_config_bytes(app_config: &AppConfig) -> Vec<u8> {
-    let document = serde_json::to_value(app_config).expect("the config must serialize");
-    serde_json::to_vec(&document).expect("the config document must serialize")
-}
-
 /// Stages the provenance this process will stamp: what build ran, what bytes
 /// executed, and what configuration identity the run consumed. The loader has
 /// not mapped yet; [`run_record::stage_mapped_image`] fills `loaded` in when
@@ -411,30 +376,13 @@ fn stage_run_provenance(
                 sha256: run_record::sha256_hex(parsed.file_bytes()),
                 machine: arch.machine_id().to_owned(),
             },
-            config: config_identity(mgr, exe_path, app_config),
+            config: run_record::config_identity(&mgr.config_path(exe_path), app_config),
             loaded: None,
         },
+        // Staging arms the exit seam, before import resolution can sink the
+        // run into main's failure exit: every exit call from here writes.
         destination,
     );
-    // Register at the stage, before import resolution can fail the run into
-    // main's failure exit: every exit call from here writes the record.
-    unsafe { on_exit(write_record_on_exit, std::ptr::null_mut()) };
-}
-
-// glibc's `on_exit` hands a callback the status `exit` was called with, which
-// `atexit` cannot see. Every path that ends a run ends in libc `exit`: the
-// guest's own `exit` and `ExitProcess` call it through rine's reimplementations,
-// and the launcher's fallback below calls it through `std::process::exit`.
-// Registering before PE entry covers all of them.
-unsafe extern "C" {
-    fn on_exit(
-        func: extern "C" fn(i32, *mut std::ffi::c_void),
-        arg: *mut std::ffi::c_void,
-    ) -> std::ffi::c_int;
-}
-
-extern "C" fn write_record_on_exit(exit_code: i32, _arg: *mut std::ffi::c_void) {
-    run_record::write_run_record(exit_code);
 }
 
 pub fn run(
@@ -801,6 +749,11 @@ fn spawn_rine32(
     if let Some(socket_path) = std::env::var_os("RINE_DEV_SOCKET") {
         command.env("RINE_DEV_SOCKET", socket_path);
     }
+    // The helper runtime writes the record of an x86 run under the same
+    // schema (issue #13), so the lane's destination goes with the guest.
+    if let Some(destination) = std::env::var_os(run_record::DESTINATION_ENV) {
+        command.env(run_record::DESTINATION_ENV, destination);
+    }
     if let Some((key, value)) = window_host_socket {
         command.env(key, value);
     }
@@ -826,14 +779,16 @@ mod tests {
             .environment
             .insert("SECOND".to_owned(), "b".to_owned());
 
-        let digest = |config: &AppConfig| run_record::sha256_hex(&canonical_config_bytes(config));
+        let digest = |config: &AppConfig| {
+            run_record::sha256_hex(&run_record::canonical_config_bytes(config))
+        };
         assert_eq!(
             digest(&first),
             digest(&second),
             "the map-backed config hashes serialize in key order"
         );
 
-        let text = String::from_utf8(canonical_config_bytes(&first))
+        let text = String::from_utf8(run_record::canonical_config_bytes(&first))
             .expect("the canonical bytes are UTF-8");
         let first_key = text.find("\"FIRST\"").expect("the key lands in the bytes");
         let second_key = text.find("\"SECOND\"").expect("the key lands in the bytes");

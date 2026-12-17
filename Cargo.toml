@@ -5,6 +5,7 @@ members = [
     "crates/rine-thumbnailer-cli",
     "crates/rine",
     "crates/rine32",
+    "crates/rine-build-stamp",
     "crates/rine-dll-attrs",
     "crates/rine-dev-bridge",
     "crates/rine-runtime-core",
@@ -85,6 +86,7 @@ rine-channel = { path = "crates/rine-channel" }
 rine-dev-bridge = { path = "crates/rine-dev-bridge" }
 rine-runtime-core = { path = "crates/rine-runtime-core" }
 rine-frontend-common = { path = "crates/rine-frontend-common" }
+rine-build-stamp = { path = "crates/rine-build-stamp" }
 rine-common-advapi32 = { path = "crates/platform/win-common/rine-common-advapi32" }
 rine-common-comdlg32 = { path = "crates/platform/win-common/rine-common-comdlg32" }
 rine-common-shell32 = { path = "crates/platform/win-common/rine-common-shell32" }

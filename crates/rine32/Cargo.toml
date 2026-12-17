@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 description = "32-bit Windows PE runtime launcher for rine"
 
+[build-dependencies]
+# Stamps this runtime's own revision and host triple, which its run record
+# names (issue #13).
+rine-build-stamp = { workspace = true }
+
 [dependencies]
 clap = { workspace = true }
 goblin = { workspace = true }

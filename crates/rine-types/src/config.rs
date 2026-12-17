@@ -265,10 +265,15 @@ pub fn app_hash(exe_path: &Path) -> String {
 
 /// Return the on-disk path where the config for `exe_path` is stored.
 pub fn config_path(exe_path: &Path) -> PathBuf {
-    rine_root()
-        .join("apps")
-        .join(app_hash(exe_path))
-        .join("config.toml")
+    app_dir(exe_path).join("config.toml")
+}
+
+/// The app state directory: the directory that holds a guest's config,
+/// registry state, and default run record.
+///
+/// Path: `~/.rine/apps/<app-hash>`
+pub fn app_dir(exe_path: &Path) -> PathBuf {
+    rine_root().join("apps").join(app_hash(exe_path))
 }
 
 /// Return the path for the per-app, per-version registry JSON file.

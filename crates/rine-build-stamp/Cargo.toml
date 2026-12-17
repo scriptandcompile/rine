@@ -1,0 +1,6 @@
+[package]
+name = "rine-build-stamp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The build-script stamp a runtime stamps its build identity with"

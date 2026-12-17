@@ -120,6 +120,57 @@ fn x86_fixture_dispatches_to_rine32_helper() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+// Issue #13: the launcher forwards the record destination, so the helper
+// runtime routes the record where the lane asked rather than naming its own.
+#[test]
+fn x86_dispatch_forwards_the_run_record_destination() {
+    let dir = unique_temp_dir("rine-dispatch-run-record");
+    let pe = dir.join("tiny_x86_run_record.exe");
+    let helper = dir.join("rine32");
+    let marker = dir.join("run-record-destination.txt");
+    let destination = {
+        let path = dir.join("lane").join("run-record.json");
+        path.to_str()
+            .expect("a temp path that is plain UTF-8")
+            .to_owned()
+    };
+
+    write_minimal_pe32(&pe);
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/usr/bin/env sh\nprintf '%s' \"$RINE_RUN_RECORD\" > '{}'\nexit 0\n",
+            marker.display()
+        ),
+    )
+    .expect("failed to write helper script");
+    make_executable(&helper);
+
+    let output = run_rine_with_env(
+        &pe,
+        &[],
+        &[
+            ("RINE_RINE32_HELPER", helper.to_string_lossy().as_ref()),
+            ("RINE_RUN_RECORD", destination.as_str()),
+        ],
+    );
+
+    assert!(
+        output.status.success(),
+        "dispatch should forward the record destination\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let seen = std::fs::read_to_string(&marker).expect("helper should write the destination");
+    assert_eq!(
+        seen, destination,
+        "the helper should be handed the destination the lane set"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn x86_dispatch_exports_window_host_socket() {
     let dir = unique_temp_dir("rine-dispatch-window-host");

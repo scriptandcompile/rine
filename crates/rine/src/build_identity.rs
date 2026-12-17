@@ -2,8 +2,8 @@
 //!
 //! Provenance (roadmap R1, issue #8) starts with a stamped version string:
 //! the build script captures the revision of the git tree it compiled from
-//! (see `build_stamp.rs`), and `--version` prints it. The harness preflight
-//! parses that string, so its shape is a wire contract spelled by
+//! (the `rine-build-stamp` crate), and `--version` prints it. The harness
+//! preflight parses that string, so its shape is a wire contract spelled by
 //! [`VERSION_PATTERN`]; keep the stamping code and the pattern in step.
 
 /// The semver the package metadata declares for this build.

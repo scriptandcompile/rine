@@ -18,9 +18,17 @@ use rine_types::config::{
     AppConfig, ConfigError, DialogTheme, EmulatedDialogTheme, NativeDialogBackend, WindowsVersion,
 };
 use rine_types::os::{VersionInfo, set_version};
+use rine_types::run_record;
 use thiserror::Error;
 use tracing::info;
 use tracing_subscriber::filter::{EnvFilter, LevelFilter};
+
+/// The build identity this runtime stamps its run record with (issue #13):
+/// the helper is the binary an x86 guest ran under, so its record names this
+/// build and the triple it was built for, not the launcher's.
+const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+const BUILD_REVISION: &str = env!("RINE_BUILD_REVISION");
+const HOST_TRIPLE: &str = env!("RINE_BUILD_HOST_TRIPLE");
 
 /// Accessor for the one device-context state (issue #2).
 ///
@@ -375,6 +383,18 @@ fn run(exe_path: &Path, exe_args: &[String]) -> Result<i32, Run32Error> {
         });
     }
 
+    // Stage the run record at the parse, before import resolution can fail the
+    // run: staging arms the exit seam, and every path that ends the run ends
+    // in the libc exit that seam registers for. A guest that faults leaves
+    // through a fatal-signal handler instead, and that handler writes the
+    // record before its `libc::_exit`.
+    //
+    // The record keys its identity by `exe_path`, not `resolved`: the run
+    // loaded its config and registry state under `exe_path`, and `resolved`
+    // only appends a missing `.exe` suffix. Naming `exe_path` keeps the
+    // record's app state directory and config digest the ones this run used.
+    stage_run_provenance(exe_path, &parsed, &app_config);
+
     let mut registry = DllRegistry::new_lazy();
     register_required_dynamic_providers(&mut registry, &parsed)?;
     emit_registry_metrics(&registry);
@@ -389,6 +409,11 @@ fn run(exe_path: &Path, exe_args: &[String]) -> Result<i32, Run32Error> {
     init_version_from_config(app_config.windows_version);
 
     let image = memory::LoadedImage::load(&parsed)?;
+    run_record::stage_mapped_image(run_record::LoadedRun {
+        actual_base: image.base().to_string(),
+        size: image.size() as u64,
+        relocation_delta: image.relocation_delta(),
+    });
     dev_emit!(dev_bridge, pe_loaded_event(&resolved, &parsed, &image));
 
     let report = match resolver::resolve_imports(&image, &parsed.pe, parsed.format, &registry) {
@@ -429,6 +454,48 @@ fn run(exe_path: &Path, exe_args: &[String]) -> Result<i32, Run32Error> {
     rine_types::dev_notify!(on_thread_exited(main_tid, exit_code as u32));
     dev_emit!(dev_bridge, DevEvent::ProcessExited { exit_code });
     Ok(exit_code)
+}
+
+/// Stages the provenance this runtime stamps: what build ran, what bytes
+/// executed, and what configuration identity the run consumed. The loader has
+/// not mapped yet; [`run_record::stage_mapped_image`] fills `loaded` in when
+/// the map lands, and a run that fails before then keeps it null.
+///
+/// Owner: the x86 helper runtime, in the process that loaded the guest image.
+/// The record writes once, at the exit call that ends the run, under the same
+/// schema the launcher stages (issue #13).
+fn stage_run_provenance(exe_path: &Path, parsed: &ParsedPe, app_config: &AppConfig) {
+    // The destination the launcher hands on `RINE_RUN_RECORD` routes where the
+    // record goes; unset, the record still lands beside this app's config
+    // state, the directory the launcher would have used.
+    let destination = run_record::route_destination(&rine_types::config::app_dir(exe_path));
+    run_record::stage_run_record(
+        run_record::RunRecord {
+            rine: run_record::RineBuild {
+                version: CRATE_VERSION.to_owned(),
+                build_hash: BUILD_REVISION.to_owned(),
+                // The i686 triple names this runtime as the one that served
+                // the run, which is what a consumer of a mixed-arch capture
+                // lane reads it for.
+                host_triple: HOST_TRIPLE.to_owned(),
+            },
+            guest: run_record::GuestRun {
+                path: exe_path.display().to_string(),
+                // The digest covers the bytes the loader read, not a path: a
+                // renamed guest is the same guest.
+                sha256: run_record::sha256_hex(parsed.file_bytes()),
+                // This helper loads i386 images only — `NotPe32` answers a
+                // machine it cannot load — and COFF names 0x014c `i386`.
+                machine: "i386".to_owned(),
+            },
+            config: run_record::config_identity(
+                &rine_types::config::config_path(exe_path),
+                app_config,
+            ),
+            loaded: None,
+        },
+        destination,
+    );
 }
 
 fn init_version_from_config(ver: WindowsVersion) {

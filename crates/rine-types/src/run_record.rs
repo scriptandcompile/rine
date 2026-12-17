@@ -142,14 +142,47 @@ static STAGED_RECORD: std::sync::Mutex<Option<(RunRecord, Destination)>> =
 static RECORD_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Stage the run's record for the process that stamps it, and route where it
-/// goes. Owner: the launcher, before it transfers control to the guest entry
-/// point. Staging twice keeps the first record and its destination, the ones
-/// the guest's own exit call stamps.
+/// goes. Owner: the runtime that loaded the guest image — the launcher for a
+/// native guest, the x86 helper runtime for a 32-bit one — before it transfers
+/// control to the guest entry point. Staging twice keeps the first record and
+/// its destination, the ones the guest's own exit call stamps.
+///
+/// Staging also arms the exit seam that writes the record: glibc's
+/// `on_exit` hands a callback the status `exit` was called with, which
+/// `atexit` cannot see. Every path that ends a run ends in libc `exit`, so
+/// registering at the stage, before PE entry, covers them all: the guest's
+/// own `exit` and `ExitProcess` reach it through rine's reimplementations, a
+/// failed launcher run reaches it through `std::process::exit`, and a helper
+/// `main` that returns hands its status to the C runtime.
 pub fn stage_run_record(record: RunRecord, destination: Destination) {
     let mut staged = STAGED_RECORD
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     staged.get_or_insert((record, destination));
+    EXIT_SEAM.call_once(|| {
+        // SAFETY: a run stages once, before PE entry, on the single thread
+        // that owns the process; registering twice would queue the callback
+        // twice and the guard in `write_run_record` makes the second one
+        // cheap.
+        unsafe { on_exit(write_record_on_exit, std::ptr::null_mut()) };
+    });
+}
+
+// Registers once per process: the staging that owns a record also arms the
+// exit seam that writes it.
+static EXIT_SEAM: std::sync::Once = std::sync::Once::new();
+
+// The libc crate does not expose glibc's `on_exit` on Linux, which leaves the
+// declaration to this module.
+unsafe extern "C" {
+    fn on_exit(
+        func: extern "C" fn(i32, *mut std::ffi::c_void),
+        arg: *mut std::ffi::c_void,
+    ) -> std::ffi::c_int;
+}
+
+extern "C" fn write_record_on_exit(exit_code: i32, _arg: *mut std::ffi::c_void) {
+    write_run_record(exit_code);
 }
 
 /// Fill the staged record once the loader has mapped the guest image. A
@@ -331,6 +364,47 @@ fn stamped(record: &RunRecord, exit_code: i32) -> Stamped<'_> {
         loaded: &record.loaded,
         outcome: RunOutcome { exit_code },
     }
+}
+
+/// The config identity a run stamps: what config file it read and what the
+/// effective config hashed to. A file on disk hashes over its own bytes and
+/// names its path; with none, the digest covers the canonical serialization of
+/// the config the run executed, stable across runs of the same fixture and
+/// state.
+///
+/// Only the runtime that read the config knows where it looked, so the caller
+/// hands in the path its own lookup resolved. The launcher's `ConfigManager`
+/// and the x86 helper runtime's [`config::config_path`] agree on that layout.
+pub fn config_identity(config_path: &Path, config: &impl Serialize) -> ConfigRun {
+    if !config_path.exists() {
+        return ConfigRun {
+            path: None,
+            sha256: sha256_hex(&canonical_config_bytes(config)),
+        };
+    }
+    // The run loaded this file already, so this read fails only across a
+    // deletion race, and the canonical bytes then hash the config this run did
+    // consume. A config this crate defines cannot fail to serialize, so a panic
+    // inside `canonical_config_bytes` names a bug, not domain data.
+    let bytes = std::fs::read(config_path).unwrap_or_else(|_| canonical_config_bytes(config));
+    ConfigRun {
+        path: Some(config_path.display().to_string()),
+        sha256: sha256_hex(&bytes),
+    }
+}
+
+/// The canonical form of a config: `serde_json`'s `Value` tree is key-ordered
+/// internally, so going through it sorts every map in the config — equal
+/// configs serialize to equal bytes whatever order their HashMaps hold their
+/// entries in, across processes as well as within one. A run with no config
+/// file on disk hashes these bytes, so two runtimes that agree on a config
+/// agree on its digest.
+///
+/// Serializing a config this crate defines cannot fail, so the expects name a
+/// bug: a config type that grew a hand-written `Serialize` that errors.
+pub fn canonical_config_bytes(config: &impl Serialize) -> Vec<u8> {
+    let document = serde_json::to_value(config).expect("the config must serialize");
+    serde_json::to_vec(&document).expect("the config document must serialize")
 }
 
 /// The sha256 of the bytes a run executed, lowercase hex. The launcher hands

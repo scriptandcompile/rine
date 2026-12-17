@@ -74,10 +74,15 @@ jobs:
           RINE_FIXTURE_ARCH: x64
         run: xvfb-run -a env WINIT_UNIX_BACKEND=x11 cargo test -p rine --test integration
 
-      - name: Integration tests (x86 fixture dispatch)
+      # The helper runtime the x86 record tests dispatch to is the one built
+      # by `build-integration-prereqs.sh`, which this job runs first; without
+      # it those tests fail loudly.
+      - name: Integration tests (x86 fixture dispatch and run record)
         env:
           RINE_FIXTURE_ARCH: x86
-        run: xvfb-run -a env WINIT_UNIX_BACKEND=x11 cargo test -p rine --test integration dispatch::x86_
+        run: |
+          xvfb-run -a env WINIT_UNIX_BACKEND=x11 cargo test -p rine --test integration -- \
+            dispatch::x86_ run_record::an_x86_
 
   test-rine32:
     runs-on: ubuntu-latest
