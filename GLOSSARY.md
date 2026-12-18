@@ -34,7 +34,8 @@ repeated here.
 | common crate | `rine-common-<dll>`: the bitness-neutral, safe-Rust implementation of one DLL's behavior. |
 | maturity | An export's declared state: `implemented`, `partial`, or `stubbed`. Declared with an attribute and parsed by codegen. |
 | dynamic provider | The C-ABI seam a DLL plugin `.so` exposes so the loader can load it at runtime. |
-| forwarder | An export that resolves to a function in another DLL. Not yet resolved by rine. |
+| forwarder | An export that resolves to a function in another DLL. `GetProcAddress` follows it through the module table or the DLL registry, chains included; a chain rine cannot complete answers `ERROR_PROC_NOT_FOUND`. |
+| hand-built fixture | A checked-in binary DLL assembled byte by byte, never emitted by a toolchain: its export table carries forwarded exports no GNU ld link can produce. |
 
 ## Handles & state
 

@@ -78,6 +78,27 @@ fn free_library() {
 }
 
 #[test]
+fn get_proc_address_forwarded() {
+    // The hand-built dll_forward.dll forwards by name. A forward to the
+    // mapped dll_add answers dll_add's own export address, and the guest
+    // calls through it. The chain lands on that same address through two
+    // forwarders. The kernel32 forward answers from the DLL registry, and
+    // the guest calls that answer through: the registry lookup is what
+    // distinguishes the export's maturity, reporting it on its own log
+    // line. A broken chain and a forwarding loop both answer 0 with
+    // ERROR_PROC_NOT_FOUND, never a stub address.
+    assert_run(
+        "get_proc_address_forwarded",
+        0,
+        "forward_to_mapped_dll: ok\n\
+         forward_chain: ok\n\
+         forward_to_plugin: ok\n\
+         forward_broken: ok\n\
+         forward_loop: ok",
+    );
+}
+
+#[test]
 fn module_handles() {
     // A `disk_kernel32 dllmain: ran` line would say the kernel32.dll beside
     // the exe was read: the plugin registry wins that load, so no line from

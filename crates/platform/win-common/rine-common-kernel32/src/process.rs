@@ -987,6 +987,7 @@ fn resolve_mapped_import(
 /// `entry_rva` names its entry point or bounds-checks away. The image
 /// stays mapped for the duration of the call: the caller's record outlives
 /// it.
+#[allow(clippy::too_many_arguments)]
 unsafe fn run_dllmain(
     api: &str,
     notification: &str,
@@ -1094,14 +1095,15 @@ unsafe fn run_dll_process_detach(record: &MappedModule, abi: &LoaderAbi) {
 /// [`MODULE_TABLE`]'s handle space notes).
 ///
 /// # Returns
-/// The export's guest-visible address, or 0 with `GetLastError` set when the
-/// module or the export is not found.
+/// The export's guest-visible address, or 0 with `GetLastError` set when
+/// the module or the export is not found. A forwarded export answers the
+/// address its chain resolves to; an incomplete chain answers 0 with
+/// `ERROR_PROC_NOT_FOUND`, never a stub address.
 ///
 /// # Notes
 /// Missing implementation features:
 /// - No module-handle validation beyond the module-table lookup.
 /// - No export lookup by ordinal is implemented.
-/// - Forwarded-export resolution is not implemented.
 /// - A plugin-backed module's data exports are not answered yet: the
 ///   registry carries functions and ordinals, and the lookup reports only
 ///   those.
@@ -1139,13 +1141,19 @@ pub unsafe fn get_proc_address(module: usize, proc_name: &str) -> usize {
             address
         }
         Ok(Some(ExportEntry::Forwarder(forwarder))) => {
-            warn!(
-                api = "GetProcAddress",
-                forwarder = %forwarder,
-                "forwarded exports are not resolved yet"
-            );
-            set_last_error(ERROR_PROC_NOT_FOUND);
-            0
+            // A forwarder names another module's export: resolve it through
+            // the module table and the DLL registry, chains included. A
+            // chain rine cannot complete answers nothing — no stub address.
+            match unsafe { resolve_forwarded_export(&forwarder) } {
+                Some(address) => {
+                    debug!(api = "GetProcAddress", proc_name, "forwarded export resolved");
+                    address
+                }
+                None => {
+                    set_last_error(ERROR_PROC_NOT_FOUND);
+                    0
+                }
+            }
         }
         Ok(None) => {
             set_last_error(ERROR_PROC_NOT_FOUND);
@@ -1157,6 +1165,110 @@ pub unsafe fn get_proc_address(module: usize, proc_name: &str) -> usize {
             0
         }
     }
+}
+
+/// How deep a forwarded-export chain `GetProcAddress` follows before it
+/// gives up: a forwarder table that loops — a name pointing back at itself
+/// — would otherwise chase its own tail forever, never answering the guest.
+const FORWARDER_MAX_CHAIN: usize = 16;
+
+/// Split a forwarder string into the module it names and the export inside
+/// that module: the `DLL!NAME` form the hand-built fixtures carry, and the
+/// `DLL.NAME` form PE compilers stamp into real images.
+fn forwarder_parts(forwarder: &str) -> Option<(&str, &str)> {
+    let (module, export) = match forwarder.split_once('!') {
+        Some(parts) => parts,
+        None => forwarder.split_once('.')?,
+    };
+    if module.is_empty() || export.is_empty() {
+        return None;
+    }
+    Some((module, export))
+}
+
+/// Resolve a forwarded export to the address of the export it forwards to.
+/// `forwarder` names an export of another module: the process' mapped image
+/// answers when the loader mapped that module, and the DLL registry answers
+/// when an implemented DLL plugin carries its name. A target that forwards
+/// again continues the chain, bounded by `FORWARDER_MAX_CHAIN`. A chain that
+/// names a module rine cannot load answers nowhere, so the lookup never
+/// hands out a stub address.
+///
+/// # Safety
+/// Reads guest memory: every mapped record of the module table names an
+/// image readable for its recorded size while its record lives (see
+/// [`MODULE_TABLE`]'s handle space notes). A record whose image was
+/// unmapped would hand this function dangling reads.
+unsafe fn resolve_forwarded_export(forwarder: &str) -> Option<usize> {
+    let mut forwarder = forwarder.to_owned();
+    for _ in 0..FORWARDER_MAX_CHAIN {
+        let (module, export) = forwarder_parts(&forwarder)?;
+        let dll_name = module_name(module);
+
+        // The module table says what answers the target: a mapped image for
+        // a module the loader mapped, its DLL plugin's export table for a
+        // plugin-backed module. The triple is copied while the table lock
+        // is held, so no borrow outlives the guard.
+        let record = MODULE_TABLE
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|mapped| mapped.name == dll_name)
+            .map(|mapped| (mapped.base, mapped.size, mapped.plugin_backed));
+
+        // A DLL plugin answers the export table for both plugin-backed
+        // records and names the table never carried; the registry reports
+        // the export's maturity tag on its log line.
+        let answers_plugin = match record {
+            Some((_, _, plugin_backed)) => plugin_backed,
+            None => DLL_PLUGINS.has_dll(&dll_name),
+        };
+        if answers_plugin {
+            let address = unsafe { registry_get_proc_address(&dll_name, export) };
+            return (address != 0).then_some(address);
+        }
+        let Some((base, size, false)) = record else {
+            debug!(
+                api = "GetProcAddress",
+                dll = %dll_name,
+                "forwarder chain names a module rine cannot load"
+            );
+            return None;
+        };
+        // The module the loader mapped: read its export table.
+        // SAFETY: the record names a mapping the table answers.
+        let image = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
+        match exports::find_export(image, export) {
+            Ok(Some(ExportEntry::Address(address))) => return Some(address),
+            // The target forwards again: follow the chain.
+            Ok(Some(ExportEntry::Forwarder(next))) => forwarder = next.into_owned(),
+            Ok(None) => {
+                debug!(
+                    api = "GetProcAddress",
+                    dll = %dll_name,
+                    export,
+                    "forwarded name missing from the target module's export table"
+                );
+                return None;
+            }
+            Err(e) => {
+                warn!(
+                    api = "GetProcAddress",
+                    dll = %dll_name,
+                    error = %e,
+                    "forwarder could not read the target module's export table"
+                );
+                return None;
+            }
+        }
+    }
+
+    warn!(
+        api = "GetProcAddress",
+        forwarder = %forwarder,
+        "forwarded-export chain too deep"
+    );
+    None
 }
 
 /// `GetProcAddress`'s answer from a DLL plugin's export table: the maturity
@@ -2012,6 +2124,158 @@ mod tests {
         assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
     }
 
+    // ── forwarded exports ───────────────────────────────────────
+
+    #[test]
+    fn forwarder_parts_answers_both_spell_forms() {
+        assert_eq!(
+            forwarder_parts("dll_add!dll_add"),
+            Some(("dll_add", "dll_add"))
+        );
+        assert_eq!(
+            forwarder_parts("kernel32.LocalAlloc"),
+            Some(("kernel32", "LocalAlloc"))
+        );
+    }
+
+    #[test]
+    fn forwarder_parts_refuses_the_incomplete_forms() {
+        assert_eq!(forwarder_parts("no separator"), None);
+        assert_eq!(forwarder_parts("!Missing"), None);
+        assert_eq!(forwarder_parts("dll!"), None);
+    }
+
+    /// A mapped image whose export table answers with forwarded exports,
+    /// laid out the way a PE export reader reads one: the function-table
+    /// entries pointing inside the export directory's own range name
+    /// forwarders, the entries outside it name function addresses.
+    fn forwarding_image(module: &str, exports: &[(&str, Option<&str>)]) -> Vec<u8> {
+        const PE_SIG_OFFSET: usize = 0x80;
+        const EXPORT_RVA: usize = 0x200;
+        const DLL_NAME_RVA: usize = 0x230;
+        const FORWARDER_STRINGS_RVA: usize = 0x250;
+        const FUNCTIONS_RVA: usize = 0x400;
+        const NAMES_RVA: usize = 0x420;
+        const NAME_ORDINALS_RVA: usize = 0x440;
+        const NAMES_STRINGS_RVA: usize = 0x700;
+
+        fn write_u32(image: &mut [u8], offset: usize, value: u32) {
+            image[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        fn write_u16(image: &mut [u8], offset: usize, value: u16) {
+            image[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+
+        fn write_str(image: &mut [u8], offset: usize, value: &str) {
+            image[offset..offset + value.len()].copy_from_slice(value.as_bytes());
+            image[offset + value.len()] = 0;
+        }
+
+        let mut image = vec![0u8; 0x1000];
+        image[0..2].copy_from_slice(b"MZ");
+        write_u32(&mut image, 0x3C, PE_SIG_OFFSET as u32);
+        write_u32(&mut image, PE_SIG_OFFSET, 0x0000_4550);
+        write_u16(&mut image, PE_SIG_OFFSET + 20, 0xF0);
+
+        let optional = PE_SIG_OFFSET + 24;
+        write_u16(&mut image, optional, 0x20B);
+        let data_directories = optional + 112;
+        write_u32(&mut image, data_directories, EXPORT_RVA as u32);
+        // The directory's range spans the forwarder strings and nothing
+        // else: a function-table entry inside it reads as a forwarder.
+        write_u32(&mut image, data_directories + 4, 0x100);
+
+        write_u32(&mut image, EXPORT_RVA + 0x0C, DLL_NAME_RVA as u32);
+        write_u32(&mut image, EXPORT_RVA + 0x14, exports.len() as u32);
+        write_u32(&mut image, EXPORT_RVA + 0x18, exports.len() as u32);
+        write_u32(&mut image, EXPORT_RVA + 0x1C, FUNCTIONS_RVA as u32);
+        write_u32(&mut image, EXPORT_RVA + 0x20, NAMES_RVA as u32);
+        write_u32(&mut image, EXPORT_RVA + 0x24, NAME_ORDINALS_RVA as u32);
+        write_str(&mut image, DLL_NAME_RVA, module);
+
+        let mut forwarder_rvas = Vec::new();
+        let mut cursor = FORWARDER_STRINGS_RVA;
+        for item in exports {
+            match item.1 {
+                // Inside the directory's own range the entry is a forwarder.
+                Some(forwarder) => {
+                    write_str(&mut image, cursor, forwarder);
+                    forwarder_rvas.push(cursor as u32);
+                    cursor += forwarder.len() + 1;
+                }
+                // Outside it the entry names a function RVA.
+                None => forwarder_rvas.push(0x600),
+            }
+        }
+        for (which, (name, _)) in exports.iter().enumerate() {
+            let name_rva = NAMES_STRINGS_RVA + which * 0x20;
+            write_str(&mut image, name_rva, name);
+            write_u32(&mut image, NAMES_RVA + which * 4, name_rva as u32);
+            write_u32(&mut image, FUNCTIONS_RVA + which * 4, forwarder_rvas[which]);
+            write_u16(&mut image, NAME_ORDINALS_RVA + which * 2, which as u16);
+        }
+
+        image
+    }
+
+    fn push_image_module(table_name: &str, image: &[u8]) {
+        MODULE_TABLE.lock().unwrap().push(MappedModule {
+            base: image.as_ptr() as usize,
+            size: image.len(),
+            name: table_name.to_owned(),
+            reference_count: 1,
+            plugin_backed: false,
+            entry_rva: 0,
+            format: None,
+            image: None,
+        });
+    }
+
+    #[test]
+    fn forwarded_exports_resolve_through_mapped_modules() {
+        // The forward lands in the target module's export table: a plain
+        // forward answers its address, a chain follows the second forwarder,
+        // a forwarder naming its own export is refused at the chain limit,
+        // and a chain naming a module rine cannot load answers nowhere.
+        let _guard = TEST_GUARD.lock().unwrap();
+
+        let target = forwarding_image("dll_unit_forward_target.dll", &[("Inner", None)]);
+        let forwarder = forwarding_image(
+            "dll_unit_forwarder.dll",
+            &[
+                ("Outer", Some("dll_unit_forward_target.dll!Inner")),
+                ("Loop", Some("dll_unit_forwarder.dll!Loop")),
+                ("Broken", Some("dll_unit_missing_target.dll!Inner")),
+                ("Missing", Some("dll_unit_forward_target.dll!Absent")),
+            ],
+        );
+        let target_base = target.as_ptr() as usize;
+        push_image_module("dll_unit_forward_target.dll", &target);
+        push_image_module("dll_unit_forwarder.dll", &forwarder);
+
+        assert_eq!(
+            unsafe { resolve_forwarded_export("dll_unit_forwarder.dll!Outer") },
+            Some(target_base + 0x600)
+        );
+        assert_eq!(
+            unsafe { resolve_forwarded_export("dll_unit_forwarder.dll!Broken") },
+            None
+        );
+        assert_eq!(
+            unsafe { resolve_forwarded_export("dll_unit_forwarder.dll!Loop") },
+            None
+        );
+        assert_eq!(
+            unsafe { resolve_forwarded_export("dll_unit_forwarder.dll!Missing") },
+            None
+        );
+        assert_eq!(
+            unsafe { resolve_forwarded_export("dll_unit_never_loaded.dll!Inner") },
+            None
+        );
+    }
+
     #[test]
     fn get_module_handle_reports_an_unknown_name() {
         let _guard = TEST_GUARD.lock().unwrap();
@@ -2055,7 +2319,7 @@ mod tests {
         // handle — the base inclusive, the size exclusive.
         let _guard = TEST_GUARD.lock().unwrap();
         MODULE_TABLE.lock().unwrap().push(MappedModule {
-            base: 0x4_1000_000,
+            base: 0x0410_0000,
             size: 0x2000,
             name: "address_owner.dll".to_owned(),
             reference_count: 1,
@@ -2064,9 +2328,9 @@ mod tests {
             format: None,
             image: None,
         });
-        assert_eq!(get_module_handle_for_address(0x4_1000_000), 0x4_1000_000);
-        assert_eq!(get_module_handle_for_address(0x4_1000_120), 0x4_1000_000);
-        assert_eq!(get_module_handle_for_address(0x4_1001_fff), 0x4_1000_000);
+        assert_eq!(get_module_handle_for_address(0x0410_0000), 0x0410_0000);
+        assert_eq!(get_module_handle_for_address(0x0410_0120), 0x0410_0000);
+        assert_eq!(get_module_handle_for_address(0x0410_1fff), 0x0410_0000);
         let table = MODULE_TABLE.lock().unwrap();
         let record = table
             .iter()
@@ -2077,7 +2341,7 @@ mod tests {
             "the address query takes no reference"
         );
         drop(table);
-        assert_eq!(get_module_handle_for_address(0x4_1002_000), 0);
+        assert_eq!(get_module_handle_for_address(0x0410_2000), 0);
         assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
     }
 

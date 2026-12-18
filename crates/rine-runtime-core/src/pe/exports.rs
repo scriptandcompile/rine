@@ -291,13 +291,13 @@ mod tests {
     #[test]
     fn export_name_compare_is_case_sensitive() {
         let image = mapped_image();
-        assert_eq!(find_export(&image, "add").unwrap().is_none(), true);
+        assert!(find_export(&image, "add").unwrap().is_none());
     }
 
     #[test]
     fn unknown_export_is_not_found() {
         let image = mapped_image();
-        assert_eq!(find_export(&image, "Missing").unwrap().is_none(), true);
+        assert!(find_export(&image, "Missing").unwrap().is_none());
     }
 
     #[test]
@@ -318,7 +318,7 @@ mod tests {
         // `Missing`'s ordinal names a function-table slot the table doesn't
         // have; the reader keeps it inside the table.
         let image = mapped_image();
-        assert_eq!(find_export(&image, "Missing").unwrap().is_none(), true);
+        assert!(find_export(&image, "Missing").unwrap().is_none());
     }
 
     #[test]
@@ -327,6 +327,50 @@ mod tests {
         let entry = find_export(&image, "Data").expect("reads the name table");
         let expected = image.as_ptr() as usize + 0x900;
         assert_eq!(entry, Some(ExportEntry::Address(expected)));
+    }
+
+    #[test]
+    fn the_hand_built_forwarder_fixture_forwards_by_name() {
+        // The checked-in binary the loader fixtures carry (issue #20): the
+        // function entries land inside the export directory's own range, so
+        // every forwarder name answers the reader, as a real forwarder
+        // table reads it.
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/src/hand_built_dlls/x64/dll_forward.dll"
+        );
+        let file = std::fs::read(path).expect("the checked-in forwarder fixture");
+        let u32_at = |offset: usize| {
+            u32::from_le_bytes(file[offset..offset + 4].try_into().unwrap()) as usize
+        };
+
+        // The loader copies the headers to the base and the section to its
+        // RVA; rebuild that layout around sizes and offsets read from the
+        // fixture's own headers, so nothing in the test goes stale against
+        // the generator that wrote the binary.
+        let optional = u32_at(0x3C) + 24;
+        let size_of_image = u32_at(optional + 0x38);
+        let size_of_headers = u32_at(optional + 0x3C);
+        let export_at = optional + 112; // the PE32+ export data directory
+        let export_rva = u32_at(export_at);
+        let export_size = u32_at(export_at + 4);
+
+        let mut image = vec![0u8; size_of_image];
+        image[..size_of_headers].copy_from_slice(&file[..size_of_headers]);
+        image[export_rva..export_rva + export_size]
+            .copy_from_slice(&file[size_of_headers..size_of_headers + export_size]);
+
+        let entry = find_export(&image, "ForwardAdd").expect("reads the table");
+        assert_eq!(
+            entry,
+            Some(ExportEntry::Forwarder("dll_add!dll_add".into()))
+        );
+        let entry = find_export(&image, "ForwardKernel").expect("reads the table");
+        assert_eq!(
+            entry,
+            Some(ExportEntry::Forwarder("kernel32!GetCurrentProcessId".into()))
+        );
+        assert!(find_export(&image, "NoSuchExport").unwrap().is_none());
     }
 
     #[test]

@@ -155,6 +155,20 @@ build_arch() {
     done < <(find "$SRC_DIR" -type f -name '*.c' -not -path "$SRC_DIR/shared_dll/*" -print0 | sort -z)
 }
 
+# The hand-built DLL fixtures (issue #20): checked-in binaries whose export
+# tables carry forwarded exports GNU ld cannot emit. The guest reaches them
+# beside the exe under the same names, per architecture.
+install_hand_built_dlls() {
+    local arch="$1"
+    local out_dir="$BIN_DIR/$arch"
+    local hand_dir="$SRC_DIR/hand_built_dlls/$arch"
+
+    for dll in "$hand_dir"/*.dll; do
+        echo "  DLL [$arch] $(basename "$dll") -> $out_dir/$(basename "$dll") (hand-built)"
+        cp -f "$dll" "$out_dir/$(basename "$dll")"
+    done
+}
+
 cd "$REPO_ROOT"
 
 echo "==> Building host runtime and 32-bit helper"
@@ -175,6 +189,8 @@ build_arch x64 "$CC_X64" "$WINDRES_X64"
 build_arch x86 "$CC_X86" "$WINDRES_X86"
 build_shared_dll_arch x64 "$CC_X64" "$DLLTOOL_X64"
 build_shared_dll_arch x86 "$CC_X86" "$DLLTOOL_X86"
+install_hand_built_dlls x64
+install_hand_built_dlls x86
 
 echo "Integration prerequisites completed successfully."
 echo "  fixtures: tests/fixtures/bin/{x64,x86}"

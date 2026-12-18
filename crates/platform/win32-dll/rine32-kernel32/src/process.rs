@@ -223,7 +223,6 @@ pub unsafe extern "stdcall" fn LoadLibraryExW(
 /// # Notes
 /// Missing implementation features:
 /// - No export lookup by ordinal is implemented.
-/// - Forwarded-export resolution is not implemented.
 #[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
