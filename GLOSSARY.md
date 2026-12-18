@@ -35,6 +35,8 @@ repeated here.
 | maturity | An export's declared state: `implemented`, `partial`, or `stubbed`. Declared with an attribute and parsed by codegen. |
 | dynamic provider | The C-ABI seam a DLL plugin `.so` exposes so the loader can load it at runtime. |
 | forwarder | An export that resolves to a function in another DLL. `GetProcAddress` follows it through the module table or the DLL registry, chains included; a chain rine cannot complete answers `ERROR_PROC_NOT_FOUND`. |
+| ordinal lookup | An export asked for by number instead of name: `GetProcAddress`'s `MAKEINTRESOURCE` integer argument, or an import table entry carrying the number. The export table's own base counts the number into its function table. |
+| ordinal export | The number a `#[ordinal]` attribute declares for an implemented export, registered beside the export's name so the DLL registry answers either one with the same function. |
 | hand-built fixture | A checked-in binary DLL assembled byte by byte, never emitted by a toolchain: its export table carries forwarded exports no GNU ld link can produce. |
 
 ## Handles & state

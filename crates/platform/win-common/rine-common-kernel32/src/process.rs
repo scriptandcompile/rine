@@ -630,15 +630,16 @@ fn register_plugin_module(name: &str, takes_load_reference: bool) -> usize {
 }
 
 /// The image base and size of `dll_name` when the module table already
-/// holds a module the loader mapped. The pair is copied while the table
+/// holds a module the loader mapped, and whether that record is a plugin-
+/// backed marker rather than a mapping. The tuple is copied while the table
 /// lock is held, so no borrow outlives the guard.
-fn find_loaded_dll(dll_name: &str) -> Option<(usize, usize)> {
+fn find_loaded_dll(dll_name: &str) -> Option<(usize, usize, bool)> {
     let name = module_name(dll_name);
     let table = MODULE_TABLE.lock().unwrap();
     table
         .iter()
         .find(|module| module.name == name)
-        .map(|module| (module.base, module.size))
+        .map(|module| (module.base, module.size, module.plugin_backed))
 }
 
 /// Load a DLL with `LoadLibraryExW`'s flags: zero flags run the ordinary
@@ -944,32 +945,37 @@ fn resolve_mapped_import(
     function: ImportedFunction<'_>,
     abi: &LoaderAbi,
 ) -> LookupResult {
-    if let Some((base, size)) = find_loaded_dll(dll_name) {
-        let func_name = match function {
-            // A mapped DLL resolves by name only: ordinal-keyed export
-            // tables are issue #21's pick-up. The plugin lookup below
-            // answers the ordinal unimplemented, failing the load.
-            ImportedFunction::Ordinal(ordinal) => {
-                warn!(
-                    api = "LoadLibraryExW",
-                    dll = dll_name,
-                    "ordinal imports of mapped DLLs are not resolved yet"
-                );
-                return DLL_PLUGINS.resolve_by_ordinal(dll_name, ordinal);
-            }
-            ImportedFunction::Name(name) => name,
-        };
+    // A plugin-backed record names no mapping to read exports from, and an
+    // unregistered DLL has no record at all: either way the registry answers
+    // the name or the number.
+    let mapped = find_loaded_dll(dll_name).and_then(|(base, size, plugin_backed)| {
+        // A plugin-backed record names a marker, not a mapping: its handle
+        // has no image bytes to read exports from.
+        if plugin_backed {
+            None
+        } else {
+            Some((base, size))
+        }
+    });
+    if let Some((base, size)) = mapped {
         // SAFETY: the module table answers only mappings the loader owns
         // until they free (see MODULE_TABLE's handle-space notes).
         let image = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
-        if let Ok(Some(ExportEntry::Address(address))) = exports::find_export(image, func_name) {
+        let exported = match function {
+            // The number counts off the mapped DLL's own ordinal base into
+            // its function table, so an export whose name table never names
+            // it still answers by number alone (issue #21).
+            ImportedFunction::Ordinal(ordinal) => exports::find_export_by_ordinal(image, ordinal),
+            ImportedFunction::Name(name) => exports::find_export(image, name),
+        };
+        if let Ok(Some(ExportEntry::Address(address))) = exported {
             return LookupResult::Found((abi.func_for_address)(address));
         }
-        // The mapped DLL does not export `func_name`; the plugin lookup
-        // answers unimplemented, and the load fails with ERROR_PROC_NOT_FOUND.
-        return DLL_PLUGINS.resolve_by_name(dll_name, func_name);
     }
 
+    // The DLL is not mapped, or its export table carries neither the name
+    // nor the number: the plugin lookup answers unimplemented, and the load
+    // fails with ERROR_PROC_NOT_FOUND.
     match function {
         ImportedFunction::Name(name) => DLL_PLUGINS.resolve_by_name(dll_name, name),
         ImportedFunction::Ordinal(ordinal) => DLL_PLUGINS.resolve_by_ordinal(dll_name, ordinal),
@@ -1080,6 +1086,27 @@ unsafe fn run_dll_process_detach(record: &MappedModule, abi: &LoaderAbi) {
     )
 }
 
+/// What a `GetProcAddress` call names: the export's name, or the ordinal
+/// number a `MAKEINTRESOURCE`-style integer argument carries.
+#[derive(Debug, Clone, Copy)]
+enum ProcName<'a> {
+    /// The export's name, as the module's export table spells it.
+    Name(&'a str),
+    /// The export's ordinal number, counted off the module's own base.
+    Ordinal(u16),
+}
+
+impl std::fmt::Display for ProcName<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProcName::Name(name) => formatter.write_str(name),
+            // The `#N` spelling a log line reads beside names, the one a
+            // guest types when it names an ordinal.
+            ProcName::Ordinal(ordinal) => write!(formatter, "#{ordinal}"),
+        }
+    }
+}
+
 /// Retrieve the address of an exported function or variable from a loaded
 /// DLL module.
 ///
@@ -1103,11 +1130,45 @@ unsafe fn run_dll_process_detach(record: &MappedModule, abi: &LoaderAbi) {
 /// # Notes
 /// Missing implementation features:
 /// - No module-handle validation beyond the module-table lookup.
-/// - No export lookup by ordinal is implemented.
 /// - A plugin-backed module's data exports are not answered yet: the
 ///   registry carries functions and ordinals, and the lookup reports only
 ///   those.
 pub unsafe fn get_proc_address(module: usize, proc_name: &str) -> usize {
+    unsafe { lookup_proc_address(module, ProcName::Name(proc_name)) }
+}
+
+/// Retrieve the address of the export an ordinal number names in a loaded
+/// DLL module: the answer to a `GetProcAddress` call whose `proc_name`
+/// argument is a `MAKEINTRESOURCE`-style integer.
+///
+/// # Arguments
+/// * `module` - The module handle returned by `LoadLibraryExW`.
+/// * `ordinal` - The ordinal number to look up, counted off the module's
+///   own export-table base.
+///
+/// # Safety
+/// As for [`get_proc_address`]: the handle must name a mapping the module
+/// table still answers.
+///
+/// # Returns
+/// The export's guest-visible address, or 0 with `GetLastError` set to
+/// `ERROR_PROC_NOT_FOUND` when the module carries no such ordinal. A plugin
+/// that declares no such ordinal answers nothing, never the stub address its
+/// unimplemented answer names.
+pub unsafe fn get_proc_address_by_ordinal(module: usize, ordinal: u16) -> usize {
+    unsafe { lookup_proc_address(module, ProcName::Ordinal(ordinal)) }
+}
+
+/// The lookup both spellings share: the module table says whether the
+/// handle names a mapped image or a plugin-backed module, and the export
+/// table — the image's or the plugin's — answers the name or the number.
+///
+/// # Safety
+/// `module` must name a mapping the module table still answers, or a
+/// plugin-backed handle the table registered: an answered handle owns a
+/// mapped image the lookup reads its export table from (see
+/// [`MODULE_TABLE`]'s handle space notes).
+unsafe fn lookup_proc_address(module: usize, proc_name: ProcName<'_>) -> usize {
     // A plugin-backed module reads the DLL plugin's export table, not an
     // image base: the handle named no mapping to read exports from.
     let plugin_dll = MODULE_TABLE
@@ -1135,9 +1196,13 @@ pub unsafe fn get_proc_address(module: usize, proc_name: &str) -> usize {
     // SAFETY: the record holds the mapping it answers, so an answered
     // handle names a mapped image (see MODULE_TABLE's handle space notes).
     let image = unsafe { std::slice::from_raw_parts(module as *const u8, size) };
-    match exports::find_export(image, proc_name) {
+    let found = match proc_name {
+        ProcName::Name(name) => exports::find_export(image, name),
+        ProcName::Ordinal(ordinal) => exports::find_export_by_ordinal(image, ordinal),
+    };
+    match found {
         Ok(Some(ExportEntry::Address(address))) => {
-            debug!(api = "GetProcAddress", proc_name, "export found");
+            debug!(api = "GetProcAddress", proc_name = %proc_name, "export found");
             address
         }
         Ok(Some(ExportEntry::Forwarder(forwarder))) => {
@@ -1146,7 +1211,7 @@ pub unsafe fn get_proc_address(module: usize, proc_name: &str) -> usize {
             // chain rine cannot complete answers nothing — no stub address.
             match unsafe { resolve_forwarded_export(&forwarder) } {
                 Some(address) => {
-                    debug!(api = "GetProcAddress", proc_name, "forwarded export resolved");
+                    debug!(api = "GetProcAddress", proc_name = %proc_name, "forwarded export resolved");
                     address
                 }
                 None => {
@@ -1224,7 +1289,7 @@ unsafe fn resolve_forwarded_export(forwarder: &str) -> Option<usize> {
             None => DLL_PLUGINS.has_dll(&dll_name),
         };
         if answers_plugin {
-            let address = unsafe { registry_get_proc_address(&dll_name, export) };
+            let address = unsafe { registry_get_proc_address(&dll_name, ProcName::Name(export)) };
             return (address != 0).then_some(address);
         }
         let Some((base, size, false)) = record else {
@@ -1276,13 +1341,17 @@ unsafe fn resolve_forwarded_export(forwarder: &str) -> Option<usize> {
 /// log line the lookup leaves, mirroring the import resolver's report. An
 /// export the plugin lacks fails the lookup, so no disk file of the same
 /// name is ever searched.
-unsafe fn registry_get_proc_address(dll_name: &str, proc_name: &str) -> usize {
-    match DLL_PLUGINS.resolve_by_name(dll_name, proc_name) {
+unsafe fn registry_get_proc_address(dll_name: &str, proc_name: ProcName<'_>) -> usize {
+    let lookup = match proc_name {
+        ProcName::Name(name) => DLL_PLUGINS.resolve_by_name(dll_name, name),
+        ProcName::Ordinal(ordinal) => DLL_PLUGINS.resolve_by_ordinal(dll_name, ordinal),
+    };
+    match lookup {
         LookupResult::Found(func) => {
             debug!(
                 api = "GetProcAddress",
                 dll = dll_name,
-                proc_name,
+                proc_name = %proc_name,
                 "plugin export answers by address"
             );
             func as usize
@@ -1291,7 +1360,7 @@ unsafe fn registry_get_proc_address(dll_name: &str, proc_name: &str) -> usize {
             warn!(
                 api = "GetProcAddress",
                 dll = dll_name,
-                proc_name,
+                proc_name = %proc_name,
                 "partial plugin export answers by address"
             );
             func as usize
@@ -1300,7 +1369,7 @@ unsafe fn registry_get_proc_address(dll_name: &str, proc_name: &str) -> usize {
             warn!(
                 api = "GetProcAddress",
                 dll = dll_name,
-                proc_name,
+                proc_name = %proc_name,
                 "stub plugin export answers by address"
             );
             func as usize
@@ -1309,7 +1378,7 @@ unsafe fn registry_get_proc_address(dll_name: &str, proc_name: &str) -> usize {
             debug!(
                 api = "GetProcAddress",
                 dll = dll_name,
-                proc_name,
+                proc_name = %proc_name,
                 "no plugin export answers the lookup"
             );
             set_last_error(ERROR_PROC_NOT_FOUND);
@@ -2122,6 +2191,160 @@ mod tests {
         let _guard = TEST_GUARD.lock().unwrap();
         assert_eq!(unsafe { get_proc_address(usize::MAX, "any_export") }, 0);
         assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
+    }
+
+    // ── ordinal-number lookups ──────────────────────────────────
+
+    /// A mapped image whose export table numbers its exports: ordinal 1
+    /// names the `Named` export through the name table, and ordinal 2
+    /// names a function-table slot no name table entry mentions — the
+    /// ordinal-only shape a hand-built ordinal import reaches rine with.
+    fn ordinal_exports_image(module: &str) -> Vec<u8> {
+        const PE_SIG_OFFSET: usize = 0x80;
+        const EXPORT_RVA: usize = 0x200;
+        const DLL_NAME_RVA: usize = 0x230;
+        const FUNCTIONS_RVA: usize = 0x400;
+        const NAMES_RVA: usize = 0x420;
+        const NAME_ORDINALS_RVA: usize = 0x440;
+        const NAME_STRING_RVA: usize = 0x700;
+
+        fn write_u32(image: &mut [u8], offset: usize, value: u32) {
+            image[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        fn write_u16(image: &mut [u8], offset: usize, value: u16) {
+            image[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+
+        fn write_str(image: &mut [u8], offset: usize, value: &str) {
+            image[offset..offset + value.len()].copy_from_slice(value.as_bytes());
+            image[offset + value.len()] = 0;
+        }
+
+        let mut image = vec![0u8; 0x1000];
+        image[0..2].copy_from_slice(b"MZ");
+        write_u32(&mut image, 0x3C, PE_SIG_OFFSET as u32);
+        write_u32(&mut image, PE_SIG_OFFSET, 0x0000_4550);
+        write_u16(&mut image, PE_SIG_OFFSET + 20, 0xF0);
+
+        let optional = PE_SIG_OFFSET + 24;
+        write_u16(&mut image, optional, 0x20B);
+        let data_directories = optional + 112;
+        write_u32(&mut image, data_directories, EXPORT_RVA as u32);
+        write_u32(&mut image, data_directories + 4, 0x100);
+
+        write_u32(&mut image, EXPORT_RVA + 0x0C, DLL_NAME_RVA as u32);
+        // The table's own base: ordinal 1 is function-table entry 0.
+        write_u32(&mut image, EXPORT_RVA + 0x10, 1);
+        write_u32(&mut image, EXPORT_RVA + 0x14, 2); // NumberOfFunctions
+        write_u32(&mut image, EXPORT_RVA + 0x18, 1); // NumberOfNames
+        write_u32(&mut image, EXPORT_RVA + 0x1C, FUNCTIONS_RVA as u32);
+        write_u32(&mut image, EXPORT_RVA + 0x20, NAMES_RVA as u32);
+        write_u32(&mut image, EXPORT_RVA + 0x24, NAME_ORDINALS_RVA as u32);
+        write_str(&mut image, DLL_NAME_RVA, module);
+
+        // Ordinal 1: named, and ordinal 2: named by number alone.
+        write_u32(&mut image, FUNCTIONS_RVA, 0x600);
+        write_u32(&mut image, FUNCTIONS_RVA + 4, 0x700);
+        write_u32(&mut image, NAMES_RVA, NAME_STRING_RVA as u32);
+        write_u16(&mut image, NAME_ORDINALS_RVA, 0);
+        write_str(&mut image, NAME_STRING_RVA, "Named");
+
+        image
+    }
+
+    #[test]
+    fn get_proc_address_by_ordinal_answers_a_mapped_module() {
+        // The ordinal counts off the table's own base, and a name the
+        // module never names answers by number all the same.
+        let _guard = TEST_GUARD.lock().unwrap();
+        let image = ordinal_exports_image("dll_unit_ordinals.dll");
+        let base = image.as_ptr() as usize;
+        push_image_module("dll_unit_ordinals.dll", &image);
+
+        assert_eq!(
+            unsafe { get_proc_address_by_ordinal(base, 1) },
+            base + 0x600,
+            "the ordinal of a named export answers"
+        );
+        assert_eq!(
+            unsafe { get_proc_address_by_ordinal(base, 2) },
+            base + 0x700,
+            "the ordinal of an export no name names answers too"
+        );
+
+        // Ordinal 0 sits below the table's base, ordinal 3 past its two
+        // slots: neither answers, and neither hands out a stub address.
+        assert_eq!(unsafe { get_proc_address_by_ordinal(base, 0) }, 0);
+        assert_eq!(get_last_error(), ERROR_PROC_NOT_FOUND);
+        assert_eq!(unsafe { get_proc_address_by_ordinal(base, 3) }, 0);
+        assert_eq!(get_last_error(), ERROR_PROC_NOT_FOUND);
+    }
+
+    #[test]
+    fn get_proc_address_by_ordinal_reports_an_unmapped_module() {
+        let _guard = TEST_GUARD.lock().unwrap();
+        assert_eq!(unsafe { get_proc_address_by_ordinal(usize::MAX, 1) }, 0);
+        assert_eq!(get_last_error(), ERROR_MOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn get_proc_address_by_ordinal_refuses_a_missing_plugin_ordinal() {
+        // A plugin-backed module answers the registry, and an ordinal no
+        // plugin declares answers 0 with an accurate error: rine never
+        // hands out the stub address the lookup names.
+        let _guard = TEST_GUARD.lock().unwrap();
+        MODULE_TABLE.lock().unwrap().push(MappedModule {
+            base: 0x3100_0000,
+            size: 0,
+            name: "dll_unit_ordinal_plugin.dll".to_owned(),
+            reference_count: 1,
+            plugin_backed: true,
+            entry_rva: 0,
+            format: None,
+            image: None,
+        });
+        assert_eq!(unsafe { get_proc_address_by_ordinal(0x3100_0000, 7) }, 0);
+        assert_eq!(get_last_error(), ERROR_PROC_NOT_FOUND);
+    }
+
+    // ── ordinal imports of a mapped DLL ─────────────────────────
+
+    #[test]
+    fn resolve_mapped_import_answers_a_mapped_dlls_ordinal_by_number() {
+        // A hand-built import library names the mapped DLL's export by
+        // number: the loader counts that number off the image's own ordinal
+        // base into its function table, name table and no name table entry
+        // included (issue #21).
+        let _guard = TEST_GUARD.lock().unwrap();
+        let image = ordinal_exports_image("dll_unit_import_ordinals.dll");
+        let base = image.as_ptr() as usize;
+        push_image_module("dll_unit_import_ordinals.dll", &image);
+
+        // Ordinal 1 names `Named`, and ordinal 2 names a function-table slot
+        // no name mentions.
+        let found = resolve_mapped_import(
+            "dll_unit_import_ordinals.dll",
+            ImportedFunction::Ordinal(2),
+            &TEST_ABI,
+        );
+        let address = match found {
+            LookupResult::Found(func) => unsafe { std::mem::transmute::<WinApiFunc, usize>(func) },
+            other => panic!("the ordinal import answers the mapped image, not {other:?}"),
+        };
+        assert_eq!(address, base + 0x700);
+
+        // Ordinal 5 sits past the table's two slots: nothing in the mapped
+        // image answers, the plugin lookup answers unimplemented, and the
+        // load fails with `ERROR_PROC_NOT_FOUND`.
+        assert!(matches!(
+            resolve_mapped_import(
+                "dll_unit_import_ordinals.dll",
+                ImportedFunction::Ordinal(5),
+                &TEST_ABI
+            ),
+            LookupResult::Unimplemented(_)
+        ));
     }
 
     // ── forwarded exports ───────────────────────────────────────

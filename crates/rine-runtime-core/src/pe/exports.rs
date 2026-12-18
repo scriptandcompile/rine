@@ -37,6 +37,7 @@ pub enum ExportError {
 struct ExportDir {
     rva: usize,
     size: usize,
+    ordinal_base: u32,
     number_of_functions: u32,
     number_of_names: u32,
     functions_rva: usize,
@@ -110,6 +111,7 @@ fn export_dir(image: &[u8]) -> Result<ExportDir, ExportError> {
     Ok(ExportDir {
         rva: export_rva,
         size: export_size,
+        ordinal_base: read_u32(image, export_rva + 0x10)?,
         number_of_functions: read_u32(image, export_rva + 0x14)?,
         number_of_names: read_u32(image, export_rva + 0x18)?,
         functions_rva: read_u32(image, export_rva + 0x1C)? as usize,
@@ -180,6 +182,29 @@ pub fn find_export(image: &[u8], name: &str) -> Result<Option<ExportEntry>, Expo
     }
 
     Ok(None)
+}
+
+/// Find the export an ordinal number names in the mapped image's export
+/// table.
+///
+/// The ordinal counts off the directory's own `OrdinalBase` into the
+/// function table, whether or not a name names it: an ordinal-only export —
+/// the hand-built ordinal fixtures and ordinal imports reach rine this way —
+/// answers exactly like a named one. An ordinal below the base or outside
+/// the table answers nothing, the way `GetProcAddress` refuses ordinals the
+/// DLL lacks.
+pub fn find_export_by_ordinal(
+    image: &[u8],
+    ordinal: u16,
+) -> Result<Option<ExportEntry>, ExportError> {
+    let dir = export_dir(image)?;
+
+    // Signed so a base above the u16's ordinal can't wrap past zero.
+    let index = ordinal as i64 - dir.ordinal_base as i64;
+    if index < 0 || index >= dir.number_of_functions as i64 {
+        return Ok(None);
+    }
+    entry_at_index(image, &dir, index as u32)
 }
 
 #[cfg(test)]
@@ -330,6 +355,50 @@ mod tests {
     }
 
     #[test]
+    fn finds_a_named_export_by_ordinal_number() {
+        // The ordinal numbers count off the directory's own base: `Add`
+        // carries ordinal 1 because its name-table slot indexes function
+        // table entry 0 with OrdinalBase 1.
+        let image = mapped_image();
+        let entry = find_export_by_ordinal(&image, 1).expect("reads the function table");
+        let expected = image.as_ptr() as usize + ADD_RVA;
+        assert_eq!(entry, Some(ExportEntry::Address(expected)));
+    }
+
+    #[test]
+    fn an_ordinal_only_export_answers_by_number_and_not_by_name() {
+        // Function-table slot 1 (ordinal 2 in the test image) carries an
+        // export with no name table entry: the number alone answers it.
+        let image = mapped_image();
+        let entry = find_export_by_ordinal(&image, 2).expect("reads the function table");
+        let expected = image.as_ptr() as usize + 0x600;
+        assert_eq!(entry, Some(ExportEntry::Address(expected)));
+    }
+
+    #[test]
+    fn a_forwarded_and_a_data_export_answer_by_ordinal_too() {
+        let image = mapped_image();
+        let entry = find_export_by_ordinal(&image, 3).expect("reads the function table");
+        assert_eq!(
+            entry,
+            Some(ExportEntry::Forwarder("other!Forwarded".into()))
+        );
+        let entry = find_export_by_ordinal(&image, 4).expect("reads the function table");
+        let expected = image.as_ptr() as usize + 0x900;
+        assert_eq!(entry, Some(ExportEntry::Address(expected)));
+    }
+
+    #[test]
+    fn ordinals_outside_the_function_table_are_not_found() {
+        // Ordinal 0 sits below the image's ordinal base, and ordinal 5 past
+        // the table's four slots: neither reads the function table, and
+        // neither answers.
+        let image = mapped_image();
+        assert!(matches!(find_export_by_ordinal(&image, 0), Ok(None)));
+        assert!(matches!(find_export_by_ordinal(&image, 5), Ok(None)));
+    }
+
+    #[test]
     fn the_hand_built_forwarder_fixture_forwards_by_name() {
         // The checked-in binary the loader fixtures carry (issue #20): the
         // function entries land inside the export directory's own range, so
@@ -368,7 +437,9 @@ mod tests {
         let entry = find_export(&image, "ForwardKernel").expect("reads the table");
         assert_eq!(
             entry,
-            Some(ExportEntry::Forwarder("kernel32!GetCurrentProcessId".into()))
+            Some(ExportEntry::Forwarder(
+                "kernel32!GetCurrentProcessId".into()
+            ))
         );
         assert!(find_export(&image, "NoSuchExport").unwrap().is_none());
     }

@@ -211,15 +211,15 @@ pub unsafe extern "win64" fn LoadLibraryExW(
 /// * `module` - A handle to the loaded DLL module that contains the function or variable.
 ///   This handle must have been returned by a previous call to `LoadLibraryExW`.
 /// * `proc_name` - A pointer to a null-terminated ANSI string specifying the name of the function or variable to retrieve.
-///   If the string specifies an ordinal value, it must be in the form of `#123` where `123` is the ordinal number of the
-///   function or variable.
+///   An integer argument, in the form `MAKEINTRESOURCE(ordinal)`, names the export by its ordinal number instead:
+///   the number counts off the module's own export-table base into its function table.
 ///
 /// # Safety
 /// This function is unsafe because it involves raw pointer parameters that must be used correctly by the caller.
 /// The caller must ensure that the `module` parameter is a valid handle returned by a previous call to
 /// `LoadLibraryExW`, and that it has not already been freed.
-/// The caller must also ensure that the `proc_name` parameter is a valid null-terminated ANSI string representing the
-/// name of the function or variable to retrieve, or a valid ordinal string in the form of `#123`.
+/// The caller must also ensure that the `proc_name` parameter is a valid null-terminated ANSI string naming
+/// the function or variable to retrieve, or an ordinal number carried by the argument itself.
 ///
 /// # Returns
 /// If the function succeeds, the return value is the address of the specified function or variable.
@@ -227,11 +227,26 @@ pub unsafe extern "win64" fn LoadLibraryExW(
 ///
 /// # Notes
 /// Missing implementation features:
-/// - No export lookup by ordinal is implemented.
+/// - No module-handle validation beyond the module-table lookup.
+/// - A plugin-backed module's data exports are not answered yet: the
+///   registry carries functions and ordinals, and the lookup reports only
+///   those.
 #[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetProcAddress(module: *const c_void, proc_name: LPCSTR) -> usize {
+    // A `MAKEINTRESOURCE` argument carries the ordinal number in the
+    // pointer-sized argument itself: the low 16 bits hold the number, and
+    // the export table's own base counts it into the function table.
+    if proc_name.is_int_resource() {
+        return unsafe {
+            common::process::get_proc_address_by_ordinal(
+                module as usize,
+                proc_name.to_int_resource(),
+            )
+        };
+    }
+
     let proc_name = match unsafe { proc_name.read_string() } {
         Some(proc_name) => proc_name,
         None => {
@@ -754,6 +769,12 @@ pub unsafe extern "win64" fn CreateProcessW(
 /// Process IDs can be reused by the system after a process terminates, so they should not
 /// be assumed to be unique over time.
 #[rine_dlls::implemented]
+// Ordinal 61: the number a guest names this export by when its import
+// table carries a number instead of a name. The loader fixture's import
+// library declares the same number (`kernel32_ordinals.def`, written by
+// `scripts/build-integration-prereqs.sh`), so keep the two in step
+// (issue #21).
+#[rine_dlls::ordinal(61)]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetCurrentProcessId() -> u32 {

@@ -116,10 +116,35 @@ build_shared_dll_arch() {
     "$cc" -shared -o "$out_dir/kernel32.dll" "$SHARED_DLL_DIR/kernel32.c" -I"$SRC_DIR" -O1
 }
 
+# The binary import library the ordinal import fixture links against (issue
+# #21): the `@61 NONAME` entry makes the import lookup table entry carry the
+# high bit that names an ordinal number instead of a name, which is the
+# shape the loader reads as an ordinal import. The number must match the
+# `#[rine_dlls::ordinal(61)]` rine's kernel32 plugin declares for
+# GetCurrentProcessId.
+build_ordinal_import_lib() {
+    local dlltool="$1"
+    local out_dir="$2"
+
+    if ! command -v "$dlltool" &>/dev/null; then
+        echo "error: $dlltool not found. Install binutils-mingw-w64 for x64 or x86." >&2
+        return 1
+    fi
+
+    cat > "$out_dir/kernel32_ordinals.def" <<-'DEF'
+LIBRARY kernel32.dll
+EXPORTS
+    ord_get_current_process_id @61 NONAME
+DEF
+    "$dlltool" -D kernel32.dll -d "$out_dir/kernel32_ordinals.def" \
+        -l "$out_dir/libkernel32_ordinals.dll.a"
+}
+
 build_arch() {
     local arch="$1"
     local cc="$2"
     local windres="$3"
+    local dlltool="$4"
     local out_dir="$BIN_DIR/$arch"
 
     if ! command -v "$cc" &>/dev/null; then
@@ -134,13 +159,25 @@ build_arch() {
 
     mkdir -p "$out_dir"
     echo "Building fixtures for $arch with $cc"
+    build_ordinal_import_lib "$dlltool" "$out_dir"
 
     while IFS= read -r -d '' src; do
-        local name exe rc_src res_obj extra_obj
+        local name exe rc_src res_obj extra_obj extra_archive
         name="$(basename "$src" .c)"
         exe="$out_dir/${name}.exe"
         rc_src="${src%.c}.rc"
         extra_obj=""
+        extra_archive=""
+
+        # The ordinal import fixture links the import library built above,
+        # whose import lookup table entry is keyed by number (issue #21).
+        # The archive goes in by path, never `-l` beside a `-L`: the bin dir
+        # also holds the fixture kernel32.dll (issue #17), which MinGW's
+        # implicit `-lkernel32` would rather resolve than the system import
+        # library the rest of the fixture's kernel32 imports come from.
+        if [[ "$name" == "ordinal_imports" ]]; then
+            extra_archive="$out_dir/libkernel32_ordinals.dll.a"
+        fi
 
         if [[ -f "$rc_src" ]]; then
             res_obj="$out_dir/${name}.res.o"
@@ -151,7 +188,7 @@ build_arch() {
 
         echo "  CC  [$arch] $name.c -> $exe"
         # shellcheck disable=SC2086
-        "$cc" -o "$exe" "$src" $extra_obj -I"$SRC_DIR" -O1 -static -mconsole -lgdi32 -lcomdlg32
+        "$cc" -o "$exe" "$src" $extra_obj -I"$SRC_DIR" -O1 -static -mconsole -lgdi32 -lcomdlg32 $extra_archive
     done < <(find "$SRC_DIR" -type f -name '*.c' -not -path "$SRC_DIR/shared_dll/*" -print0 | sort -z)
 }
 
@@ -185,8 +222,8 @@ cargo build -p rine32 --target "$TARGET_32"
 echo "==> Building Windows fixture binaries (x64 + x86)"
 assert_unique_fixture_names
 mkdir -p "$BIN_DIR"
-build_arch x64 "$CC_X64" "$WINDRES_X64"
-build_arch x86 "$CC_X86" "$WINDRES_X86"
+build_arch x64 "$CC_X64" "$WINDRES_X64" "$DLLTOOL_X64"
+build_arch x86 "$CC_X86" "$WINDRES_X86" "$DLLTOOL_X86"
 build_shared_dll_arch x64 "$CC_X64" "$DLLTOOL_X64"
 build_shared_dll_arch x86 "$CC_X86" "$DLLTOOL_X86"
 install_hand_built_dlls x64

@@ -99,6 +99,24 @@ fn get_proc_address_forwarded() {
 }
 
 #[test]
+fn ordinal_imports() {
+    // The exe links against a hand-built import library carrying an import
+    // lookup table entry with the high bit set: the entry names an ordinal
+    // number, kernel32!GetCurrentProcessId's ordinal 61, and the loader
+    // reads the number rather than a name. `GetProcAddress` answers the
+    // same number as a MAKEINTRESOURCE argument on an implemented plugin
+    // and on a mapped DLL, and an ordinal neither module's export table
+    // carries answers 0 with ERROR_PROC_NOT_FOUND, never a stub address.
+    assert_run(
+        "ordinal_imports",
+        0,
+        "import_by_ordinal: ok\n\
+         by_ordinal_plugin: ok\n\
+         by_ordinal_mapped: ok",
+    );
+}
+
+#[test]
 fn module_handles() {
     // A `disk_kernel32 dllmain: ran` line would say the kernel32.dll beside
     // the exe was read: the plugin registry wins that load, so no line from

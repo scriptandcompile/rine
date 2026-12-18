@@ -222,11 +222,26 @@ pub unsafe extern "stdcall" fn LoadLibraryExW(
 ///
 /// # Notes
 /// Missing implementation features:
-/// - No export lookup by ordinal is implemented.
+/// - No module-handle validation beyond the module-table lookup.
+/// - A plugin-backed module's data exports are not answered yet: the
+///   registry carries functions and ordinals, and the lookup reports only
+///   those.
 #[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "stdcall" fn GetProcAddress(module: *const c_void, proc_name: LPCSTR) -> usize {
+    // A `MAKEINTRESOURCE` argument carries the ordinal number in the
+    // pointer-sized argument itself: the low 16 bits hold the number, and
+    // the export table's own base counts it into the function table.
+    if proc_name.is_int_resource() {
+        return unsafe {
+            common::process::get_proc_address_by_ordinal(
+                module as usize,
+                proc_name.to_int_resource(),
+            )
+        };
+    }
+
     let proc_name = match unsafe { proc_name.read_string() } {
         Some(proc_name) => proc_name,
         None => {
@@ -569,6 +584,12 @@ pub unsafe extern "stdcall" fn GetStartupInfoW(startup_info: *mut StartupInfoW) 
 /// Process IDs can be reused by the system after a process terminates, so they should not
 /// be assumed to be unique over time.
 #[rine_dlls::implemented]
+// Ordinal 61: the number a guest names this export by when its import
+// table carries a number instead of a name. The loader fixture's import
+// library declares the same number (`kernel32_ordinals.def`, written by
+// `scripts/build-integration-prereqs.sh`), so keep the two in step
+// (issue #21).
+#[rine_dlls::ordinal(61)]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "stdcall" fn GetCurrentProcessId() -> u32 {

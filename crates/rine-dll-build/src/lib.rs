@@ -118,6 +118,9 @@ struct AttributeExport {
     kind: AttributeExportKind,
     dll_names: Vec<String>,
     status: ExportStatus,
+    /// The ordinal a function export answers lookups by, when `#[ordinal]`
+    /// declares one (issue #21).
+    ordinal: Option<u16>,
     source: String,
 }
 
@@ -239,6 +242,8 @@ fn find_duplicate_metadata(
         }
     }
 
+    failures.extend(duplicate_ordinal_failures(&attribute_exports));
+
     for ((dll_name, export_name), entries) in attr_by_dll_and_name {
         if entries.len() < 2 {
             continue;
@@ -275,6 +280,45 @@ fn find_duplicate_metadata(
     }
 
     Ok((failures, warnings))
+}
+
+/// Two exports in one DLL namespace cannot declare the same ordinal
+/// number: the registry's by-ordinal map would silently keep one of them
+/// (issue #21).
+fn duplicate_ordinal_failures(exports: &[AttributeExport]) -> Vec<String> {
+    let mut by_ordinal: BTreeMap<(String, u16), Vec<(&String, &String)>> = BTreeMap::new();
+    for export in exports {
+        if let Some(ordinal) = export.ordinal {
+            for dll_name in &export.dll_names {
+                by_ordinal
+                    .entry((dll_name.clone(), ordinal))
+                    .or_default()
+                    .push((&export.export_name, &export.source));
+            }
+        }
+    }
+
+    by_ordinal
+        .into_iter()
+        .filter_map(|((dll_name, ordinal), entries)| {
+            if entries.len() < 2 {
+                return None;
+            }
+            let exports = entries
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sources = entries
+                .iter()
+                .map(|(_, source)| source.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(format!(
+                "attribute metadata duplicate ordinal {ordinal} in DLL namespace \"{dll_name}\" (exports: {exports}; sources: {sources})"
+            ))
+        })
+        .collect()
 }
 
 fn record_entries(
@@ -432,6 +476,15 @@ fn parse_attributed_fn(
         return;
     }
 
+    // Stubs and partials reach the registry by name only: an ordinal on a
+    // non-implemented export would be metadata the plugin never uses.
+    if attrs.ordinal.is_some() && attrs.status != Some(ExportStatus::Implemented) {
+        failures.push(format!(
+            "{source}: #[ordinal(...)] is only valid on implemented function exports"
+        ));
+        return;
+    }
+
     let dll_names = if attrs.dll_names.is_empty() {
         default_dll_names.to_vec()
     } else {
@@ -463,6 +516,7 @@ fn parse_attributed_fn(
         },
         dll_names,
         status: attrs.status.expect("checked above"),
+        ordinal: attrs.ordinal,
         source,
     });
 }
@@ -535,6 +589,7 @@ fn parse_attributed_static(
         symbol_path,
         kind: AttributeExportKind::Data,
         dll_names,
+        ordinal: None,
         status: attrs.status.expect("checked above"),
         source,
     });
@@ -872,6 +927,15 @@ fn generate_trait_methods(exports: &[AttributeExport]) -> (String, String, Strin
                     "    rine_dlls::Export::Func(\"{}\", as_win_api!({})),\n",
                     export.export_name, export.symbol_path
                 ));
+                if let Some(ordinal) = export.ordinal {
+                    // The declared ordinal lands in the table as a second,
+                    // ordinal-keyed entry for the same function (issue #21):
+                    // the registry's ordinal lookup consumes it.
+                    exports_expr.push_str(&format!(
+                        "    rine_dlls::Export::Ordinal({}, as_win_api!({})),\n",
+                        ordinal, export.symbol_path
+                    ));
+                }
             }
             AttributeExportKind::Data => {
                 exports_expr.push_str(&format!(
@@ -910,7 +974,10 @@ fn generate_trait_methods(exports: &[AttributeExport]) -> (String, String, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{ExportStatus, parse_export_attributes};
+    use super::{
+        AttributeExport, AttributeExportKind, ExportStatus, duplicate_ordinal_failures,
+        generate_trait_methods, parse_attributed_fn, parse_export_attributes,
+    };
 
     #[test]
     fn parses_status_and_export_name() {
@@ -926,6 +993,105 @@ mod tests {
         assert_eq!(parsed.export_name.as_deref(), Some("printf"));
         assert_eq!(parsed.dll_names, vec!["msvcrt.dll"]);
         assert_eq!(parsed.ordinal, Some(12));
+    }
+
+    #[test]
+    fn ordinal_attribute_emits_an_ordinal_export() {
+        // A declared ordinal becomes an Export::Ordinal entry in the
+        // generated table, beside the named entry for the same function,
+        // so the registry answers ordinal lookups too (issue #21).
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            #[ordinal(12)]
+            pub fn ordinal_six() {}
+        };
+        let mut exports = Vec::new();
+        let mut failures = Vec::new();
+        parse_attributed_fn(
+            std::path::Path::new("src/lib.rs"),
+            "",
+            &item_fn,
+            &["test.dll".to_string()],
+            &mut exports,
+            &mut failures,
+        );
+        assert!(
+            failures.is_empty(),
+            "attribute should validate: {failures:?}"
+        );
+        assert_eq!(exports.len(), 1);
+        assert_eq!(exports[0].ordinal, Some(12));
+
+        let (exports_expr, stubs_expr, partials_expr) = generate_trait_methods(&exports);
+        assert_eq!(stubs_expr.matches("StubExport").count(), 0);
+        assert_eq!(partials_expr.matches("PartialExport").count(), 0);
+        assert!(
+            exports_expr
+                .contains("rine_dlls::Export::Func(\"ordinal_six\", as_win_api!(ordinal_six))"),
+            "named entry stays: {exports_expr}"
+        );
+        assert!(
+            exports_expr.contains("rine_dlls::Export::Ordinal(12, as_win_api!(ordinal_six))"),
+            "ordinal entry emitted: {exports_expr}"
+        );
+    }
+
+    #[test]
+    fn ordinal_without_an_implemented_function_is_rejected() {
+        // An ordinal on a stub or partial export has nowhere to land:
+        // stubs and partials reach the registry by name only.
+        let item_fn = syn::parse_quote! {
+            #[partial]
+            #[ordinal(12)]
+            pub fn partial_one() {}
+        };
+        let mut exports = Vec::new();
+        let mut failures = Vec::new();
+        parse_attributed_fn(
+            std::path::Path::new("src/lib.rs"),
+            "",
+            &item_fn,
+            &["test.dll".to_string()],
+            &mut exports,
+            &mut failures,
+        );
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure.contains("#[ordinal(...)] is only valid on implemented")),
+            "ordinal on a partial fails: {failures:?}"
+        );
+        assert!(exports.is_empty());
+    }
+
+    #[test]
+    fn rejects_duplicate_ordinal_number() {
+        // The registry's by-ordinal map keys one number to one function: a
+        // second export declaring the same number in the same DLL namespace
+        // would be silently ignored, so codegen rejects it instead.
+        let exports = [
+            attribute_export("GetCurrentProcessId", 61, "src/process.rs"),
+            attribute_export("GetCurrentThreadId", 61, "src/thread.rs"),
+            attribute_export("GetComputerName", 42, "src/computer.rs"),
+        ];
+        let failures = duplicate_ordinal_failures(&exports);
+        assert_eq!(failures.len(), 1);
+        assert!(
+            failures[0].contains("duplicate ordinal 61"),
+            "the 61 collision is reported: {failures:?}"
+        );
+    }
+
+    fn attribute_export(name: &str, ordinal: u16, source: &str) -> AttributeExport {
+        AttributeExport {
+            export_name: name.to_string(),
+            symbol_path: format!("process::{name}"),
+            kind: AttributeExportKind::Func,
+            dll_names: vec!["kernel32.dll".to_string()],
+            status: ExportStatus::Implemented,
+            ordinal: Some(ordinal),
+            source: source.to_string(),
+        }
     }
 
     #[test]
