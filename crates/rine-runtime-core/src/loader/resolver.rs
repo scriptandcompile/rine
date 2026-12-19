@@ -53,6 +53,10 @@ pub struct ImportResolutionEntry {
 #[derive(Debug, Clone)]
 pub struct DllResolutionSummary {
     pub dll_name: String,
+    /// Whether this summary resolved the delay-import directory rather than
+    /// the ordinary one. The two kernel32.dll summaries, one per directory,
+    /// report apart by this flag (issue #22).
+    pub delay_load: bool,
     pub resolved: usize,
     pub partial: usize,
     pub stubbed: usize,
@@ -153,6 +157,7 @@ pub fn resolve_imports_with_lookup(
 
         let mut summary = DllResolutionSummary {
             dll_name: dll_name.to_string(),
+            delay_load: false,
             resolved: 0,
             partial: 0,
             stubbed: 0,
@@ -281,6 +286,7 @@ pub fn resolve_delay_imports(
         let dll_name = dll.dll_name.as_str();
         let mut summary = DllResolutionSummary {
             dll_name: dll.dll_name.clone(),
+            delay_load: true,
             resolved: 0,
             partial: 0,
             stubbed: 0,

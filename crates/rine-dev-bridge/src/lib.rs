@@ -242,6 +242,7 @@ pub fn imports_resolved_event(report: &ResolutionReport) -> DevEvent {
             .iter()
             .map(|dll| DllSummary {
                 dll_name: dll.dll_name.clone(),
+                delay_load: dll.delay_load,
                 resolved: dll.resolved,
                 partial: dll.partial,
                 stubbed: dll.stubbed,

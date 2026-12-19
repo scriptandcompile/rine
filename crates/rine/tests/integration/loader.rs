@@ -1,4 +1,6 @@
-use super::common::{assert_run, fixture, run_rine, run_rine_with_env};
+use super::common::{
+    assert_run, fixture, run_rine, run_rine_with_env, unique_temp_dir,
+};
 
 #[test]
 fn delay_imports() {
@@ -56,6 +58,60 @@ fn delay_dlls_answer_in_the_resolution_summary() {
     assert!(
         counts_kernel32 && counts_delay_lib,
         "the resolution summary counts every delay DLL by maturity:\n{stderr}"
+    );
+}
+
+#[test]
+fn delay_dlls_answer_their_pass_in_the_dev_event() {
+    // The dev socket event names the delay pass too (issue #22): the run's
+    // ImportsResolved event carries the delay directory's kernel32.dll
+    // summary (resolved=2) and delay_lib.dll summary (unimplemented=1) with
+    // `delay_load` set, and the ordinary kernel32.dll summary without it.
+    let socket_dir = unique_temp_dir("delay-dev-event");
+    let socket = socket_dir.join("dev.sock");
+    let receiver = std::thread::spawn({
+        let socket = socket.clone();
+        move || {
+            let receiver =
+                rine_channel::DevReceiver::bind(&socket).expect("dev socket connection");
+            receiver
+                .into_stream()
+                .filter_map(|event| event.ok())
+                .collect::<Vec<_>>()
+        }
+    });
+    while !socket.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let output = run_rine_with_env(
+        &fixture("delay_imports"),
+        &[],
+        &[("RINE_DEV_SOCKET", socket.to_str().unwrap())],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the guest still runs beside the dashboard capture"
+    );
+    let events = receiver.join().expect("the dev socket reader");
+    let summaries = events
+        .iter()
+        .find_map(|event| match event {
+            rine_channel::DevEvent::ImportsResolved { summaries, .. } => Some(summaries),
+            _ => None,
+        })
+        .expect("an ImportsResolved event on the dev socket");
+    let marks_the_delay_pass = summaries.iter().any(|dll| {
+        dll.delay_load && dll.dll_name == "kernel32.dll" && dll.resolved == 2
+    }) && summaries
+        .iter()
+        .any(|dll| dll.delay_load && dll.dll_name == "delay_lib.dll" && dll.unimplemented == 1);
+    let names_the_ordinary_kernel32 = summaries
+        .iter()
+        .any(|dll| !dll.delay_load && dll.dll_name.eq_ignore_ascii_case("kernel32.dll"));
+    assert!(
+        marks_the_delay_pass && names_the_ordinary_kernel32,
+        "the dev event marks the delay DLLs, one summary per pass:\n{summaries:?}"
     );
 }
 

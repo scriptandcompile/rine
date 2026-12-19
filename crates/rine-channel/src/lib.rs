@@ -141,6 +141,10 @@ pub struct ImportResolution {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DllSummary {
     pub dll_name: String,
+    /// Set when the summary resolved the delay-import directory rather than
+    /// the ordinary one. Defaults to false on the wire.
+    #[serde(default)]
+    pub delay_load: bool,
     pub resolved: usize,
     pub partial: usize,
     pub stubbed: usize,

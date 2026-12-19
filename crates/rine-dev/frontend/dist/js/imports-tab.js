@@ -33,8 +33,9 @@ function importStatusClass(kind) {
 function renderImportTable(imp) {
   let rows = [];
   for (const dll of imp.summaries) {
+    const source = dll.delay_load ? `${dll.dll_name} (delay)` : dll.dll_name;
     for (const entry of dll.imports) {
-      rows.push({ dll: dll.dll_name, name: entry.name, kind: entry.kind });
+      rows.push({ dll: source, name: entry.name, kind: entry.kind });
     }
   }
 
