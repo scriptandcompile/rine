@@ -1,6 +1,7 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_FIXTURE_ARCH: &str = "x64";
 
@@ -65,6 +66,98 @@ fn without_harness_logging(cmd: &mut Command) {
     cmd.env_remove("RUST_LOG");
 }
 
+/// Runs rine with stdout and stderr captured, but never waits forever: a
+/// wedged guest run (a hung x86 helper child once stalled the whole suite
+/// for hours) fails its own test instead of stalling every other one. The
+/// run lives in its own process group, and when the beat expires — or an
+/// orphaned grandchild keeps the pipes open after rine itself exits — the
+/// whole group gets SIGKILL, so no orphan survives the failure.
+fn run_with_bounded_time(mut cmd: Command) -> Output {
+    const BEAT: Duration = Duration::from_secs(60);
+    // A second beat for the pipe readers: rine waits on its helper to
+    // finish before it exits, so a reader still waiting here belongs to an
+    // orphaned grandchild that inherited the pipes.
+    const DRAIN_BEAT: Duration = Duration::from_secs(5);
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Make the child its own process-group leader in the forked child, so
+    // one signal can take rine *and* its rine32 helper.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+            if libc::setpgid(0, 0) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    let mut child = cmd
+        .spawn()
+        .expect("failed to start rine with a bounded run");
+    let pgid = child.id() as i32;
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+
+    // Read the pipes on their own threads so a grandchild filling the
+    // pipes cannot wedge the wait below.
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut stdout = Vec::new();
+        stdout_pipe
+            .read_to_end(&mut stdout)
+            .expect("draining rine's stdout");
+        let _ = stdout_tx.send(stdout);
+    });
+    std::thread::spawn(move || {
+        let mut stderr = Vec::new();
+        stderr_pipe
+            .read_to_end(&mut stderr)
+            .expect("draining rine's stderr");
+        let _ = stderr_tx.send(stderr);
+    });
+
+    let deadline = Instant::now() + BEAT;
+    let mut status = None;
+    while Instant::now() < deadline {
+        if let Some(done) = child.try_wait().expect("try_wait on rine") {
+            status = Some(done);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let status = status.unwrap_or_else(|| {
+        // The run's group still holds rine and everything it spawned (the
+        // rine32 helper); the negative pid kills all of them, not just the
+        // stalled parent.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        child.wait().expect("a killed run should end")
+    });
+
+    let stdout = recv_drained(&stdout_rx, pgid, DRAIN_BEAT);
+    let stderr = recv_drained(&stderr_rx, pgid, DRAIN_BEAT);
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+/// Takes the drained pipe bytes, killing the run's group once more if an
+/// orphan is still holding the pipe open on the far side.
+fn recv_drained(
+    rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    pgid: i32,
+    beat: Duration,
+) -> Vec<u8> {
+    rx.recv_timeout(beat).unwrap_or_else(|_| {
+        // ESRCH is fine: the group may already be gone, and the readers
+        // see EOF the moment its last members die.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        rx.recv().expect("the readers should end once the group dies")
+    })
+}
+
 pub fn run_rine(fixture_path: &Path, extra_args: &[&str]) -> Output {
     let rine = env!("CARGO_BIN_EXE_rine");
     let mut cmd = Command::new(rine);
@@ -79,7 +172,7 @@ pub fn run_rine(fixture_path: &Path, extra_args: &[&str]) -> Output {
     {
         cmd.env("RINE_RINE32_HELPER", helper);
     }
-    cmd.output().expect("failed to execute rine")
+    run_with_bounded_time(cmd)
 }
 
 /// Runs the built `rine` with only its own flags, never a guest path: rine
@@ -91,7 +184,7 @@ pub fn run_rine_flags(flags: &[&str]) -> Output {
         cmd.arg(flag);
     }
     without_harness_logging(&mut cmd);
-    cmd.output().expect("failed to execute rine")
+    run_with_bounded_time(cmd)
 }
 
 pub fn run_rine_with_env(
@@ -115,7 +208,7 @@ pub fn run_rine_with_env(
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    cmd.output().expect("failed to execute rine")
+    run_with_bounded_time(cmd)
 }
 
 pub fn unique_temp_dir(prefix: &str) -> PathBuf {

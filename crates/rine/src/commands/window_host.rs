@@ -59,6 +59,12 @@ impl WindowHostSession {
                     }
                     Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
                     Err(error) => {
+                        // The host thread only ends its loop when the
+                        // command channel disconnects, and the writer only
+                        // ends when the host thread releases the event
+                        // sender: drop the channel before joining, or this
+                        // join deadlocks against the host's sleep loop.
+                        drop(command_tx);
                         let _ = writer.join();
                         return Err(error);
                     }
@@ -86,14 +92,32 @@ impl WindowHostSession {
     pub fn wait(self) {
         self.request_shutdown();
 
-        match self.transport_thread.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => warn!("window host transport thread failed: {error}"),
-            Err(_) => warn!("window host transport thread panicked"),
-        }
+        // Bounded joins: a guest may never connect to the window host at
+        // all (it imports no user32 window APIs), and the transport
+        // accepts only one connection, so the shutdown sender in
+        // `request_shutdown` can sit unread in the listener backlog. Join
+        // the two threads on one helper and wait a bounded beat for it:
+        // the parent exits as soon as this returns, so a still-running
+        // teardown thread simply dies with the process instead of
+        // stalling the run.
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            match self.transport_thread.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!("window host transport thread failed: {error}"),
+                Err(_) => warn!("window host transport thread panicked"),
+            }
 
-        if self.host_thread.join().is_err() {
-            warn!("window host thread panicked");
+            if self.host_thread.join().is_err() {
+                warn!("window host thread panicked");
+            }
+            let _ = done_tx.send(());
+        });
+        if done_rx
+            .recv_timeout(Duration::from_millis(500))
+            .is_err()
+        {
+            warn!("window host threads still running; exiting without them");
         }
     }
 
