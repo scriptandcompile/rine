@@ -11,6 +11,7 @@ use thiserror::Error;
 use tracing::{debug, info, warn};
 
 use super::memory::LoadedImage;
+use crate::pe::delay_imports::{self, DelayThunk};
 use crate::pe::parser::PeFormat;
 
 #[derive(Debug, Error)]
@@ -29,6 +30,9 @@ pub enum ResolverError {
 
     #[error("failed to make IAT section writable: {0}")]
     MprotectFailed(#[from] nix::Error),
+
+    #[error("delay-import directory could not be parsed: {0}")]
+    MalformedDelayImports(#[from] delay_imports::DelayImportError),
 }
 
 /// Summary of import resolution for one DLL.
@@ -64,6 +68,19 @@ pub struct ResolutionReport {
     pub total_partial: usize,
     pub total_stubbed: usize,
     pub total_unimplemented: usize,
+}
+
+impl ResolutionReport {
+    /// Fold a second pass's summaries into this report: the loader resolves
+    /// the ordinary imports and the delay directory as separate passes, but
+    /// reports one resolution summary (issue #22).
+    pub fn merge(&mut self, other: Self) {
+        self.dll_summaries.extend(other.dll_summaries);
+        self.total_resolved += other.total_resolved;
+        self.total_partial += other.total_partial;
+        self.total_stubbed += other.total_stubbed;
+        self.total_unimplemented += other.total_unimplemented;
+    }
 }
 
 /// One import slot's function, as named by the lookup table.
@@ -177,62 +194,16 @@ pub fn resolve_imports_with_lookup(
                 }
             };
 
-            match result {
-                LookupResult::Found(func) => {
-                    debug!(
-                        dll = dll_name,
-                        func = func_name,
-                        addr = format_args!("{iat_slot_va}"),
-                        "resolved import"
-                    );
-                    summary.resolved += 1;
-                    summary.imports.push(ImportResolutionEntry {
-                        name: func_name,
-                        kind: ImportResolutionKind::Implemented,
-                    });
-                    write_iat_entry(iat_slot_va, func as usize, pe_format);
-                }
-                LookupResult::Partial(func) => {
-                    warn!(
-                        dll = dll_name,
-                        func = func_name,
-                        "partial import implementation"
-                    );
-                    summary.partial += 1;
-                    summary.imports.push(ImportResolutionEntry {
-                        name: func_name,
-                        kind: ImportResolutionKind::Partial,
-                    });
-                    write_iat_entry(iat_slot_va, func as usize, pe_format);
-                }
-                LookupResult::Stub(func) => {
-                    warn!(
-                        dll = dll_name,
-                        func = func_name,
-                        "stub import implementation"
-                    );
-                    summary.stubbed += 1;
-                    summary.imports.push(ImportResolutionEntry {
-                        name: func_name,
-                        kind: ImportResolutionKind::Stubbed,
-                    });
-                    write_iat_entry(iat_slot_va, func as usize, pe_format);
-                }
-                LookupResult::Unimplemented(func) => {
-                    warn!(
-                        dll = dll_name,
-                        func = func_name,
-                        addr = format_args!("{iat_slot_va}"),
-                        "unimplemented import"
-                    );
-                    summary.unimplemented += 1;
-                    summary.imports.push(ImportResolutionEntry {
-                        name: func_name.clone(),
-                        kind: ImportResolutionKind::Unimplemented,
-                    });
-                    unimplemented_imports.push(format!("{dll_name}!{func_name}"));
-                    write_iat_entry(iat_slot_va, func as usize, pe_format);
-                }
+            if let Some(pair) = write_import_slot(
+                "",
+                dll_name,
+                func_name,
+                result,
+                iat_slot_va,
+                pe_format,
+                &mut summary,
+            ) {
+                unimplemented_imports.push(pair);
             }
         }
 
@@ -271,41 +242,175 @@ pub fn resolve_imports_with_lookup(
     Ok(report)
 }
 
-/// Resolve delay-loaded imports, if any.
+/// Resolve the image's delay-import directory into one summary per delay
+/// DLL, shaped like the summaries the ordinary pass builds.
 ///
-/// Delay-load imports are similar to regular imports but use a separate
-/// directory. The PE calls a helper (`__delayLoadHelper2`) that resolves
-/// the import on first use. We pre-resolve them at load time instead,
-/// which is simpler and avoids needing the delay-load helper stub.
+/// Delay imports normally bind through a helper stub (`__delayLoadHelper2`)
+/// that runs on the guest's first call into the export. rine parses the
+/// delay directory itself and pre-resolves it at load time instead, so the
+/// guest's first call reads a function address out of an IAT slot that was
+/// null in the linked image (issue #22). A delay directory that names no
+/// DLL resolves nothing and reports nothing.
+///
+/// Unlike ordinary imports, an unimplemented delay import never fails the
+/// load. Windows binds a delay import on the guest's first call through
+/// its slot, so a load rine failed to resolve would still run under
+/// Windows: rine refuses here what Windows allows. The slot gets the stub
+/// the registry falls back to, and the summary counts the import's
+/// maturity; only a call through the slot trips (on `stub_function`'s
+/// report, until roadmap R3 replaces it).
 pub fn resolve_delay_imports(
-    _image: &LoadedImage,
+    image: &LoadedImage,
     pe: &PE,
-    _registry: &DllRegistry,
+    pe_format: PeFormat,
+    registry: &DllRegistry,
 ) -> Result<ResolutionReport, ResolverError> {
-    // goblin 0.10 does not expose a fully parsed delay-load import table
-    // in the same way as regular imports. We check the data directory entry
-    // and, if present, log a warning. Full delay-load support will be added
-    // when goblin exposes the parsed data or we parse it manually.
-    if let Some(ref optional_header) = pe.header.optional_header
-        && let Some(delay_dd) = optional_header
-            .data_directories
-            .get_delay_import_descriptor()
-        && delay_dd.virtual_address != 0
-    {
-        warn!(
-            rva = format_args!("{:#x}", delay_dd.virtual_address),
-            size = format_args!("{:#x}", delay_dd.size),
-            "PE has delay-load imports - not yet resolved (will be resolved on demand)"
-        );
-    }
-
-    Ok(ResolutionReport {
+    let dlls = delay_imports::delay_imports(image.bytes(), pe, pe_format)?;
+    let base = image.base();
+    let image_size = image.size();
+    let mut report = ResolutionReport {
         dll_summaries: Vec::new(),
         total_resolved: 0,
         total_partial: 0,
         total_stubbed: 0,
         total_unimplemented: 0,
-    })
+    };
+    let entry_size = iat_entry_size(pe_format);
+
+    for dll in dlls {
+        let dll_name = dll.dll_name.as_str();
+        let mut summary = DllResolutionSummary {
+            dll_name: dll.dll_name.clone(),
+            resolved: 0,
+            partial: 0,
+            stubbed: 0,
+            unimplemented: 0,
+            imports: Vec::new(),
+        };
+
+        for (index, thunk) in dll.thunks.iter().enumerate() {
+            let slot_rva = RelativeVirtualAddress::new(
+                dll.iat_rva + (index as u32) * entry_size,
+            );
+            if slot_rva.as_usize() + entry_size as usize > image_size {
+                return Err(ResolverError::IatOutOfBounds {
+                    va: base.offset(slot_rva),
+                });
+            }
+            let iat_slot_va = base.offset(slot_rva);
+
+            let (func_name, result) = match thunk {
+                DelayThunk::Name(name) => (name.clone(), registry.resolve_by_name(dll_name, name)),
+                DelayThunk::Ordinal(ordinal) => (
+                    format!("#{ordinal}"),
+                    registry.resolve_by_ordinal(dll_name, *ordinal),
+                ),
+            };
+            // The delay pass never fails the load (see the doc above), so
+            // an unimplemented lookup counts into the summary and stays here.
+            let _ = write_import_slot(
+                "delay ",
+                dll_name,
+                func_name,
+                result,
+                iat_slot_va,
+                pe_format,
+                &mut summary,
+            );
+        }
+
+        info!(
+            dll = dll_name,
+            resolved = summary.resolved,
+            partial = summary.partial,
+            stubbed = summary.stubbed,
+            unimplemented = summary.unimplemented,
+            "delay import resolution complete"
+        );
+
+        report.total_resolved += summary.resolved;
+        report.total_partial += summary.partial;
+        report.total_stubbed += summary.stubbed;
+        report.total_unimplemented += summary.unimplemented;
+        report.dll_summaries.push(summary);
+    }
+
+    Ok(report)
+}
+
+/// Log one import lookup, count its maturity into the DLL's summary, and
+/// write the function pointer the registry answered with into the IAT slot.
+/// Returns the `dll!function` name when the lookup came back unimplemented,
+/// leaving the caller the choice of failing the load for it or counting on
+/// it. `pass` names the directory the lookup came from: empty for the
+/// ordinary imports, "delay " for the delay-import pass.
+fn write_import_slot(
+    pass: &str,
+    dll_name: &str,
+    func_name: String,
+    result: LookupResult,
+    iat_slot_va: VirtualAddress,
+    pe_format: PeFormat,
+    summary: &mut DllResolutionSummary,
+) -> Option<String> {
+    match result {
+        LookupResult::Found(func) => {
+            debug!(
+                dll = dll_name,
+                func = func_name,
+                addr = format_args!("{iat_slot_va}"),
+                "resolved {pass}import"
+            );
+            summary.resolved += 1;
+            summary.imports.push(ImportResolutionEntry {
+                name: func_name,
+                kind: ImportResolutionKind::Implemented,
+            });
+            write_iat_entry(iat_slot_va, func as usize, pe_format);
+        }
+        LookupResult::Partial(func) => {
+            warn!(
+                dll = dll_name,
+                func = func_name,
+                "partial {pass}import implementation"
+            );
+            summary.partial += 1;
+            summary.imports.push(ImportResolutionEntry {
+                name: func_name,
+                kind: ImportResolutionKind::Partial,
+            });
+            write_iat_entry(iat_slot_va, func as usize, pe_format);
+        }
+        LookupResult::Stub(func) => {
+            warn!(
+                dll = dll_name,
+                func = func_name,
+                "stub {pass}import implementation"
+            );
+            summary.stubbed += 1;
+            summary.imports.push(ImportResolutionEntry {
+                name: func_name,
+                kind: ImportResolutionKind::Stubbed,
+            });
+            write_iat_entry(iat_slot_va, func as usize, pe_format);
+        }
+        LookupResult::Unimplemented(func) => {
+            warn!(
+                dll = dll_name,
+                func = func_name,
+                addr = format_args!("{iat_slot_va}"),
+                "unimplemented {pass}import"
+            );
+            summary.unimplemented += 1;
+            summary.imports.push(ImportResolutionEntry {
+                name: func_name.clone(),
+                kind: ImportResolutionKind::Unimplemented,
+            });
+            write_iat_entry(iat_slot_va, func as usize, pe_format);
+            return Some(format!("{dll_name}!{func_name}"));
+        }
+    }
+    None
 }
 
 /// Write a function pointer into an IAT slot in the loaded image.

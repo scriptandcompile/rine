@@ -13,7 +13,7 @@ repeated here.
 | guest | The Windows PE executable rine loads and runs, and the code inside it. |
 | host | The Linux process and OS that rine runs on. |
 | loader | The part of rine that maps the guest image, applies relocations, and resolves imports. |
-| import resolution | Matching a guest's imported DLL functions to rine's implementations, then writing the pointers into the guest's IAT. Fails before entry if an import is unimplemented. |
+| import resolution | Matching a guest's imported DLL functions to rine's implementations, then writing the pointers into the guest's IAT. Fails before entry if an import is unimplemented; a delay-loaded import is the exception, stubbed into the summary instead. |
 | entry point | The guest address execution starts at, after import resolution succeeds. |
 | app directory | The directory of the guest executable. The launcher publishes it (`RINE_APP_DIRECTORY`) so every image can name it; the loader searches there first when naming a DLL. |
 | module handle | The `HMODULE` rine returns for a DLL module: its guest-visible image base when the loader mapped it, or the address of a leaked copy of its name when a plugin backs it. The one handle space whose handle value is an allocation's address — Win32 promises the base, not an allocator id. |

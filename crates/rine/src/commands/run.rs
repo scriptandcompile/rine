@@ -551,11 +551,17 @@ pub fn run(
         "imports resolved"
     );
 
+    // The delay-import directory binds at this same load: rine parses it
+    // itself and fills its IAT slots before entry, so the guest's first
+    // call reads a function address, not a helper stub (issue #22). The
+    // delay DLLs join the ordinary imports in the resolution summary.
+    let delay_report = resolver::resolve_delay_imports(&image, &parsed.pe, parsed.format, &registry)
+        .map_err(RunError::Resolver)?;
+    let mut report = report;
+    report.merge(delay_report);
+
     dev_emit!(_dev_channel, imports_resolved_event(&report));
     emit_registry_metrics(&registry);
-
-    // Also attempt delay-load imports (currently just warns if present).
-    let _ = resolver::resolve_delay_imports(&image, &parsed.pe, &registry);
 
     // 4. Set final memory protections on PE sections.
     image.protect(&parsed.pe)?;

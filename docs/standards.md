@@ -38,6 +38,11 @@ Consequences:
   report before the guest runs. Do not route guests toward
   `stub_function`'s abort as a strategy; roadmap R3 replaces it with a
   configurable disposition.
+- **Delay-load imports are the exception.** Windows binds a delay-load import
+  on the guest's first call into the export, so an unimplemented one would
+  still run under Windows: rine writes the registry's fallback stub into its
+  slot and counts the import into the resolution summary instead of failing
+  the load (issue #22).
 
 ## Workspace & crates
 

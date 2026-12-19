@@ -189,6 +189,15 @@ build_arch() {
         echo "  CC  [$arch] $name.c -> $exe"
         # shellcheck disable=SC2086
         "$cc" -o "$exe" "$src" $extra_obj -I"$SRC_DIR" -O1 -static -mconsole -lgdi32 -lcomdlg32 $extra_archive
+
+        # The delay-import fixture needs a hand-built delay-import directory
+        # after it links (issue #22): the GNU toolchain emits none, so the
+        # patch script appends the .dly section and points the exe's data
+        # directory at the descriptor table it builds there.
+        if [[ "$name" == "delay_imports" ]]; then
+            echo "  DLY [$arch] $name.exe"
+            python3 "$SRC_DIR/loader/patch_delay_directory.py" "$exe"
+        fi
     done < <(find "$SRC_DIR" -type f -name '*.c' -not -path "$SRC_DIR/shared_dll/*" -print0 | sort -z)
 }
 

@@ -79,6 +79,16 @@ impl LoadedImage {
         self.base.offset(rva)
     }
 
+    /// The mapped image's bytes: tables the loader reads (the delay-import
+    /// directory, export tables) are read from the mapping, not the file.
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: `base` and `size` name this image's private mapping, which
+        // stays mapped and initialized for the image's lifetime. Nobody hands
+        // out mutable references to its bytes: the resolver patches IAT
+        // slots through `write_iat_entry`, never a slice.
+        unsafe { std::slice::from_raw_parts(self.base.as_ptr(), self.size) }
+    }
+
     /// Load a parsed PE into memory: allocate virtual address space, copy sections,
     /// and apply relocations. Memory remains writable so that import resolution
     /// can patch the IAT before protections are finalized.

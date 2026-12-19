@@ -454,10 +454,20 @@ fn run(exe_path: &Path, exe_args: &[String]) -> Result<i32, Run32Error> {
         "imports resolved"
     );
 
+    // The delay-import directory binds at this same load: the helper runtime
+    // parses the directory itself and fills its IAT slots before entry, so
+    // the guest's first call reads a function address, not the delay-load
+    // helper stub the exe would carry on Windows (issue #22). The delay DLLs
+    // join the ordinary imports in the resolution summary.
+    let delay_report =
+        resolver::resolve_delay_imports(&image, &parsed.pe, parsed.format, &registry)
+            .map_err(Run32Error::Resolver)?;
+    let mut report = report;
+    report.merge(delay_report);
+
     dev_emit!(dev_bridge, imports_resolved_event(&report));
     emit_registry_metrics(&registry);
 
-    let _ = resolver::resolve_delay_imports(&image, &parsed.pe, &registry);
     image.protect(&parsed.pe)?;
 
     unsafe { init_teb_for_pe32().map_err(|_| Run32Error::TebInit)? };

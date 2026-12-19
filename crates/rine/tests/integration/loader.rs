@@ -1,4 +1,63 @@
-use super::common::assert_run;
+use super::common::{assert_run, fixture, run_rine, run_rine_with_env};
+
+#[test]
+fn delay_imports() {
+    // A delay-import directory the build appends to the exe names
+    // kernel32.dll, which rine implements, and delay_lib.dll, which ships
+    // beside the exe with no plugin to implement it. rine parses the
+    // directory itself and resolves it as the image maps: every delay IAT
+    // slot holds a function address by the entry point (the loader wrote
+    // it), and the kernel32 slots answer for both the lookup-table entry
+    // by name and by ordinal number. The unimplemented DLL gets stubbed
+    // resolution, not a failed load: its slot holds the registry's
+    // fallback stub, and the guest only checks the address — calling
+    // through the stub ends the process.
+    assert_run(
+        "delay_imports",
+        0,
+        "delay_directory_names_dlls: ok\n\
+         delay_iat_bound_before_entry: ok\n\
+         delay_implemented_call: ok\n\
+         delay_unimplemented_dll_stubbed: ok",
+    );
+}
+
+#[test]
+fn delay_dlls_answer_in_the_resolution_summary() {
+    // The resolution summary names every delay DLL the directory carries,
+    // beside the ordinary imports and with its maturity counts: the
+    // kernel32.dll entry resolves both thunks, and the delay_lib.dll entry
+    // counts the unimplemented lookup it stubbed.
+    let default_stderr = {
+        let default = run_rine(&fixture("delay_imports"), &[]);
+        String::from_utf8_lossy(&default.stderr).into_owned()
+    };
+    assert!(
+        default_stderr.is_empty(),
+        "a default run keeps rine's delay logs off the wire:\n{default_stderr}"
+    );
+    let output = run_rine_with_env(&fixture("delay_imports"), &[], &[("RUST_LOG", "info")]);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the guest still runs after a summary run\nstderr:\n{stderr}"
+    );
+    let counts_kernel32 = stderr.lines().any(|line| {
+        line.contains("delay import resolution complete")
+            && line.contains("dll=\"kernel32.dll\"")
+            && line.contains("resolved=2")
+    });
+    let counts_delay_lib = stderr.lines().any(|line| {
+        line.contains("delay import resolution complete")
+            && line.contains("dll=\"delay_lib.dll\"")
+            && line.contains("unimplemented=1")
+    });
+    assert!(
+        counts_kernel32 && counts_delay_lib,
+        "the resolution summary counts every delay DLL by maturity:\n{stderr}"
+    );
+}
 
 #[test]
 fn load_library_exw() {
