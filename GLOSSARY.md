@@ -23,6 +23,11 @@ repeated here.
 | attach notification | The `DLL_PROCESS_ATTACH` call a zero-flag `LoadLibrary` makes to a mapped DLL's entry point. It runs after the DLL's imports bind; in a chain of dependencies it runs deepest first, before the importing module's. |
 | detach notification | The `DLL_PROCESS_DETACH` call the `FreeLibrary` that drops a mapped DLL's last load reference makes to its entry point, while the image is still mapped. A module that never ran an attach notification — plugin-backed, or mapped with `DONT_RESOLVE_DLL_REFERENCES` — runs no detach. |
 | load reference | One successful `LoadLibrary` of a DLL name; the module table record counts them, and `FreeLibrary` drops one per call. |
+| exception dispatch path | The chain a fault walks: the fault stage, the filter stage, the exit-code stage. Owner per stage and the exact contract live in ADR-0001. |
+| dispatcher | The fault-handler half of `rine-common-kernel32`'s process module once a host fatal signal reaches it: it names the fault record, runs the guest's filter, and drives the exit-code stage. ADR-0001 fixes what it owns. |
+| dev socket | The socket `rine-channel` streams its dev events to, opened by `RINE_DEV_SOCKET`; rine-dev and the integration tests read it. |
+| fault record | The named description of one fault: a Windows exception code, a fault address, and a disposition, plus the offending DLL and function when a stubbed export synthesized it. Streams on the dev socket as a `FaultRecord` event. |
+| disposition | Two senses, kept apart by context: the `EXCEPTION_*` value a guest's top-level filter returns, and the configured outcome for a call into a stubbed or unimplemented export (`terminate`, `return-zero`, `raise`) that the config file's runtime section names. |
 
 ## DLL layer
 
