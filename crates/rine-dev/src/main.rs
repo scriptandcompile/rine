@@ -546,5 +546,10 @@ fn apply_event(snap: &mut StateSnapshot, event: &DevEvent) {
                 selected_path: selected_path.clone(),
             });
         }
+        DevEvent::FaultRecord { record } => {
+            // The dashboard keeps every fault the dispatcher named, in the
+            // order the fault stage streamed them.
+            snap.fault_records.push(record.clone());
+        }
     }
 }

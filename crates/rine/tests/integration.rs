@@ -10,6 +10,8 @@ mod core;
 mod dispatch;
 #[path = "integration/errors.rs"]
 mod errors;
+#[path = "integration/fault_record.rs"]
+mod fault_record;
 #[path = "integration/loader.rs"]
 mod loader;
 #[path = "integration/logging.rs"]

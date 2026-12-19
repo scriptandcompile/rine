@@ -98,6 +98,13 @@ pub enum DevEvent {
         error_code: u32,
         selected_path: Option<String>,
     },
+    // ── Faults ─────────────────────────────────────────────────────
+    /// A fault reached rine's dispatcher and completed its fault record
+    /// (issue #29): the named record streams once per fault, ahead of the
+    /// exit-code stage that ends the run.
+    FaultRecord {
+        record: rine_types::fault_record::FaultRecord,
+    },
     // ── Lifecycle ────────────────────────────────────────────────
     ProcessExited {
         exit_code: i32,

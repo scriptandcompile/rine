@@ -1,6 +1,7 @@
 pub mod date_time;
 pub mod dev_hooks;
 pub mod errors;
+pub mod fault_record;
 pub mod handles;
 pub mod last_error;
 pub mod locale;

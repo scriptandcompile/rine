@@ -18,6 +18,8 @@ pub struct StateSnapshot {
     pub memory_total_freed: u64,
     pub memory_snapshot: Option<MemorySnapshotInfo>,
     pub dialog_calls: Vec<DialogCallInfo>,
+    /// Every fault the dispatcher named, in stream order (issue #29).
+    pub fault_records: Vec<rine_types::fault_record::FaultRecord>,
     pub exited: Option<i32>,
     pub stdout: String,
     pub stderr: String,

@@ -211,6 +211,12 @@ impl DevHook for ChannelDevHook {
         });
     }
 
+    fn on_fault_record(&self, record: &rine_types::fault_record::FaultRecord) {
+        self.bridge.send_event(DevEvent::FaultRecord {
+            record: record.clone(),
+        });
+    }
+
     fn on_dll_registry_metrics(&self, metrics: DllRegistryMetricsTelemetry) {
         self.bridge.send_event(DevEvent::DllRegistryMetrics {
             registered_dlls: metrics.registered_dlls,

@@ -24,7 +24,7 @@ unsafe extern "stdcall" fn test_top_level_filter(_exception_ptr: usize) -> i32 {
 }
 
 #[cfg(not(all(target_arch = "x86", target_pointer_width = "32")))]
-unsafe extern "system" fn test_top_level_filter(_exception_ptr: usize) -> i32 {
+unsafe extern "win64" fn test_top_level_filter(_exception_ptr: usize) -> i32 {
     mark_filter_call()
 }
 

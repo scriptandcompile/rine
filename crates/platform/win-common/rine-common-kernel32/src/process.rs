@@ -1590,13 +1590,15 @@ pub fn set_unhandled_exception_filter(_filter: usize, // LPTOP_LEVEL_EXCEPTION_F
 /// 32-bit Linux host the callee pops its own argument, so calling the stored
 /// filter through a cdecl (`extern "C"`/`extern "system"`) signature pops the
 /// argument a second time and corrupts the caller's frame right after the
-/// callback returns. `extern "system"` is ABI-correct on Windows and x86-64
-/// Linux; on i586 Linux it is cdecl, so there the pointer carries the
-/// `stdcall` ABI instead.
+/// callback returns. The 64-bit guest speaks the Microsoft x64 ABI, so the
+/// callback carries the `win64` ABI there — `extern "system"` on a Linux
+/// host is SysV, which would hand the filter the argument in the wrong
+/// register (`rdi` where the guest reads `rcx`). On i586 Linux `system` is
+/// cdecl, so there the pointer carries the `stdcall` ABI instead.
 #[cfg(all(target_arch = "x86", target_pointer_width = "32"))]
 pub type TopLevelExceptionFilter = unsafe extern "stdcall" fn(usize) -> i32;
 #[cfg(not(all(target_arch = "x86", target_pointer_width = "32")))]
-pub type TopLevelExceptionFilter = unsafe extern "system" fn(usize) -> i32;
+pub type TopLevelExceptionFilter = unsafe extern "win64" fn(usize) -> i32;
 
 /// Call the currently installed top-level exception filter, if one exists.
 ///
@@ -1671,18 +1673,252 @@ where
         }
         Err(payload) => {
             restore_fault_signal_handlers(&previous_handlers);
+            // A boundary panic is a host unwind, not a host signal: the
+            // fault dispatcher never ran and no fault record exists, so the
+            // filter is called with the null placeholder it carried before
+            // the fault record, and only rine's own tests exercise it.
             let _ = invoke_unhandled_exception_filter(0);
             resume_unwind(payload)
         }
     }
 }
 
-extern "C" fn top_level_fault_signal_handler(signal: i32) {
-    let _ = invoke_unhandled_exception_filter(0);
-    // A guest that faults leaves by `libc::_exit`, which skips every atexit
-    // handler where a clean run drops its record. The handler writes the
-    // record first, naming the exit code the process terminates with; the
-    // idempotence guard leaves a run that already wrote its record alone.
+/// The `si_code` spellings the ADR-0001 intake table names, from the Linux
+/// UAPI headers: the `libc` crate carries the signals themselves and the
+/// `BUS_*` codes, but none of the `SEGV_*`, `ILL_*`, or `FPE_*` spellings.
+mod si_code_names {
+    // The spellings the intake reads and the spellings the tests drive the
+    // ADR table with: both sides read these same numbers, so the two cannot
+    // drift apart. The ones only the tests read are marked so the lib-only
+    // lint builds don't call them dead code.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const SEGV_MAPERR: i32 = 1;
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const SEGV_ACCERR: i32 = 2;
+    /// The spelling the kernel gives a fault an INT1 break raised.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const SI_KERNEL: i32 = 0x80;
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const ILL_ILLOPC: i32 = 1;
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const ILL_ILLOPN: i32 = 2;
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const ILL_ILLADR: i32 = 3;
+    pub const ILL_PRVOPC: i32 = 5;
+    pub const FPE_INTDIV: i32 = 1;
+    pub const FPE_INTOVF: i32 = 2;
+    pub const FPE_FLTDIV: i32 = 3;
+    pub const FPE_FLTOVF: i32 = 4;
+    pub const FPE_FLTUND: i32 = 5;
+    pub const FPE_FLTRES: i32 = 6;
+    pub const FPE_FLTINV: i32 = 7;
+    pub const FPE_FLTSUB: i32 = 8;
+}
+
+/// The fault stage's intake (ADR-0001): the host fatal signal named by its
+/// `si_code` becomes a Windows exception code. `None` names a fault the
+/// dispatcher leaves unnamed — a host `abort()` has no Windows exception
+/// code — and the record schema's synthesized code (issue #32) reserves the
+/// slot no host signal reaches.
+///
+/// The INT1 lane — `SIGSEGV` arriving as `SI_KERNEL` — takes the
+/// access-violation code here; issue #31 will specialize it to
+/// `STATUS_SINGLE_STEP`.
+fn exception_code_for_signal(signal: i32, si_code: i32) -> Option<u32> {
+    use rine_types::fault_record;
+    match signal {
+        libc::SIGSEGV => Some(fault_record::EXCEPTION_ACCESS_VIOLATION),
+        libc::SIGBUS => Some(if si_code == libc::BUS_ADRALN {
+            fault_record::STATUS_DATATYPE_MISALIGNMENT
+        } else {
+            fault_record::EXCEPTION_ACCESS_VIOLATION
+        }),
+        libc::SIGILL => Some(match si_code {
+            si_code_names::ILL_PRVOPC => fault_record::STATUS_PRIVILEGED_INSTRUCTION,
+            _ => fault_record::STATUS_ILLEGAL_INSTRUCTION,
+        }),
+        libc::SIGFPE => Some(match si_code {
+            si_code_names::FPE_INTDIV => fault_record::STATUS_INTEGER_DIVIDE_BY_ZERO,
+            si_code_names::FPE_INTOVF => fault_record::STATUS_INTEGER_OVERFLOW,
+            si_code_names::FPE_FLTDIV => fault_record::STATUS_FLOAT_DIVIDE_BY_ZERO,
+            si_code_names::FPE_FLTOVF => fault_record::STATUS_FLOAT_OVERFLOW,
+            si_code_names::FPE_FLTUND => fault_record::STATUS_FLOAT_UNDERFLOW,
+            si_code_names::FPE_FLTRES => fault_record::STATUS_FLOAT_INEXACT_RESULT,
+            si_code_names::FPE_FLTINV | si_code_names::FPE_FLTSUB => {
+                fault_record::STATUS_FLOAT_INVALID_OPERATION
+            }
+            // The ADR table spells no default. An `si_code` the ADR leaves
+            // unnamed keeps the divide code rather than leaving the fault
+            // with no record at all.
+            _ => fault_record::STATUS_INTEGER_DIVIDE_BY_ZERO,
+        }),
+        // `SIGABRT` travels the crash path it travels today but names no
+        // record.
+        _ => None,
+    }
+}
+
+/// The fault address the record names: `si_addr` for a memory fault, 0 for
+/// the faults whose intake answers carry no address.
+fn fault_address_for_signal(signal: i32, si_addr: usize) -> u64 {
+    match signal {
+        libc::SIGSEGV | libc::SIGBUS => si_addr as u64,
+        _ => 0,
+    }
+}
+
+/// Reads the fault address out of the `siginfo_t` payload. The `libc` crate
+/// leaves that payload an opaque padding array; the kernel's fault address
+/// follows the three leading `c_int` fields, and `repr(C)` aligns the read
+/// to the pointer boundary the kernel uses on both host arches.
+///
+/// # Safety
+///
+/// `info` points at the `siginfo_t` the signal runtime hands the handler.
+unsafe fn fault_address(info: *const libc::siginfo_t) -> usize {
+    #[repr(C)]
+    struct SigInfoPayload {
+        _signo: libc::c_int,
+        _errno: libc::c_int,
+        _code: libc::c_int,
+        si_addr: usize,
+    }
+    unsafe { (*info.cast::<SigInfoPayload>()).si_addr }
+}
+
+/// How many parameter slots Windows' `EXCEPTION_RECORD` reserves, from
+/// `EXCEPTION_MAXIMUM_PARAMETERS`.
+const EXCEPTION_MAXIMUM_PARAMETERS: usize = 15;
+
+/// The `EXCEPTION_RECORD` the dispatcher synthesizes for the filter stage:
+/// what Windows names for the fault it dispatches — code, address, and for
+/// an access violation the two parameters Windows documents (write bit then
+/// faulting address).
+#[repr(C)]
+struct ExceptionRecord {
+    exception_code: u32,
+    exception_flags: u32,
+    exception_record: *mut ExceptionRecord,
+    exception_address: usize,
+    number_parameters: u32,
+    parameter_information: [usize; EXCEPTION_MAXIMUM_PARAMETERS],
+}
+
+impl ExceptionRecord {
+    fn with_fault(exception_code: u32, fault_address: usize) -> Self {
+        let (number_parameters, parameter_information) =
+            if exception_code == rine_types::fault_record::EXCEPTION_ACCESS_VIOLATION {
+                (
+                    2u32,
+                    [1usize, fault_address, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                )
+            } else {
+                (0u32, [0usize; EXCEPTION_MAXIMUM_PARAMETERS])
+            };
+        ExceptionRecord {
+            exception_code,
+            exception_flags: 0,
+            exception_record: std::ptr::null_mut(),
+            exception_address: fault_address,
+            number_parameters,
+            parameter_information,
+        }
+    }
+}
+
+/// The `EXCEPTION_POINTERS` the filter stage hands the installed filter.
+/// The context record stays null: the dispatcher cannot name guest CPU
+/// state through the host signal frame, and today's filters read the
+/// exception record only.
+#[repr(C)]
+struct ExceptionPointers {
+    exception_record: *mut ExceptionRecord,
+    context_record: *mut u8,
+}
+
+/// The claim on the fault dispatcher: set once the first fault enters it,
+/// and cleared only when the process leaves through `libc::_exit`. A guest
+/// C runtime that chains the fault back through the host signal runtime
+/// (mingw's exception filter calls the previous `signal` handler it chained
+/// to) re-enters the dispatcher below; the outer claim on the stack already
+/// names the record and will end the run, so the re-entry just answers the
+/// chain and returns.
+static FAULT_DISPATCHER_CLAIMED: AtomicUsize = AtomicUsize::new(0);
+
+/// The dispatcher (ADR-0001): a host fatal signal reaching it names the
+/// fault record at the fault stage, runs the guest's filter, completes the
+/// record with the filter's disposition, and streams it on the dev socket.
+extern "C" fn top_level_fault_signal_handler(
+    signal: i32,
+    info: *mut libc::siginfo_t,
+    _sig_frame: *mut std::ffi::c_void,
+) {
+    if FAULT_DISPATCHER_CLAIMED
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        // A chain-raise from a filter the dispatcher already ran: this call
+        // answers the chain only, and the outer run streams the record.
+        return;
+    }
+    let (si_code, si_addr) = if info.is_null() {
+        (0, 0)
+    } else {
+        // SAFETY: the signal runtime hands the handler its own siginfo
+        // payload alongside the handler arguments.
+        unsafe { ((*info).si_code, fault_address(info)) }
+    };
+    // The fault stage names the record; the disposition still reads the
+    // search value the ADR fixes when no filter answers. A fault the intake
+    // leaves unnamed (a host `abort()`) claims no record at all.
+    let fault_address = fault_address_for_signal(signal, si_addr);
+    let named = exception_code_for_signal(signal, si_code).map(|exception_code| {
+        rine_types::fault_record::FaultRecord {
+            exception_code,
+            fault_address,
+            disposition: rine_types::fault_record::EXCEPTION_CONTINUE_SEARCH,
+            dll: None,
+            function: None,
+            maturity: None,
+        }
+    });
+
+    // The filter stage: the guest's own filter, stored through the global
+    // plus environment handoff. A guest's C runtime installs its own
+    // top-level filter at startup before rine sees the call, so a fault can
+    // reach that CRT filter as the installed one — and like the real OS, we
+    // must hand the filter a real EXCEPTION_POINTERS, because a filter that
+    // reads its argument and is given null faults the dispatcher out. The
+    // synthesized record names the fault stage's own exception code and
+    // address; the guest code that raised the fault cannot be named, so the
+    // record names the address only.
+    let exception_information = ExceptionRecord::with_fault(
+        named
+            .as_ref()
+            .map(|record| record.exception_code)
+            .unwrap_or(0),
+        fault_address as usize,
+    );
+    let pointers = ExceptionPointers {
+        exception_record: &raw const exception_information as *mut ExceptionRecord,
+        context_record: std::ptr::null_mut(),
+    };
+    let disposition = invoke_unhandled_exception_filter(&raw const pointers as usize)
+        .unwrap_or(rine_types::fault_record::EXCEPTION_CONTINUE_SEARCH);
+
+    // The disposition completes the record, which streams once on the dev
+    // socket before the exit-code stage.
+    if let Some(mut record) = named {
+        record.disposition = disposition;
+        rine_types::dev_notify!(on_fault_record(&record));
+    }
+
+    // The guest leaves the fault the same way the crash lane left it before
+    // the fault record: through `libc::_exit`, which skips the atexit
+    // handlers that drop the run record for a clean run. The handler writes
+    // the run record before leaving, naming the exit code the process
+    // terminates with; the idempotence guard leaves a run that already wrote
+    // its record alone.
     let exit_code = 128 + signal;
     rine_types::run_record::write_run_record_from_fault_handler(exit_code);
     unsafe {
@@ -1690,23 +1926,38 @@ extern "C" fn top_level_fault_signal_handler(signal: i32) {
     }
 }
 
-fn install_fault_signal_handlers() -> [libc::sighandler_t; FATAL_SIGNALS.len()] {
-    let mut previous = [libc::SIG_DFL; FATAL_SIGNALS.len()];
+fn install_fault_signal_handlers() -> [libc::sigaction; FATAL_SIGNALS.len()] {
+    // `SA_SIGINFO` hands the dispatcher the siginfo payload: the fault
+    // address and the `si_code` the intake names. A zeroed `sigaction` is
+    // the all-default disposition the kernel hands back for a signal no
+    // boundary installed.
+    //
+    // # Safety
+    //
+    // `std::mem::zeroed` builds the all-zero `sigaction` the kernel accepts
+    // as the default disposition, and `sa_sigaction` stores the 3-argument
+    // handler under the `SA_SIGINFO` flag, which says the runtime reads the
+    // handler as `sa_sigaction`, not `sa_handler`.
+    let mut previous: [libc::sigaction; FATAL_SIGNALS.len()] = unsafe { std::mem::zeroed() };
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction =
+        top_level_fault_signal_handler as *const () as usize as libc::sighandler_t;
+    action.sa_flags = libc::SA_SIGINFO;
 
     for (index, signal) in FATAL_SIGNALS.iter().copied().enumerate() {
-        let handler = top_level_fault_signal_handler as *const () as usize as libc::sighandler_t;
-        let prior = unsafe { libc::signal(signal, handler) };
-        previous[index] = prior;
+        unsafe { libc::sigaction(signal, &action, &mut previous[index]) };
     }
 
     previous
 }
 
-fn restore_fault_signal_handlers(previous: &[libc::sighandler_t; FATAL_SIGNALS.len()]) {
+fn restore_fault_signal_handlers(previous: &[libc::sigaction; FATAL_SIGNALS.len()]) {
+    // # Safety
+    //
+    // Each entry was filled by `sigaction` as the prior disposition, so
+    // handing it back is the kernel's own restore path.
     for (index, signal) in FATAL_SIGNALS.iter().copied().enumerate() {
-        unsafe {
-            libc::signal(signal, previous[index]);
-        }
+        unsafe { libc::sigaction(signal, &previous[index], std::ptr::null_mut()) };
     }
 }
 
@@ -2030,7 +2281,7 @@ mod tests {
     }
 
     #[cfg(not(all(target_arch = "x86", target_pointer_width = "32")))]
-    unsafe extern "system" fn test_top_level_filter(exception_ptr: usize) -> i32 {
+    unsafe extern "win64" fn test_top_level_filter(exception_ptr: usize) -> i32 {
         record_filter_call(exception_ptr)
     }
 
@@ -2732,5 +2983,88 @@ mod tests {
 
         let restored_previous = set_unhandled_exception_filter(previous);
         assert_eq!(restored_previous, test_filter_ptr);
+    }
+
+    #[test]
+    fn the_fault_intake_names_a_windows_exception_code_for_each_host_signal() {
+        // ADR-0001's intake table. The exception codes are literals
+        // straight from the ADR, and the `si_code` names the intake reads.
+        // SIGSEGV answers the access violation however the kernel spells
+        // it, the INT1 lane issue #31 will specialize aside.
+        for si_code in [
+            si_code_names::SEGV_MAPERR,
+            si_code_names::SEGV_ACCERR,
+            si_code_names::SI_KERNEL,
+        ] {
+            assert_eq!(
+                exception_code_for_signal(libc::SIGSEGV, si_code),
+                Some(0xC000_0005),
+                "SIGSEGV si_code {si_code}"
+            );
+        }
+        // SIGBUS splits the misaligned access from the unmapped one.
+        assert_eq!(
+            exception_code_for_signal(libc::SIGBUS, libc::BUS_ADRALN),
+            Some(0x8000_0002)
+        );
+        assert_eq!(
+            exception_code_for_signal(libc::SIGBUS, libc::BUS_ADRERR),
+            Some(0xC000_0005)
+        );
+        // SIGILL splits the privileged opcode from the unknown one.
+        for si_code in [
+            si_code_names::ILL_ILLOPC,
+            si_code_names::ILL_ILLOPN,
+            si_code_names::ILL_ILLADR,
+        ] {
+            assert_eq!(
+                exception_code_for_signal(libc::SIGILL, si_code),
+                Some(0xC000_001D),
+                "SIGILL si_code {si_code}"
+            );
+        }
+        assert_eq!(
+            exception_code_for_signal(libc::SIGILL, si_code_names::ILL_PRVOPC),
+            Some(0xC000_0096)
+        );
+        // SIGFPE names every arithmetic fault the table spells…
+        for (si_code, code) in [
+            (si_code_names::FPE_INTDIV, 0xC000_0094),
+            (si_code_names::FPE_INTOVF, 0xC000_0095),
+            (si_code_names::FPE_FLTDIV, 0xC000_008E),
+            (si_code_names::FPE_FLTOVF, 0xC000_0091),
+            (si_code_names::FPE_FLTUND, 0xC000_0093),
+            (si_code_names::FPE_FLTRES, 0xC000_008F),
+            (si_code_names::FPE_FLTINV, 0xC000_0090),
+            (si_code_names::FPE_FLTSUB, 0xC000_0090),
+        ] {
+            assert_eq!(
+                exception_code_for_signal(libc::SIGFPE, si_code),
+                Some(code),
+                "SIGFPE si_code {si_code}"
+            );
+        }
+        // …and the divide default for an unnamed fault spelling.
+        assert_eq!(
+            exception_code_for_signal(libc::SIGFPE, 0),
+            Some(0xC000_0094)
+        );
+    }
+
+    #[test]
+    fn a_host_abort_names_no_record_and_keeps_the_crash_lane() {
+        // The ADR keeps SIGABRT on the crash path but names no Windows
+        // exception code for it.
+        assert_eq!(exception_code_for_signal(libc::SIGABRT, 0), None);
+    }
+
+    #[test]
+    fn only_a_memory_fault_names_a_fault_address() {
+        assert_eq!(fault_address_for_signal(libc::SIGSEGV, 0xdead), 0xdead);
+        assert_eq!(fault_address_for_signal(libc::SIGBUS, 0xdead), 0xdead);
+        // The faults whose intake answers carry no address answer 0, the
+        // schema's null marker for the run that cannot name one.
+        assert_eq!(fault_address_for_signal(libc::SIGILL, 0xdead), 0);
+        assert_eq!(fault_address_for_signal(libc::SIGFPE, 0xdead), 0);
     }
 }

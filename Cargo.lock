@@ -3858,6 +3858,7 @@ dependencies = [
  "rfd",
  "rine-channel",
  "rine-frontend-common",
+ "rine-types",
  "serde",
  "serde_json",
  "tauri",

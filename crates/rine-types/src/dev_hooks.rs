@@ -66,6 +66,12 @@ pub trait DevHook: Send + Sync {
     fn on_dialog_result(&self, result: DialogResultTelemetry<'_>);
     /// A DLL registry metrics snapshot is available.
     fn on_dll_registry_metrics(&self, _metrics: DllRegistryMetricsTelemetry) {}
+    /// A fault reached the dispatcher and named a [`FaultRecord`]: the
+    /// record streams on the dev socket. The default no-op keeps a hook
+    /// that does not stream from the crash lane's path.
+    ///
+    /// [`FaultRecord`]: crate::fault_record::FaultRecord
+    fn on_fault_record(&self, _record: &crate::fault_record::FaultRecord) {}
     /// The process is about to exit.  Implementations should flush any
     /// buffered events and shut down the channel.
     fn on_process_exiting(&self, exit_code: i32);
