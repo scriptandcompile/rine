@@ -13,7 +13,11 @@ pub use dynamic_provider::{
     DynamicProviderExportStatus, DynamicProviderLoadError, LoadedDynamicProviderLibrary,
     OwnedDynamicProviderDescriptor, ResolvedDynamicExport, ResolvedDynamicProvider,
 };
-pub use registry::{DllRegistry, DllRegistryMetrics, LookupResult, WinApiFunc};
+pub use registry::{
+    DllRegistry, DllRegistryMetrics, LookupResult, UnimplementedExportFault, WinApiFunc,
+    install_unimplemented_export_fault, publish_stub_disposition_and_fault, set_stub_disposition,
+    stub_disposition,
+};
 pub use rine_dll_attrs::{data_export, dll, implemented, ordinal, partial, stubbed};
 
 /// A function pointer stored in the registry, castable to the appropriate

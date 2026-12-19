@@ -48,6 +48,64 @@ pub struct AppConfig {
 
     /// Extra environment variables injected before PE entry.
     pub environment: HashMap<String, String>,
+
+    /// How rine's own runtime answers the guest run.
+    pub runtime: RuntimeConfig,
+}
+
+// ---------------------------------------------------------------------------
+// Runtime config
+// ---------------------------------------------------------------------------
+
+/// Runtime behaviour of the loader itself, as the guest run sees it.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeConfig {
+    /// The disposition a call into a stubbed or unimplemented export obeys:
+    /// `terminate` (the default, today's behavior), `return-zero`, or
+    /// `raise` (issue #32).
+    pub stub_disposition: StubDisposition,
+}
+
+/// The configured outcome for a call into a stubbed or unimplemented export
+/// (ADR-0001, issue #32). The DLL registry's fallback slot answers the named
+/// disposition where it once printed to stderr and aborted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum StubDisposition {
+    /// `abort()` reaches the crash path it reaches today: filter, staged
+    /// record, exit code. The stderr line is not part of the default run.
+    #[default]
+    Terminate,
+    /// The slot returns 0 and the run keeps working.
+    ReturnZero,
+    /// The call enters the exception dispatch chain as a synthesized fault
+    /// record naming the offending DLL and function.
+    Raise,
+}
+
+impl StubDisposition {
+    /// The byte encoding a registry publishes into its relaxed-ordering
+    /// global; [`Self::from_u8`] is its only reader, so the enum owns the
+    /// encoding and the mirror stays one mapping.
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            StubDisposition::Terminate => 0,
+            StubDisposition::ReturnZero => 1,
+            StubDisposition::Raise => 2,
+        }
+    }
+
+    /// Reads the published byte: a byte no launcher published still names
+    /// the default, so a hand-edited global cannot pick a disposition no
+    /// config file can spell.
+    pub const fn from_u8(encoded: u8) -> Self {
+        match encoded {
+            1 => StubDisposition::ReturnZero,
+            2 => StubDisposition::Raise,
+            _ => StubDisposition::Terminate,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -346,6 +404,45 @@ mod tests {
         assert_eq!(parsed.dialogs.theme, DialogTheme::Native);
         assert!(parsed.dll.search_order.is_empty());
         assert!(parsed.environment.is_empty());
+        assert_eq!(parsed.runtime.stub_disposition, StubDisposition::Terminate);
+    }
+
+    #[test]
+    fn stub_dispositions_parse_from_the_runtime_section() {
+        // Issue #32: the runtime section names the disposition for calls
+        // into the registry's fallback stub, kebab-case as the ADR spells
+        // them. No section means `terminate`, today's behavior.
+        for (toml_value, expected) in [
+            ("terminate", StubDisposition::Terminate),
+            ("return-zero", StubDisposition::ReturnZero),
+            ("raise", StubDisposition::Raise),
+        ] {
+            let toml_text = format!("[runtime]\nstub_disposition = \"{toml_value}\"\n");
+            let cfg: AppConfig = toml::from_str(&toml_text).expect(&toml_text);
+            assert_eq!(cfg.runtime.stub_disposition, expected, "for {toml_value}");
+        }
+        let empty: AppConfig = toml::from_str("").expect("an empty config parses");
+        assert_eq!(empty.runtime.stub_disposition, StubDisposition::Terminate);
+    }
+
+    #[test]
+    fn an_unknown_stub_disposition_fails_to_parse() {
+        let toml_text = "[runtime]\nstub_disposition = \"abort-everything\"\n";
+        assert!(toml::from_str::<AppConfig>(toml_text).is_err());
+    }
+
+    #[test]
+    fn disposition_bytes_round_trip_and_the_unknown_one_defaults() {
+        // The registry global reads its disposition through these (issue #32).
+        for (disposition, byte) in [
+            (StubDisposition::Terminate, 0),
+            (StubDisposition::ReturnZero, 1),
+            (StubDisposition::Raise, 2),
+        ] {
+            assert_eq!(disposition.to_u8(), byte);
+            assert_eq!(StubDisposition::from_u8(byte), disposition);
+        }
+        assert_eq!(StubDisposition::from_u8(9), StubDisposition::Terminate);
     }
 
     #[test]

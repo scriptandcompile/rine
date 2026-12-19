@@ -8,6 +8,8 @@ mod common;
 mod core;
 #[path = "integration/dispatch.rs"]
 mod dispatch;
+#[path = "integration/disposition.rs"]
+mod disposition;
 #[path = "integration/errors.rs"]
 mod errors;
 #[path = "integration/fault_record.rs"]

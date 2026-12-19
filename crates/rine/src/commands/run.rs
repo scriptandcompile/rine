@@ -447,6 +447,15 @@ pub fn run(
         "app config loaded"
     );
 
+    // Publish the runtime section's disposition before any slot is served:
+    // a call into the registry's fallback stub obeys it, and the
+    // synthesized fault a `raise` names walks the chain through kernel32's
+    // dispatcher (issue #32, ADR-0001).
+    rine_dlls::publish_stub_disposition_and_fault(
+        app_config.runtime.stub_disposition,
+        rine_common_kernel32::process::unimplemented_export_fault,
+    );
+
     dev_emit!(
         _dev_channel,
         rine_channel::DevEvent::ConfigLoaded {

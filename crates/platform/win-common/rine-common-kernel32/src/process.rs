@@ -1681,6 +1681,52 @@ pub extern "C" fn host_exit_code_stage(exit_code: i32) -> ! {
     terminate_self(exit_code)
 }
 
+/// The chain head a `raise` disposition enters (issue #32): the call
+/// arrives as a synthesized fault record naming the DLL, the export, and
+/// the registry maturity tag of the slot that served it.
+///
+/// The filter stage behaves like the dispatcher's for a signal fault: a
+/// real `EXCEPTION_POINTERS` naming the synthesized code goes to the
+/// installed filter, the disposition completes with the filter's answer
+/// or the search value when no filter is installed, and the record
+/// streams once on the dev socket.
+///
+/// The filter's answer decides what happens next (ADR-0001): a filter
+/// that resumes the run with `EXCEPTION_CONTINUE_EXECUTION` gets that
+/// answer back — the stubbed call has no faulting instruction to re-run,
+/// so resuming lands at the slot, which answers zero. Every other answer
+/// drives the exit-code stage.
+///
+/// The exit-code stage names the same code the crash path always names for
+/// an aborting run: a fallback slot never ran guest code, so no host
+/// signal exists to name a fault of its own. A filter that calls
+/// `TerminateProcess` already ended the run inside its own call, so this
+/// stage runs only when the filter returns.
+pub extern "C" fn unimplemented_export_fault(
+    record: &rine_types::fault_record::FaultRecord,
+) -> i32 {
+    let exception_information = ExceptionRecord::with_fault(record.exception_code, 0);
+    let pointers = ExceptionPointers {
+        exception_record: &raw const exception_information as *mut ExceptionRecord,
+        context_record: std::ptr::null_mut(),
+    };
+    let disposition = invoke_unhandled_exception_filter(&raw const pointers as usize)
+        .unwrap_or(rine_types::fault_record::EXCEPTION_CONTINUE_SEARCH);
+
+    let mut record = record.clone();
+    record.disposition = disposition;
+    rine_types::dev_notify!(on_fault_record(&record));
+
+    if disposition == rine_types::fault_record::EXCEPTION_CONTINUE_EXECUTION {
+        return rine_types::fault_record::EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    // The exit-code stage (ADR-0001): no host signal belongs to a
+    // synthesized fault, so the code named is the crash path's own for an
+    // aborting run — 128 + SIGABRT.
+    terminate_self(128 + libc::SIGABRT)
+}
+
 /// TerminateProcess — ends the process with the exit code the caller names.
 ///
 /// The current-process handle (or null) drives the exit-code stage (issue

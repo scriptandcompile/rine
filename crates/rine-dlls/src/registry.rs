@@ -3,8 +3,13 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
+
+use rine_types::config::StubDisposition;
+use rine_types::fault_record::{
+    EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, FaultRecord, RINE_UNIMPLEMENTED_EXPORT,
+};
 
 use crate::dynamic_provider::{
     DynamicProviderExportKind, DynamicProviderExportStatus, LoadedDynamicProviderLibrary,
@@ -23,6 +28,117 @@ pub type WinApiFunc = unsafe extern "win64" fn();
 
 #[cfg(not(target_arch = "x86_64"))]
 pub type WinApiFunc = unsafe extern "C" fn();
+
+/// The disposition a call into the unimplemented fallback stub obeys,
+/// published once by the launcher from the config file's runtime section
+/// before the guest runs (ADR-0001, issue #32). Every fallback slot reads
+/// it at call time.
+static STUB_DISPOSITION: AtomicU8 = AtomicU8::new(StubDisposition::Terminate.to_u8());
+
+/// Publish the configured disposition for calls into the registry's
+/// fallback stub (issue #32).
+pub fn set_stub_disposition(disposition: StubDisposition) {
+    STUB_DISPOSITION.store(disposition.to_u8(), Ordering::Relaxed);
+}
+
+/// The disposition every fallback slot answers today.
+pub fn stub_disposition() -> StubDisposition {
+    StubDisposition::from_u8(STUB_DISPOSITION.load(Ordering::Relaxed))
+}
+
+/// Publish both halves of the published disposition at once: the outcome a
+/// fallback slot answers and the chain head a `raise` fault walks. The
+/// launchers call this right after loading the config file, before any
+/// guest calls a slot (issue #32).
+pub fn publish_stub_disposition_and_fault(
+    disposition: StubDisposition,
+    fault: UnimplementedExportFault,
+) {
+    set_stub_disposition(disposition);
+    install_unimplemented_export_fault(fault);
+}
+
+/// The chain head the `raise` disposition enters: kernel32's dispatcher
+/// entry for a synthesized export fault, published as a plain function
+/// pointer like the host exit-code stage (issue #32). The record arrives
+/// named for the slot the fault came from; the chain completes its
+/// disposition and streams it on the dev socket. The filter's answer
+/// decides what happens next: only `EXCEPTION_CONTINUE_EXECUTION` returns,
+/// handing the slot its answer, and every other answer leaves the run
+/// through the exit-code stage inside the chain head.
+pub type UnimplementedExportFault = unsafe extern "C" fn(record: &FaultRecord) -> i32;
+
+static UNIMPLEMENTED_EXPORT_FAULT: AtomicUsize = AtomicUsize::new(0);
+
+/// Publish the chain head a `raise` disposition drives. A registry build
+/// that never installs one answers `raise` like `terminate`: there is no
+/// record to stream and no chain to walk.
+pub fn install_unimplemented_export_fault(handler: UnimplementedExportFault) {
+    UNIMPLEMENTED_EXPORT_FAULT.store(handler as usize, Ordering::Release);
+}
+
+fn unimplemented_export_fault() -> Option<UnimplementedExportFault> {
+    let value = UNIMPLEMENTED_EXPORT_FAULT.load(Ordering::Acquire);
+    if value == 0 {
+        None
+    } else {
+        // SAFETY: the installer's contract takes only `UnimplementedExportFault`
+        // values, kept alive by the launcher for the process's lifetime; the
+        // only writes to this slot come from that installer.
+        Some(unsafe { std::mem::transmute::<usize, UnimplementedExportFault>(value) })
+    }
+}
+
+/// The DLL and export the registry last served with its unimplemented
+/// fallback, named so the `raise` disposition's fault record names the
+/// offending DLL and function (issue #32). One shared stub answers every
+/// fallback slot, so no slot carries its own identity: the record names
+/// the last unimplemented lookup the registry served, not the last call.
+/// A run with a single unimplemented call — the acceptance fixture — names
+/// the export it called; a run with several names the last one its delay
+/// pass resolved, whichever slot it then calls.
+static LAST_UNIMPLEMENTED_SLOT: LazyLock<Mutex<Option<SlotIdentity>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+#[derive(Clone)]
+struct SlotIdentity {
+    dll: String,
+    function: String,
+}
+
+/// The registry's maturity tag for a slot it filled with the fallback
+/// stub: the fallback answers every maturity when no export matches, and
+/// the tag is `unimplemented` (issue #32).
+const UNIMPLEMENTED_MATURITY_TAG: &str = "unimplemented";
+
+fn note_unimplemented_slot(dll: &str, function: &str) {
+    let mut slot = LAST_UNIMPLEMENTED_SLOT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = Some(SlotIdentity {
+        dll: dll.to_owned(),
+        function: function.to_owned(),
+    });
+}
+
+/// The synthesized record a `raise` disposition enters the chain with: the
+/// customer-definable code ADR-0001 fixes, plus the naming fields the
+/// registry's last fallback slot fills. No fault address belongs to a slot
+/// that never ran guest code, so the record leaves it null-zeroed.
+fn synthesized_fault_record() -> FaultRecord {
+    let named = LAST_UNIMPLEMENTED_SLOT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    FaultRecord {
+        exception_code: RINE_UNIMPLEMENTED_EXPORT,
+        fault_address: 0,
+        disposition: EXCEPTION_CONTINUE_SEARCH,
+        dll: named.as_ref().map(|slot| slot.dll.clone()),
+        function: named.map(|slot| slot.function.clone()),
+        maturity: Some(UNIMPLEMENTED_MATURITY_TAG.to_owned()),
+    }
+}
 
 /// Holds the function lookup tables for all reimplemented DLLs.
 ///
@@ -225,7 +341,8 @@ impl DllRegistry {
                 return LookupResult::Found(func);
             }
         }
-        LookupResult::Unimplemented(stub_function)
+        note_unimplemented_slot(key.as_str(), name);
+        LookupResult::Unimplemented(unimplemented_fallback())
     }
 
     /// Look up a function by DLL name and ordinal number.
@@ -243,7 +360,8 @@ impl DllRegistry {
         {
             return LookupResult::Found(func);
         }
-        LookupResult::Unimplemented(stub_function)
+        note_unimplemented_slot(key.as_str(), &format!("#{ordinal}"));
+        LookupResult::Unimplemented(unimplemented_fallback())
     }
 
     /// Returns the list of DLL names this registry knows about.
@@ -506,19 +624,70 @@ fn normalize_dll_name(name: &str) -> String {
     }
 }
 
-/// Default stub for unimplemented Windows API functions.
-/// Logs the call and aborts — this is intentionally noisy so missing
-/// implementations are immediately visible during development.
+/// The fallback slot a stubbed or unimplemented lookup answers with. The
+/// slot obeys the disposition the config file's runtime section names
+/// (issue #32) — where it once printed to stderr and aborted. The stderr
+/// line never comes back: the wire contract keeps stderr clean, and the
+/// `terminate` disposition keeps the rest of the crash lane whole.
 #[cfg(target_arch = "x86_64")]
-unsafe extern "win64" fn stub_function() {
-    eprintln!("rine: called unimplemented Windows API stub — aborting");
-    std::process::abort();
+unsafe extern "win64" fn unimplemented_export_stub() -> u64 {
+    answer_stub()
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-unsafe extern "C" fn stub_function() {
-    eprintln!("rine: called unimplemented Windows API stub — aborting");
-    std::process::abort();
+unsafe extern "C" fn unimplemented_export_stub() -> u32 {
+    answer_stub() as u32
+}
+
+/// The disposition the slot answers when the guest calls through it:
+/// `terminate` aborts into the crash path it travels today, `return-zero`
+/// hands the guest a zero in the return register and keeps the run
+/// working, and `raise` enters the exception chain with a synthesized
+/// fault record naming the slot (ADR-0001).
+fn answer_stub() -> u64 {
+    match stub_disposition() {
+        StubDisposition::Terminate => std::process::abort(),
+        StubDisposition::ReturnZero => 0,
+        StubDisposition::Raise => raise_unimplemented_export_fault(),
+    }
+}
+
+/// `raise` at the chain's head: the launcher's published dispatcher entry
+/// walks the synthesized record through the filter stage and, unless the
+/// filter resumed the run, the exit-code stage. A filter answering
+/// `EXCEPTION_CONTINUE_EXECUTION` resumes: the stubbed call comes back with
+/// a zero, like `return-zero` leaves it. Without that chain head — a
+/// registry build the launcher never wired — the call ends like
+/// `terminate` leaves it.
+fn raise_unimplemented_export_fault() -> u64 {
+    match unimplemented_export_fault() {
+        Some(handler) => {
+            // SAFETY: the published value names a live chain head, and the
+            // record borrowed here stays live across the call.
+            match unsafe { handler(&synthesized_fault_record()) } {
+                EXCEPTION_CONTINUE_EXECUTION => 0,
+                // The chain head's exit-code stage ends the run itself, so
+                // only a resumed fault returns here. Anything else ends
+                // like `terminate` leaves it.
+                _ => std::process::abort(),
+            }
+        }
+        None => std::process::abort(),
+    }
+}
+
+/// The fallback stub as a registry function pointer: the slot answers
+/// `return-zero` through the return register, which `WinApiFunc` itself
+/// never spells. The transmute follows the precedent `as_win_api!` sets
+/// for plugin exports: the PE caller invokes through the IAT with its own
+/// argument layout either way.
+fn unimplemented_fallback() -> WinApiFunc {
+    #[cfg(target_arch = "x86_64")]
+    let stub: unsafe extern "win64" fn() -> u64 = unimplemented_export_stub;
+    #[cfg(not(target_arch = "x86_64"))]
+    let stub: unsafe extern "C" fn() -> u32 = unimplemented_export_stub;
+    // SAFETY: all function pointers are pointer-sized.
+    unsafe { core::mem::transmute::<*const (), WinApiFunc>(stub as *const ()) }
 }
 
 #[cfg(test)]
@@ -541,6 +710,11 @@ mod tests {
     static LAZY_EXPORT_CALLS: AtomicUsize = AtomicUsize::new(0);
 
     struct LazyTestPlugin;
+
+    // Serializes tests touching this crate's process-wide globals — the
+    // disposition every fallback slot reads and the identity of the last
+    // slot served — behind one lock (docs/standards.md § Global state).
+    static TEST_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     impl DllPlugin for TestPlugin {
         fn dll_names(&self) -> &[&str] {
@@ -581,6 +755,7 @@ mod tests {
 
     #[test]
     fn plugin_registration_works() {
+        let _guard = TEST_MUTEX.lock().unwrap();
         let plugin = TestPlugin;
         let reg = DllRegistry::from_plugins(&[&plugin]);
 
@@ -645,12 +820,47 @@ mod tests {
 
     #[test]
     fn unknown_dll_returns_unimplemented() {
+        let _guard = TEST_MUTEX.lock().unwrap();
         let reg = DllRegistry::from_plugins(&[]);
         assert!(!reg.has_dll("imaginary.dll"));
         assert!(matches!(
             reg.resolve_by_name("imaginary.dll", "Foo"),
             LookupResult::Unimplemented(_)
         ));
+    }
+
+    #[test]
+    fn a_published_disposition_answers_every_fallback_slot() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        // The launcher publishes the config file's runtime disposition once
+        // before the run; every fallback slot reads it at call time. The
+        // default is `terminate`, which is today's behavior (issue #32).
+        // One test owns the global: it ends as it found it.
+        assert_eq!(stub_disposition(), StubDisposition::Terminate);
+        set_stub_disposition(StubDisposition::ReturnZero);
+        assert_eq!(stub_disposition(), StubDisposition::ReturnZero);
+        set_stub_disposition(StubDisposition::Raise);
+        assert_eq!(stub_disposition(), StubDisposition::Raise);
+        set_stub_disposition(StubDisposition::Terminate);
+    }
+
+    #[test]
+    fn the_synthesized_record_names_the_slot_the_registry_last_served() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        // The `raise` disposition's record names the DLL and export the
+        // fallback was served for, tagged with the registry's maturity for
+        // the fallback (issue #32).
+        note_unimplemented_slot("kernel32.dll", "broken_helper");
+        let record = synthesized_fault_record();
+        assert_eq!(record.exception_code, RINE_UNIMPLEMENTED_EXPORT);
+        assert_eq!(record.fault_address, 0);
+        assert_eq!(record.dll.as_deref(), Some("kernel32.dll"));
+        assert_eq!(record.function.as_deref(), Some("broken_helper"));
+        assert_eq!(
+            record.maturity.as_deref(),
+            Some("unimplemented"),
+            "the fallback's maturity tag"
+        );
     }
 
     #[test]
@@ -694,6 +904,7 @@ mod tests {
 
     #[test]
     fn lazy_unknown_dll_still_falls_back_to_unimplemented() {
+        let _guard = TEST_MUTEX.lock().unwrap();
         let mut reg = DllRegistry::new_lazy();
         reg.register_plugin_factory(|| Box::new(LazyTestPlugin));
 
@@ -705,6 +916,7 @@ mod tests {
 
     #[test]
     fn dynamic_provider_missing_library_keeps_stub_fallback() {
+        let _guard = TEST_MUTEX.lock().unwrap();
         let mut reg = DllRegistry::new_lazy();
         reg.register_dynamic_provider_library(
             &["dynamic-missing.dll"],

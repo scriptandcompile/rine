@@ -21,7 +21,13 @@ Run after the fixture exe links; scripts/build-integration-prereqs.sh does
 that for both arches. The guest reads the directory from the image at the
 data directory's RVA, so it needs no symbol from here.
 
-    python3 patch_delay_directory.py <exe>
+A fixture may name its own delay DLLs and imports instead of the built-in
+pair: `--dlls kernel32.dll:broken_helper` builds one descriptor whose
+lookup table names one import. Imports are names only in the custom form,
+one `dll:import` chunk per delay thunk, and each DLL's thunks land in the
+order given.
+
+    python3 patch_delay_directory.py <exe> [--dlls dll:import[,dll:import...]]
 """
 
 import struct
@@ -44,6 +50,22 @@ DLLS = [
     ("kernel32.dll", ["GetCurrentProcessId"], [GET_CURRENT_PROCESS_ID]),
     ("delay_lib.dll", ["delay_answer"], []),
 ]
+
+
+def dlls_from_spec(spec: str):
+    """Parse a `--dlls` spec: `dll:import` chunks, comma-separated, grouped
+    per DLL in the order the chunks appear."""
+    grouped = {}
+    order = []
+    for chunk in spec.split(","):
+        dll_name, sep, imported = chunk.partition(":")
+        if not sep or not imported:
+            raise SystemExit(f"--dlls chunk {chunk!r} is not a dll:import pair")
+        if dll_name not in grouped:
+            grouped[dll_name] = []
+            order.append(dll_name)
+        grouped[dll_name].append(imported)
+    return [(name, grouped[name], []) for name in order]
 
 
 def u32(value: int) -> bytes:
@@ -208,6 +230,16 @@ def patch(exe_path: str) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    args = sys.argv[1:]
+    spec = None
+    if "--dlls" in args:
+        index = args.index("--dlls")
+        if index + 1 >= len(args):
+            raise SystemExit(__doc__)
+        spec = args[index + 1]
+        del args[index : index + 2]
+    if len(args) != 1:
         raise SystemExit(__doc__)
-    patch(sys.argv[1])
+    if spec is not None:
+        DLLS[:] = dlls_from_spec(spec)
+    patch(args[0])

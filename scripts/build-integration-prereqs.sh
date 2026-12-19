@@ -197,6 +197,13 @@ build_arch() {
         if [[ "$name" == "delay_imports" ]]; then
             echo "  DLY [$arch] $name.exe"
             python3 "$SRC_DIR/loader/patch_delay_directory.py" "$exe"
+        elif [[ "$name" == "stub_disposition" ]]; then
+            # The same hand-built directory, naming one kernel32 export rine
+            # leaves unimplemented, whose delay slot the loader binds with
+            # the registry's fallback stub (issue #32).
+            echo "  DLY [$arch] $name.exe"
+            python3 "$SRC_DIR/loader/patch_delay_directory.py" "$exe" \
+                --dlls kernel32.dll:broken_helper
         fi
     done < <(find "$SRC_DIR" -type f -name '*.c' -not -path "$SRC_DIR/shared_dll/*" -print0 | sort -z)
 }

@@ -12,8 +12,8 @@
 //! Keys are `snake_case` and the schema reserves `null` for a field the run
 //! cannot name rather than omitting it — the rule the run record already
 //! follows. The naming fields (`dll`, `function`, `maturity`) arrive with
-//! the fault a stubbed export synthesizes (issue #32); today they always
-//! render null.
+//! the fault a stubbed export synthesizes (issue #32); a fault that names
+//! no export leaves them null.
 //!
 //! The exception code never travels as the process exit code: POSIX exit
 //! status is 8 bits wide, and `0xC0000005` would arrive as `0x05`. It
@@ -87,13 +87,14 @@ pub struct FaultRecord {
     /// installed.
     pub disposition: i32,
     /// The DLL a stubbed export faulted in, when the fault came from a
-    /// synthesized slot. Null until issue #32 fills it.
+    /// synthesized slot (issue #32). The dispatcher's signal faults name no
+    /// export, so they leave this null.
     pub dll: Option<String>,
     /// The export a stubbed slot served, when the fault came from a
-    /// synthesized slot. Null until issue #32 fills it.
+    /// synthesized slot (issue #32).
     pub function: Option<String>,
-    /// The registry's maturity tag naming the slot the fault came from.
-    /// Null until issue #32 fills it.
+    /// The registry's maturity tag naming the slot the fault came from,
+    /// for the fallback stub `unimplemented` (issue #32).
     pub maturity: Option<String>,
 }
 
@@ -139,7 +140,7 @@ mod tests {
     #[test]
     fn naming_fields_round_trip_once_the_fault_fills_them() {
         // The naming fields belong to issue #32's synthesized fault; the
-        // schema already carries them, null-valued until then.
+        // schema carries them null-valued for every other fault.
         let record = FaultRecord {
             exception_code: RINE_UNIMPLEMENTED_EXPORT,
             fault_address: 0,

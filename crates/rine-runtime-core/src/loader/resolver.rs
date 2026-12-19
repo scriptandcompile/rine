@@ -262,8 +262,8 @@ pub fn resolve_imports_with_lookup(
 /// its slot, so a load rine failed to resolve would still run under
 /// Windows: rine refuses here what Windows allows. The slot gets the stub
 /// the registry falls back to, and the summary counts the import's
-/// maturity; only a call through the slot trips (on `stub_function`'s
-/// report, until roadmap R3 replaces it).
+/// maturity; only a call through the slot trips, and there the slot obeys
+/// the disposition the config file's runtime section names (issue #32).
 pub fn resolve_delay_imports(
     image: &LoadedImage,
     pe: &PE,

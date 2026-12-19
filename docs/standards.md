@@ -35,9 +35,9 @@ Consequences:
   pretending — returning `TRUE` for work not done — is the worst offense in
   this repo.
 - **Fail loudly at import time.** An unimplemented import fails the resolution
-  report before the guest runs. Do not route guests toward
-  `stub_function`'s abort as a strategy; roadmap R3 replaces it with a
-  configurable disposition.
+  report before the guest runs. Do not route guests toward the fallback
+  stub's `terminate` disposition as a strategy; the disposition is
+  configurable per run in the config file's runtime section (issue #32).
 - **Delay-load imports are the exception.** Windows binds a delay-load import
   on the guest's first call into the export, so an unimplemented one would
   still run under Windows: rine writes the registry's fallback stub into its
