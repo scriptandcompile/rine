@@ -38,12 +38,13 @@ const STARTF_USESHOWWINDOW: u32 = 0x0000_0001;
 const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
 const SW_SHOWNORMAL: u16 = 1;
 
-const FATAL_SIGNALS: [i32; 5] = [
+const FATAL_SIGNALS: [i32; 6] = [
     libc::SIGSEGV,
     libc::SIGBUS,
     libc::SIGILL,
     libc::SIGFPE,
     libc::SIGABRT,
+    libc::SIGTRAP,
 ];
 
 // The last-error value lives in [`rine_types::last_error`] so that every DLL
@@ -1754,6 +1755,8 @@ where
 /// The `si_code` spellings the ADR-0001 intake table names, from the Linux
 /// UAPI headers: the `libc` crate carries the signals themselves and the
 /// `BUS_*` codes, but none of the `SEGV_*`, `ILL_*`, or `FPE_*` spellings.
+/// For `SIGTRAP` the kernel reports its own x86 trap number in `si_code`;
+/// `SI_KERNEL` is the kernel's spelling for the faults it raises itself.
 mod si_code_names {
     // The spellings the intake reads and the spellings the tests drive the
     // ADR table with: both sides read these same numbers, so the two cannot
@@ -1763,9 +1766,17 @@ mod si_code_names {
     pub const SEGV_MAPERR: i32 = 1;
     #[cfg_attr(not(test), allow(dead_code))]
     pub const SEGV_ACCERR: i32 = 2;
-    /// The spelling the kernel gives a fault an INT1 break raised.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The kernel's own spelling for the faults it raises itself: `int
+    /// 1`'s INT1 trap arriving as `SIGSEGV`, and `int 3`'s INT3 trap
+    /// arriving as `SIGTRAP`.
     pub const SI_KERNEL: i32 = 0x80;
+    /// The kernel's own spelling for a breakpoint debug trap: the trap
+    /// number the 0xF1 ICEBP probe arrives as, the kernel reading it as a
+    /// hardware breakpoint (issue #31).
+    pub const TRAP_BRKPT: i32 = 1;
+    /// The kernel's own spelling for the hardware single-step: the step
+    /// bit armed in the guest's own flags (issue #31).
+    pub const TRAP_TRACE: i32 = 2;
     #[cfg_attr(not(test), allow(dead_code))]
     pub const ILL_ILLOPC: i32 = 1;
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1789,13 +1800,35 @@ mod si_code_names {
 /// code — and the record schema's synthesized code (issue #32) reserves the
 /// slot no host signal reaches.
 ///
-/// The INT1 lane — `SIGSEGV` arriving as `SI_KERNEL` — takes the
-/// access-violation code here; issue #31 will specialize it to
-/// `STATUS_SINGLE_STEP`.
+/// The INT1/ICEBP lanes (issue #31): `SIGTRAP` joins rine's fatal signals,
+/// so the breakpoint traps reach the dispatcher rather than default-killing
+/// the run.
+///
+/// The kernel spells each probe with its own trap: the `int 1` INT1 trap
+/// arrives as a `SIGSEGV` spelled `SI_KERNEL`, since no debug register can
+/// attribute it — the spelling issue #30 reserved for this lane. The 0xF1
+/// ICEBP probe and the hardware single-step arrive as `SIGTRAP` carrying
+/// the kernel's x86 trap number. The two Windows records travel the path
+/// every other intake answer follows.
 fn exception_code_for_signal(signal: i32, si_code: i32) -> Option<u32> {
     use rine_types::fault_record;
     match signal {
+        // The INT1 trap: the fault an INT1 break raises, which issue #30
+        // reserved, specialized to the single-step code it named then.
+        libc::SIGSEGV if si_code == si_code_names::SI_KERNEL => {
+            Some(fault_record::STATUS_SINGLE_STEP)
+        }
         libc::SIGSEGV => Some(fault_record::EXCEPTION_ACCESS_VIOLATION),
+        libc::SIGTRAP => Some(match si_code {
+            // The hardware single-step: TF armed in the guest's own flags.
+            si_code_names::TRAP_TRACE => fault_record::STATUS_SINGLE_STEP,
+            // The 0xF1 ICEBP debug trap and the kernel's own INT3
+            // spelling…
+            si_code_names::TRAP_BRKPT | si_code_names::SI_KERNEL => fault_record::STATUS_BREAKPOINT,
+            // …and traps the kernel sends with no trap number at all — a
+            // `kill()` trap, say — answer the breakpoint code.
+            _ => fault_record::STATUS_BREAKPOINT,
+        }),
         libc::SIGBUS => Some(if si_code == libc::BUS_ADRALN {
             fault_record::STATUS_DATATYPE_MISALIGNMENT
         } else {
@@ -1827,9 +1860,15 @@ fn exception_code_for_signal(signal: i32, si_code: i32) -> Option<u32> {
 }
 
 /// The fault address the record names: `si_addr` for a memory fault, 0 for
-/// the faults whose intake answers carry no address.
-fn fault_address_for_signal(signal: i32, si_addr: usize) -> u64 {
+/// the faults whose intake answers carry no address — the `SIGTRAP` lanes
+/// included, where the kernel hands along the probe's own instruction
+/// pointer, which names no guest store.
+fn fault_address_for_signal(signal: i32, si_code: i32, si_addr: usize) -> u64 {
     match signal {
+        // The SIGSEGV spelled SI_KERNEL answers the INT1 debug trap, not
+        // an access: whatever address the kernel hands along names no
+        // guest store, so the record stays at its null marker.
+        libc::SIGSEGV if si_code == si_code_names::SI_KERNEL => 0,
         libc::SIGSEGV | libc::SIGBUS => si_addr as u64,
         _ => 0,
     }
@@ -1939,7 +1978,7 @@ extern "C" fn top_level_fault_signal_handler(
     // The fault stage names the record; the disposition still reads the
     // search value the ADR fixes when no filter answers. A fault the intake
     // leaves unnamed (a host `abort()`) claims no record at all.
-    let fault_address = fault_address_for_signal(signal, si_addr);
+    let fault_address = fault_address_for_signal(signal, si_code, si_addr);
     let named = exception_code_for_signal(signal, si_code).map(|exception_code| {
         rine_types::fault_record::FaultRecord {
             exception_code,
@@ -3060,17 +3099,37 @@ mod tests {
     fn the_fault_intake_names_a_windows_exception_code_for_each_host_signal() {
         // ADR-0001's intake table. The exception codes are literals
         // straight from the ADR, and the `si_code` names the intake reads.
-        // SIGSEGV answers the access violation however the kernel spells
-        // it, the INT1 lane issue #31 will specialize aside.
-        for si_code in [
-            si_code_names::SEGV_MAPERR,
-            si_code_names::SEGV_ACCERR,
-            si_code_names::SI_KERNEL,
-        ] {
+        // SIGSEGV answers the access violation, except where it spells a
+        // fault the kernel raised itself below.
+        for si_code in [si_code_names::SEGV_MAPERR, si_code_names::SEGV_ACCERR] {
             assert_eq!(
                 exception_code_for_signal(libc::SIGSEGV, si_code),
                 Some(0xC000_0005),
                 "SIGSEGV si_code {si_code}"
+            );
+        }
+        // The INT1 lane (issue #31): the kernel spells the `int 1` debug
+        // trap a SIGSEGV arriving as SI_KERNEL, since no debug register
+        // can attribute it. The dispatcher names the single-step record
+        // for what once answered the access violation.
+        assert_eq!(
+            exception_code_for_signal(libc::SIGSEGV, si_code_names::SI_KERNEL),
+            Some(0x8000_0004)
+        );
+        // The SIGTRAP lanes (issue #31): SIGTRAP joins the fatal signals,
+        // and the hardware single-step names the single-step code…
+        assert_eq!(
+            exception_code_for_signal(libc::SIGTRAP, si_code_names::TRAP_TRACE),
+            Some(0x8000_0004)
+        );
+        // …while the 0xF1 ICEBP debug trap, the kernel's own INT3
+        // spelling, and traps sent with no trap number at all (a
+        // `kill()` trap, say) answer the breakpoint code.
+        for si_code in [si_code_names::TRAP_BRKPT, si_code_names::SI_KERNEL, 0] {
+            assert_eq!(
+                exception_code_for_signal(libc::SIGTRAP, si_code),
+                Some(0x8000_0003),
+                "SIGTRAP si_code {si_code}"
             );
         }
         // SIGBUS splits the misaligned access from the unmapped one.
@@ -3131,11 +3190,23 @@ mod tests {
 
     #[test]
     fn only_a_memory_fault_names_a_fault_address() {
-        assert_eq!(fault_address_for_signal(libc::SIGSEGV, 0xdead), 0xdead);
-        assert_eq!(fault_address_for_signal(libc::SIGBUS, 0xdead), 0xdead);
+        assert_eq!(
+            fault_address_for_signal(libc::SIGSEGV, si_code_names::SEGV_MAPERR, 0xdead),
+            0xdead
+        );
+        assert_eq!(fault_address_for_signal(libc::SIGBUS, 0, 0xdead), 0xdead);
         // The faults whose intake answers carry no address answer 0, the
         // schema's null marker for the run that cannot name one.
-        assert_eq!(fault_address_for_signal(libc::SIGILL, 0xdead), 0);
-        assert_eq!(fault_address_for_signal(libc::SIGFPE, 0xdead), 0);
+        assert_eq!(fault_address_for_signal(libc::SIGILL, 0, 0xdead), 0);
+        assert_eq!(fault_address_for_signal(libc::SIGFPE, 0, 0xdead), 0);
+        // The SIGTRAP lanes (issue #31): the kernel hands along the
+        // probe's own instruction pointer, which names no guest address.
+        assert_eq!(fault_address_for_signal(libc::SIGTRAP, 2, 0xdead), 0);
+        // The INT1 lane (issue #31): the SI_KERNEL-spelled SIGSEGV
+        // answers the debug trap, not an access, so its address stays 0.
+        assert_eq!(
+            fault_address_for_signal(libc::SIGSEGV, si_code_names::SI_KERNEL, 0xdead),
+            0
+        );
     }
 }

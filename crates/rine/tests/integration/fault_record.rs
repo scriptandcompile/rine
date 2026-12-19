@@ -204,3 +204,190 @@ fn a_filter_that_terminates_leaves_the_run_with_the_guests_own_code_through_the_
         "the record names the code the exit-code path named"
     );
 }
+
+#[test]
+fn the_int1_probe_answers_a_named_single_step_record() {
+    // Issue #31: the `int 1` INT1 probe arrives as a SIGSEGV the kernel
+    // spells SI_KERNEL, since no debug register can attribute it, and
+    // the dispatcher answers the single-step code where it once named
+    // the access violation. The exit-code stage ends the run clean with
+    // 128 + SIGSEGV as the exit code, the run never falling to a signal.
+    let capture = run_captured("fault_int1");
+    assert_eq!(
+        capture.exit_code,
+        Some(139),
+        "the INT1 lane exits clean with the SIGSEGV number\nstderr:\n{}",
+        capture.stderr_text
+    );
+    assert!(
+        capture.stdout_text.contains("int1_filter_called: ok"),
+        "the guest's filter ran for the probe: {}",
+        capture.stdout_text
+    );
+    assert!(
+        capture.stderr_text.is_empty(),
+        "a default run keeps rine's log lines off the wire:\n{}",
+        capture.stderr_text
+    );
+
+    let records = fault_events(&capture.events);
+    let [record] = records.as_slice() else {
+        panic!(
+            "exactly one fault record streams for one probe, got {:?}\nall events: {:?}",
+            records.len(),
+            capture.events.len()
+        );
+    };
+    assert_eq!(
+        record.exception_code, 0x8000_0004,
+        "STATUS_SINGLE_STEP names the INT1 lane"
+    );
+    assert_eq!(
+        record.fault_address, 0,
+        "the debug probe names no guest address"
+    );
+    assert_eq!(
+        record.disposition, 1,
+        "the filter's EXCEPTION_EXECUTE_HANDLER completes the record"
+    );
+}
+
+#[test]
+fn the_icebp_probe_answers_a_named_breakpoint_record() {
+    // Issue #31: the 0xF1 ICEBP probe reaches the dispatcher as the
+    // kernel's debug trap, trap number 1, where the run once died of a
+    // default SIGTRAP kill. The record names the breakpoint code, and
+    // the exit-code stage ends the run clean with 128 + SIGTRAP.
+    let capture = run_captured("fault_icebp");
+    assert_eq!(
+        capture.exit_code,
+        Some(133),
+        "the trap lane exits clean with the SIGTRAP number\nstderr:\n{}",
+        capture.stderr_text
+    );
+    assert!(
+        capture.stdout_text.contains("icebp_filter_called: ok"),
+        "the guest's filter ran for the probe: {}",
+        capture.stdout_text
+    );
+    assert!(
+        capture.stderr_text.is_empty(),
+        "a default run keeps rine's log lines off the wire:\n{}",
+        capture.stderr_text
+    );
+
+    let records = fault_events(&capture.events);
+    let [record] = records.as_slice() else {
+        panic!(
+            "exactly one fault record streams for one probe, got {:?}\nall events: {:?}",
+            records.len(),
+            capture.events.len()
+        );
+    };
+    assert_eq!(
+        record.exception_code, 0x8000_0003,
+        "STATUS_BREAKPOINT names the ICEBP lane"
+    );
+    assert_eq!(
+        record.fault_address, 0,
+        "the debug probe names no guest address"
+    );
+    assert_eq!(
+        record.disposition, 1,
+        "the filter's EXCEPTION_EXECUTE_HANDLER completes the record"
+    );
+}
+
+#[test]
+fn the_hardware_single_step_answers_a_named_single_step_record() {
+    // Issue #31: a TF step armed in the guest's own flags arrives as the
+    // kernel's single-step trap, trap number 2, where the run once died
+    // of a default SIGTRAP kill. The record names the single-step code,
+    // and the exit-code stage ends the run clean with 128 + SIGTRAP.
+    let capture = run_captured("fault_single_step");
+    assert_eq!(
+        capture.exit_code,
+        Some(133),
+        "the step lane exits clean with the SIGTRAP number\nstderr:\n{}",
+        capture.stderr_text
+    );
+    assert!(
+        capture
+            .stdout_text
+            .contains("single_step_filter_called: ok"),
+        "the guest's filter ran for the step: {}",
+        capture.stdout_text
+    );
+    assert!(
+        capture.stderr_text.is_empty(),
+        "a default run keeps rine's log lines off the wire:\n{}",
+        capture.stderr_text
+    );
+
+    let records = fault_events(&capture.events);
+    let [record] = records.as_slice() else {
+        panic!(
+            "exactly one fault record streams for one step trap, got {:?}\nall events: {:?}",
+            records.len(),
+            capture.events.len()
+        );
+    };
+    assert_eq!(
+        record.exception_code, 0x8000_0004,
+        "STATUS_SINGLE_STEP names the hardware single-step"
+    );
+    assert_eq!(
+        record.fault_address, 0,
+        "the step trap names no guest address"
+    );
+    assert_eq!(
+        record.disposition, 1,
+        "the filter's EXCEPTION_EXECUTE_HANDLER completes the record"
+    );
+}
+
+#[test]
+fn the_int3_probe_answers_a_named_breakpoint_record() {
+    // Issue #31: SIGTRAP joins rine's fatal signals, so the int3 trap
+    // reaches the dispatcher instead of default-killing the run, and the
+    // record names the breakpoint code. The exit-code stage answers
+    // 128 + SIGTRAP (133) as the run's clean exit code.
+    let capture = run_captured("fault_breakpoint");
+    assert_eq!(
+        capture.exit_code,
+        Some(133),
+        "the breakpoint lane exits clean with the SIGTRAP number\nstderr:\n{}",
+        capture.stderr_text
+    );
+    assert!(
+        capture.stdout_text.contains("breakpoint_filter_called: ok"),
+        "the guest's filter ran for the trap: {}",
+        capture.stdout_text
+    );
+    assert!(
+        capture.stderr_text.is_empty(),
+        "a default run keeps rine's log lines off the wire:\n{}",
+        capture.stderr_text
+    );
+
+    let records = fault_events(&capture.events);
+    let [record] = records.as_slice() else {
+        panic!(
+            "exactly one fault record streams for one trap, got {:?}\nall events: {:?}",
+            records.len(),
+            capture.events.len()
+        );
+    };
+    assert_eq!(
+        record.exception_code, 0x8000_0003,
+        "STATUS_BREAKPOINT names the SIGTRAP lane"
+    );
+    assert_eq!(
+        record.fault_address, 0,
+        "the breakpoint trap names no guest address"
+    );
+    assert_eq!(
+        record.disposition, 1,
+        "the filter's EXCEPTION_EXECUTE_HANDLER completes the record"
+    );
+}

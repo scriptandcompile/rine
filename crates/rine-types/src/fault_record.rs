@@ -24,6 +24,13 @@
 pub const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
 /// `STATUS_DATATYPE_MISALIGNMENT` — `SIGBUS` on a misaligned access.
 pub const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
+/// `STATUS_BREAKPOINT` — `SIGTRAP`: the INT3 breakpoint trap and the 0xF1
+/// ICEBP debug trap.
+pub const STATUS_BREAKPOINT: u32 = 0x8000_0003;
+/// `STATUS_SINGLE_STEP` — the debug faults no debug register attributes.
+/// The `int 1` INT1 trap arrives as a `SIGSEGV` spelled `SI_KERNEL`; the
+/// hardware single-step arrives as a `SIGTRAP` trap number 2.
+pub const STATUS_SINGLE_STEP: u32 = 0x8000_0004;
 /// `STATUS_ILLEGAL_INSTRUCTION` — `SIGILL` on an unknown opcode.
 pub const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
 /// `STATUS_PRIVILEGED_INSTRUCTION` — `SIGILL` on a privileged opcode.
