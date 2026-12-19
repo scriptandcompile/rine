@@ -113,10 +113,7 @@ impl WindowHostSession {
             }
             let _ = done_tx.send(());
         });
-        if done_rx
-            .recv_timeout(Duration::from_millis(500))
-            .is_err()
-        {
+        if done_rx.recv_timeout(Duration::from_millis(500)).is_err() {
             warn!("window host threads still running; exiting without them");
         }
     }

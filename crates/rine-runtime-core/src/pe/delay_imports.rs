@@ -83,12 +83,7 @@ pub fn delay_imports(
     let Some(directory) = directory else {
         return Ok(Vec::new());
     };
-    delay_imports_at(
-        image,
-        directory.virtual_address,
-        directory.size,
-        pe_format,
-    )
+    delay_imports_at(image, directory.virtual_address, directory.size, pe_format)
 }
 
 /// Walk the descriptor table the data directory names. The table ends with
@@ -141,8 +136,7 @@ pub fn delay_imports_at(
                 // hint is two bytes wide, so the name follows it two bytes
                 // later, its flag bits masked off the RVA.
                 let hint_name = entry & !(NAME_DEFINED | ORDINAL_FLAG);
-                let name =
-                    read_ascii(image, hint_name + 2).ok_or(DelayImportError::MissingName)?;
+                let name = read_ascii(image, hint_name + 2).ok_or(DelayImportError::MissingName)?;
                 thunks.push(DelayThunk::Name(name));
             }
             thunk_at += 4;
@@ -223,7 +217,11 @@ mod tests {
             TABLE_RVA + 64, // IAT: one 8-byte slot
         );
         table.extend([0u8; 28]); // terminator
-        table.extend([TABLE_RVA + 96u32, 0].into_iter().flat_map(u32::to_le_bytes));
+        table.extend(
+            [TABLE_RVA + 96u32, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes),
+        );
         table.extend([0u8; 8]); // the slot fills in at load time
         table.resize(80, 0);
         table.extend(b"delay.dll\0"); // name at 80
@@ -254,7 +252,11 @@ mod tests {
         ];
         let mut table: Vec<u8> = fields.into_iter().flat_map(u32::to_le_bytes).collect();
         table.extend([0u8; 28]); // terminator
-        table.extend([ORDINAL_FLAG | 61u32, 0].into_iter().flat_map(u32::to_le_bytes));
+        table.extend(
+            [ORDINAL_FLAG | 61u32, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes),
+        );
         table.extend([0u8; 4]); // the slot fills in at load time
         table.resize(72, 0);
         table.extend(b"kernel32.dll\0");

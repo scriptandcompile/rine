@@ -555,8 +555,9 @@ pub fn run(
     // itself and fills its IAT slots before entry, so the guest's first
     // call reads a function address, not a helper stub (issue #22). The
     // delay DLLs join the ordinary imports in the resolution summary.
-    let delay_report = resolver::resolve_delay_imports(&image, &parsed.pe, parsed.format, &registry)
-        .map_err(RunError::Resolver)?;
+    let delay_report =
+        resolver::resolve_delay_imports(&image, &parsed.pe, parsed.format, &registry)
+            .map_err(RunError::Resolver)?;
     let mut report = report;
     report.merge(delay_report);
 

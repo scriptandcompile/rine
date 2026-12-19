@@ -145,16 +145,13 @@ fn run_with_bounded_time(mut cmd: Command) -> Output {
 
 /// Takes the drained pipe bytes, killing the run's group once more if an
 /// orphan is still holding the pipe open on the far side.
-fn recv_drained(
-    rx: &std::sync::mpsc::Receiver<Vec<u8>>,
-    pgid: i32,
-    beat: Duration,
-) -> Vec<u8> {
+fn recv_drained(rx: &std::sync::mpsc::Receiver<Vec<u8>>, pgid: i32, beat: Duration) -> Vec<u8> {
     rx.recv_timeout(beat).unwrap_or_else(|_| {
         // ESRCH is fine: the group may already be gone, and the readers
         // see EOF the moment its last members die.
         unsafe { libc::kill(-pgid, libc::SIGKILL) };
-        rx.recv().expect("the readers should end once the group dies")
+        rx.recv()
+            .expect("the readers should end once the group dies")
     })
 }
 

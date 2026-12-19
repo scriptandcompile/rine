@@ -1,6 +1,4 @@
-use super::common::{
-    assert_run, fixture, run_rine, run_rine_with_env, unique_temp_dir,
-};
+use super::common::{assert_run, fixture, run_rine, run_rine_with_env, unique_temp_dir};
 
 #[test]
 fn delay_imports() {
@@ -72,8 +70,7 @@ fn delay_dlls_answer_their_pass_in_the_dev_event() {
     let receiver = std::thread::spawn({
         let socket = socket.clone();
         move || {
-            let receiver =
-                rine_channel::DevReceiver::bind(&socket).expect("dev socket connection");
+            let receiver = rine_channel::DevReceiver::bind(&socket).expect("dev socket connection");
             receiver
                 .into_stream()
                 .filter_map(|event| event.ok())
@@ -101,11 +98,12 @@ fn delay_dlls_answer_their_pass_in_the_dev_event() {
             _ => None,
         })
         .expect("an ImportsResolved event on the dev socket");
-    let marks_the_delay_pass = summaries.iter().any(|dll| {
-        dll.delay_load && dll.dll_name == "kernel32.dll" && dll.resolved == 2
-    }) && summaries
+    let marks_the_delay_pass = summaries
         .iter()
-        .any(|dll| dll.delay_load && dll.dll_name == "delay_lib.dll" && dll.unimplemented == 1);
+        .any(|dll| dll.delay_load && dll.dll_name == "kernel32.dll" && dll.resolved == 2)
+        && summaries
+            .iter()
+            .any(|dll| dll.delay_load && dll.dll_name == "delay_lib.dll" && dll.unimplemented == 1);
     let names_the_ordinary_kernel32 = summaries
         .iter()
         .any(|dll| !dll.delay_load && dll.dll_name.eq_ignore_ascii_case("kernel32.dll"));
@@ -118,35 +116,30 @@ fn delay_dlls_answer_their_pass_in_the_dev_event() {
     // summaries carry their function entries beside the counts, the delay
     // kernel32.dll rows arrive by name and by ordinal number, and the
     // ordinal belongs to no ordinary summary.
-    let lists_the_delay_functions = summaries
+    let lists_the_delay_functions = summaries.iter().any(|dll| {
+        dll.delay_load
+            && dll.dll_name == "kernel32.dll"
+            && dll.imports.iter().any(|entry| {
+                entry.name == "GetCurrentProcessId"
+                    && matches!(entry.kind, rine_channel::ImportResolutionKind::Implemented)
+            })
+            && dll.imports.iter().any(|entry| {
+                entry.name == "#61"
+                    && matches!(entry.kind, rine_channel::ImportResolutionKind::Implemented)
+            })
+    }) && summaries.iter().any(|dll| {
+        dll.delay_load
+            && dll.dll_name == "delay_lib.dll"
+            && dll.imports.iter().any(|entry| {
+                entry.name == "delay_answer"
+                    && matches!(
+                        entry.kind,
+                        rine_channel::ImportResolutionKind::Unimplemented
+                    )
+            })
+    }) && !summaries
         .iter()
-        .any(|dll| {
-            dll.delay_load
-                && dll.dll_name == "kernel32.dll"
-                && dll.imports.iter().any(|entry| {
-                    entry.name == "GetCurrentProcessId"
-                        && matches!(entry.kind, rine_channel::ImportResolutionKind::Implemented)
-                })
-                && dll.imports.iter().any(|entry| {
-                    entry.name == "#61"
-                        && matches!(entry.kind, rine_channel::ImportResolutionKind::Implemented)
-                })
-        })
-        && summaries.iter().any(|dll| {
-            dll.delay_load
-                && dll.dll_name == "delay_lib.dll"
-                && dll.imports.iter().any(|entry| {
-                    entry.name == "delay_answer"
-                        && matches!(
-                            entry.kind,
-                            rine_channel::ImportResolutionKind::Unimplemented
-                        )
-                })
-        })
-        && !summaries.iter().any(|dll| {
-            !dll.delay_load
-                && dll.imports.iter().any(|entry| entry.name == "#61")
-        });
+        .any(|dll| !dll.delay_load && dll.imports.iter().any(|entry| entry.name == "#61"));
     assert!(
         lists_the_delay_functions,
         "the dev event names each delay-loaded function, for the Imports tab:\n{summaries:?}"

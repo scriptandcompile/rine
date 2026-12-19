@@ -295,9 +295,7 @@ pub fn resolve_delay_imports(
         };
 
         for (index, thunk) in dll.thunks.iter().enumerate() {
-            let slot_rva = RelativeVirtualAddress::new(
-                dll.iat_rva + (index as u32) * entry_size,
-            );
+            let slot_rva = RelativeVirtualAddress::new(dll.iat_rva + (index as u32) * entry_size);
             if slot_rva.as_usize() + entry_size as usize > image_size {
                 return Err(ResolverError::IatOutOfBounds {
                     va: base.offset(slot_rva),
