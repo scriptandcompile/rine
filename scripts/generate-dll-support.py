@@ -131,6 +131,13 @@ def parse_attribute_exports(crate_src_dir: Path) -> tuple[list[tuple[str, str]],
     stub_names: set[str] = set()
     partial_names: set[str] = set()
 
+    # A `//` comment between an export's attributes (issue #21 put one
+    # between `#[rine_dlls::implemented]` and `#[rine_dlls::ordinal(61)]`
+    # on kernel32 GetCurrentProcessId) must not drop the export. Comments
+    # never carry a status or export name, so whole-line comments (plain
+    # and doc alike) are dropped from the source before scanning rather
+    # than threaded through the item pattern.
+    comment_line = re.compile(r'(?m)^[ \t]*//.*$')
     item_pattern = re.compile(
         r'((?:\s*#\[[^\]]+\]\s*)+)\s*pub\s+(?:unsafe\s+)?(?:extern\s+"[^"]+"\s+)?fn\s+([A-Za-z_]\w*)\b'
         r'|((?:\s*#\[[^\]]+\]\s*)+)\s*pub\s+static(?:\s+mut)?\s+([A-Za-z_]\w*)\b',
@@ -140,7 +147,7 @@ def parse_attribute_exports(crate_src_dir: Path) -> tuple[list[tuple[str, str]],
     export_name_pattern = re.compile(r'\bexport_name\s*=\s*"([^"]+)"')
 
     for file_path in crate_src_dir.rglob("*.rs"):
-        source = read_text(file_path)
+        source = comment_line.sub("", read_text(file_path))
         module_prefix = module_prefix_for_file(crate_src_dir, file_path)
 
         for match in item_pattern.finditer(source):
