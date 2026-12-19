@@ -338,6 +338,13 @@ fn main() -> ExitCode {
 fn run(exe_path: &Path, exe_args: &[String]) -> Result<i32, Run32Error> {
     let dev_bridge = DevBridge::init_from_env("rine32");
 
+    // Hand every DLL plugin the launcher's exit-code stage, so a plugin's
+    // own `TerminateProcess` leaves the run through the staged run record
+    // (issue #30). See `set_host_process_exit_hook`.
+    rine_dlls::dynamic_provider::set_host_process_exit_hook(
+        rine_common_kernel32::process::host_exit_code_stage,
+    );
+
     let resolved = resolve_exe_path(exe_path);
     ensure_pe32(&resolved)?;
     let app_config = rine_types::config::load_config(exe_path)?;

@@ -1,5 +1,7 @@
 //! Issue #29: faults reaching rine's dispatcher stream named records on
 //! the dev socket, and the crash lane that predates the record stays green.
+//! Issue #30: the chain ends through the TerminateProcess exit-code path,
+//! and a filter that terminates leaves the run with the guest's own code.
 
 use std::time::Duration;
 
@@ -148,5 +150,57 @@ fn the_illegal_instruction_answers_an_illegal_instruction_record() {
     assert_eq!(
         record.disposition, 1,
         "the filter's EXCEPTION_EXECUTE_HANDLER completes the record"
+    );
+}
+
+#[test]
+fn a_filter_that_terminates_leaves_the_run_with_the_guests_own_code_through_the_loader() {
+    // Issue #30: the fixture's filter calls TerminateProcess while the
+    // dispatcher's filter stage is in progress. The chain never reaches the
+    // dispatcher's own exit path, so 42 — not 128 + SIGSEGV — ends the
+    // run, and the terminate path writes the run record itself: the atexit
+    // seam a clean run leaves through never runs.
+    let record_path = unique_temp_dir("terminate-record").join("run.json");
+    let home = unique_temp_dir("terminate-home");
+    let output = run_rine_with_env(
+        &fixture("fault_filter_terminates"),
+        &[],
+        &[
+            ("RINE_RUN_RECORD", record_path.to_str().unwrap()),
+            ("HOME", home.to_str().unwrap()),
+        ],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "the run leaves with the guest's own code\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout_text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout_text.contains("filter_terminates: ok"),
+        "the filter ran before the exit path: {stdout_text}"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "the terminate lane keeps rine's log lines off the wire:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let written = std::fs::read_to_string(&record_path)
+        .unwrap_or_else(|error| panic!("{} must hold the record: {error}", record_path.display()));
+    let record: serde_json::Value = written.parse().expect("the record must be JSON");
+    assert_eq!(
+        record.get("schema").and_then(serde_json::Value::as_str),
+        Some("rine-run-record/v1")
+    );
+    assert_eq!(
+        record
+            .get("outcome")
+            .and_then(|outcome| outcome.get("exit_code"))
+            .and_then(serde_json::Value::as_i64),
+        Some(42),
+        "the record names the code the exit-code path named"
     );
 }

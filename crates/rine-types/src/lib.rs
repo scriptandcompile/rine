@@ -7,6 +7,7 @@ pub mod last_error;
 pub mod locale;
 pub mod memory;
 pub mod os;
+pub mod process_exit_hook;
 pub mod registry;
 #[cfg(feature = "run_record")]
 pub mod run_record;

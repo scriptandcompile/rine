@@ -391,6 +391,13 @@ pub fn run(
 ) -> Result<std::convert::Infallible, RunError> {
     info!(exe = %exe_path.display(), "loading PE");
 
+    // Hand every DLL plugin the launcher's exit-code stage, so a plugin's
+    // own `TerminateProcess` leaves the run through the staged run record
+    // (issue #30). See `set_host_process_exit_hook`.
+    rine_dlls::dynamic_provider::set_host_process_exit_hook(
+        rine_common_kernel32::process::host_exit_code_stage,
+    );
+
     // ── Dev channel setup ──────────────────────────────────────────
     #[cfg(not(feature = "dev"))]
     let _dev_channel: Option<()> = None;

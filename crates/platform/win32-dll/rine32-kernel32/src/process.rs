@@ -496,6 +496,40 @@ pub unsafe extern "stdcall" fn SetUnhandledExceptionFilter(
     common::process::set_unhandled_exception_filter(_filter)
 }
 
+/// TerminateProcess — ends the current process with the code the caller
+/// names.
+///
+/// This is the exit-code stage of the exception dispatch path (ADR-0001,
+/// issue #30): the guest's top-level filter drives it, and ends the run
+/// with the guest's own chosen code instead of the host-signal arithmetic
+/// the dispatcher names for an unfiltered fault.
+///
+/// # Arguments
+/// * `process` - Handle of the process to terminate. Null and the
+///   current-process pseudo-handle end this process.
+/// * `exit_code` - The code the process leaves with. The exit seam passes
+///   it whole to the harness: the run leaves like Windows terminating a
+///   process, not through the 8-bit wait status a shell sees for a crash.
+///
+/// # Safety
+/// `process` is a raw handle value: it must be a process handle or one of
+/// the well-known pseudo-handles.
+///
+/// # Returns
+/// `BOOL::TRUE` when the process ends: the current-process path never
+/// returns to the caller. `BOOL::FALSE` with the warning for any other
+/// process handle.
+///
+/// # Notes
+/// Missing implementation features:
+/// - Other processes are not terminated, and no last error is set for them.
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn TerminateProcess(process: HANDLE, exit_code: u32) -> BOOL {
+    common::process::terminate_process(process, exit_code)
+}
+
 /// Gets a pointer to the ANSI command-line string.
 ///
 /// # Safety

@@ -36,6 +36,23 @@ const HOST_DEV_HOOK_INSTALL: &[u8] = b"rine_install_host_dev_hook\0";
 
 static HOST_DEV_HOOK: std::sync::OnceLock<fn() -> HostDevHookPtr> = std::sync::OnceLock::new();
 
+/// The host's exit-code stage (see `rine_types::process_exit_hook`): the
+/// launcher publishes it once, and every provider loaded after that
+/// installs it into the plugin's own copy of that module, so a guest
+/// `TerminateProcess` served from plugin code ends the process through the
+/// launcher — where the staged run record is.
+pub fn set_host_process_exit_hook(hook: rine_types::process_exit_hook::ProcessExitHook) {
+    let slot = hook as *const () as usize;
+    HOST_PROCESS_EXIT_HOOK.store(slot, std::sync::atomic::Ordering::Release);
+}
+
+static HOST_PROCESS_EXIT_HOOK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The plugin export every loaded provider calls to install the host's
+/// exit-code stage.
+const PROCESS_EXIT_HOOK_INSTALL: &[u8] = b"rine_install_host_process_exit_hook\0";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum DynamicProviderArch {
@@ -327,6 +344,10 @@ impl LoadedDynamicProviderLibrary {
         if let Some(supplier) = HOST_DEV_HOOK.get() {
             unsafe { install_hook(&library, *supplier) };
         }
+        let exit_hook = HOST_PROCESS_EXIT_HOOK.load(std::sync::atomic::Ordering::Acquire);
+        if exit_hook != 0 {
+            unsafe { install_process_exit_hook(&library, exit_hook) };
+        }
         Ok(Self {
             resolved,
             _library: library,
@@ -355,6 +376,31 @@ unsafe fn install_hook(library: &Library, supplier: fn() -> HostDevHookPtr) {
         }
         Err(_) => {
             tracing::debug!("dev: provider carries no dev-hook install symbol");
+        }
+    }
+}
+
+/// Hand the plugin the host's exit-code stage. A provider whose plugin copy
+/// predates this export simply keeps terminating through its own statics,
+/// which is all a copy that never saw the launcher's staging can do.
+///
+/// # Safety
+///
+/// `hook` must be the `ProcessExitHook` value the host published per the
+/// contract of `rine_types::process_exit_hook::rine_install_host_process_exit_hook`.
+unsafe fn install_process_exit_hook(library: &Library, hook: usize) {
+    let installer: Result<Symbol<'_, unsafe extern "C" fn(_) -> i32>, _> =
+        unsafe { library.get(PROCESS_EXIT_HOOK_INSTALL) };
+    match installer {
+        Ok(installer) => {
+            if unsafe { installer(hook) } != 1 {
+                tracing::warn!(
+                    "exit: provider already had a host exit hook; its TerminateProcess will not reach the launcher's run record"
+                );
+            }
+        }
+        Err(_) => {
+            tracing::debug!("exit: provider carries no process-exit-hook install symbol");
         }
     }
 }

@@ -1651,6 +1651,74 @@ fn write_shared_unhandled_exception_filter(filter: usize) {
     }
 }
 
+/// The exit-code stage (ADR-0001): writes the staged run record, then ends
+/// the run through `libc::_exit`. Like Windows terminating a process, this
+/// skips the exit handlers (`atexit`) through which a clean run stamps its
+/// record, so that clean-record stamp never runs here.
+///
+/// A caller on the fault path runs on a signal stack, where another thread
+/// may hold the C library's stdio lock in `printf`. There the record write
+/// skips the stdout flush a normal exit seam would do, so it cannot block
+/// on that lock.
+fn terminate_self(exit_code: i32) -> ! {
+    // `top_level_fault_signal_handler` owns this claim: while it is set,
+    // this call runs from the fault path's signal stack (see above).
+    if FAULT_DISPATCHER_CLAIMED.load(Ordering::Acquire) != 0 {
+        rine_types::run_record::write_run_record_from_fault_handler(exit_code);
+    } else {
+        rine_types::run_record::write_run_record(exit_code);
+    }
+    unsafe { libc::_exit(exit_code) }
+}
+
+/// The launcher's exit-code stage as a plain C-ABI function pointer, for
+/// the launcher to publish to every DLL plugin's copy of this module (see
+/// `rine_types::process_exit_hook`). A `TerminateProcess` a guest calls
+/// into plugin code leaves the run through the copy that holds the staged
+/// run record and the dispatcher's claim on the fault path.
+pub extern "C" fn host_exit_code_stage(exit_code: i32) -> ! {
+    terminate_self(exit_code)
+}
+
+/// TerminateProcess — ends the process with the exit code the caller names.
+///
+/// The current-process handle (or null) drives the exit-code stage (issue
+/// #30): the staged run record is written, and the run leaves through
+/// `libc::_exit` with the caller's own code, not the host-signal arithmetic
+/// the dispatcher names for an unfiltered crash. A guest's filter that
+/// terminates this way leaves the run with the guest's chosen code.
+///
+/// # Arguments
+/// * `process_handle` - The process to end. The current-process pseudo-handle
+///   or null ends this process; any other handle names a process rine does
+///   not terminate today.
+/// * `exit_code` - The code the process leaves with. It reaches the
+///   harness exactly as given: the run leaves through `libc::_exit`, which
+///   like Windows terminating a process does not cut the code down to the
+///   8 bits a shell wait status would carry.
+///
+/// # Returns
+/// `BOOL::TRUE` only when the process ends: the current-process path never
+/// returns. `BOOL::FALSE` with the warning `NtTerminateProcess` answers
+/// today when another process is handed in.
+pub fn terminate_process(process_handle: HANDLE, exit_code: u32) -> BOOL {
+    if process_handle.is_null() || process_handle.is_invalid() {
+        // The copy a DLL plugin carries hands its process exit to the host
+        // copy: the staged run record and the dispatcher's claim on the
+        // fault path are the host's, never this module's second copy.
+        if let Some(host_stage) = rine_types::process_exit_hook::installed_process_exit_hook() {
+            unsafe { host_stage(exit_code as i32) };
+        }
+        terminate_self(exit_code as i32);
+    }
+
+    warn!(
+        handle = process_handle.as_raw(),
+        "TerminateProcess: terminating other processes not implemented"
+    );
+    BOOL::FALSE
+}
+
 /// Run a top-level execution boundary and invoke the installed unhandled
 /// exception filter when execution unwinds due to a panic.
 ///
@@ -1913,17 +1981,12 @@ extern "C" fn top_level_fault_signal_handler(
         rine_types::dev_notify!(on_fault_record(&record));
     }
 
-    // The guest leaves the fault the same way the crash lane left it before
-    // the fault record: through `libc::_exit`, which skips the atexit
-    // handlers that drop the run record for a clean run. The handler writes
-    // the run record before leaving, naming the exit code the process
-    // terminates with; the idempotence guard leaves a run that already wrote
-    // its record alone.
-    let exit_code = 128 + signal;
-    rine_types::run_record::write_run_record_from_fault_handler(exit_code);
-    unsafe {
-        libc::_exit(exit_code);
-    }
+    // The exit-code stage (ADR-0001): the same record-and-leave path the
+    // kernel32 `TerminateProcess` export drives, naming 128 + signal as
+    // the code the crash lane always left an unfiltered fault with. A
+    // filter that calls `TerminateProcess` itself already ended the run
+    // inside its own call, so this runs only when the filter returns.
+    terminate_self(128 + signal);
 }
 
 fn install_fault_signal_handlers() -> [libc::sigaction; FATAL_SIGNALS.len()] {
@@ -2273,6 +2336,14 @@ mod tests {
         LAST_EXCEPTION_PTR.store(exception_ptr, Ordering::SeqCst);
         FILTER_CALL_COUNT.fetch_add(1, Ordering::SeqCst);
         1
+    }
+
+    #[test]
+    fn terminate_process_answers_foreign_process_handles_as_ntdll_does_today() {
+        // The warning branch of ADR-0001: a handed-in handle naming some
+        // other process terminates nothing, and the caller gets FALSE with
+        // the warning `NtTerminateProcess` answers today.
+        assert_eq!(terminate_process(HANDLE::from_raw(0x1234), 7), BOOL::FALSE);
     }
 
     #[cfg(all(target_arch = "x86", target_pointer_width = "32"))]
