@@ -37,16 +37,16 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 
 ## Status matrix
 
-| # | Track | Area | Status | Blocked by | Next step |
-|---|-------|------|--------|-----------|-----------|
-| R3 | **Memory + exception fidelity as data** — `VirtualQuery`/`VirtualProtect` answering from `VIRTUAL_REGIONS` incl. host-allocated (non-module) regions and `PAGE_GUARD` reported without faulting; exact exception chain (SEH → `SetUnhandledExceptionFilter` → `TerminateProcess` exit-code path); privileged instructions (INT1/ICEBP) surfaced as named fault records, not crashes; replace `stub_function`'s `abort()` (`registry.rs:490`) with a configurable disposition (return-0 / raise / terminate-case) | `rine-common-kernel32`, `rine-runtime-core`, `rine-dlls` | ⬜ not started | R2 (lookup semantics) | design note on the exception dispatch path |
-| R4 | **API-call recording** — optional recording wrapper emitted by `generate_metadata_code()` around every registered export: name, scalar args, return value, and the `implemented`/`partial`/`stubbed` maturity tag; stream as a new `DevEvent::ApiCall` on the existing socket (`rine-channel`) and/or write `trace.json` beside the run | `rine-dll-build`, `rine-dlls`, `rine-types`, `rine-channel` | ⬜ not started | — | wrapper codegen prototype on one DLL |
-| R5 | **Hermetic runs + determinism knobs** — in-memory config/registry option (no `$HOME` writes; today state is keyed by the guest's absolute path, `config.rs:240-277`); scratch-root override; wire the dead `PathTranslator` (`crates/rine/src/subsys/filesystem.rs:51`) so `[filesystem.drives]` and non-ASCII host paths work; virtual clock + seeded RNG behind config; per-run hang budget at the exec seam; port the `golden-harness` branch's canonical-env knobs (`RINE_CANONICAL_OS_BUILD` etc.) onto main | `rine-types`, `rine-config`, `rine-common-*` (time/env) | ⬜ not started | R1 | rebase or cherry-pick `golden-harness` |
-| R6 | **Provider ABI as hook/mock framework** — extend the dynamic-provider ABI (`dynamic_provider.rs`) with **per-export override** and a typed **call-through spy** (wrap one export, keep the DLL's rest); wire `DllConfig { search_order, force_stub }` (`config.rs:181`, parsed but never read) so a DLL can be forced to stub mode from config; post-load IAT re-patch utility for tests that hook after bind | `rine-dlls`, `rine-runtime-core`, `rine-types` | ⬜ not started | R2 | ABI v2 sketch: override + call-through descriptors |
-| R7 | **Embedding API** — `crates/rine` gains `src/lib.rs`: a session builder (guest path, env allowlist, hermetic opts, dev-event callback, provenance out, exit code in); driver code is typed Rust, no stdin/stdout wire protocol needed; keep process-per-guest as the isolation boundary | `rine` (lib target) | ⬜ not started | R4, R5 | API sketch mirroring `run.rs:347-546` as a struct |
-| R8 | **State snapshots + queries** — generalize `rine-memory-snapshot-v1` into a query format over the dev socket / embedding API: handle table, virtual-region map, window/GDI registries, TEB/PEB; session-scoped enumeration of guest threads/child processes (so consumers stop sniffing `/proc`) | `rine-runtime-core`, `rine-types`, `rine-channel` | ⬜ not started | R4 | define the query schema; region-map dump first |
-| R9 | **Differential conformance runner** — port a slice of Wine's LGPL conformance tests (kernel32/user32 first); one runner executes the same cases under Wine **and** rine, diffs the captures, and files divergences as coverage bugs with the R4 trace attached; replaces the self-asserting C fixtures over time (`tests/fixtures` currently avoid APIs rine lacks) | `crates/rine/tests`, new `conformance/` harness | ⬜ not started | R2, R3, R4 | license check + port of `kernel32` thread tests |
-| R10 | **Per-session context** — move `HANDLE_TABLE`, `TLS_BITMAP`, `VIRTUAL_REGIONS`/`DEFAULT_HEAP`, window/GDI registries, version globals behind a session struct; enables multi-guest-per-process, replay from recorded events, and snapshot/restore | `rine-types`, `rine-common-*`, `rine-runtime-core` | ⬜ not started | R7, R8 | inventory of the singletons with owners (audit-only PR) |
+| # | Track | Area | Blocked by | Next step |
+|---|-------|------|-----------|-----------|
+| R3 | **Memory + exception fidelity as data** — regions, exceptions and dispositions become queryable data | `rine-common-kernel32`, `rine-runtime-core`, `rine-dlls` | R2 (lookup semantics) | design note on the exception dispatch path |
+| R4 | **API-call recording** — every registered export wrapped with a call log | `rine-dll-build`, `rine-dlls`, `rine-types`, `rine-channel` | — | wrapper codegen prototype on one DLL |
+| R5 | **Hermetic runs + determinism knobs** — no `$HOME` writes, virtual clock, seeded RNG | `rine-types`, `rine-config`, `rine-common-*` (time/env) | R1 | rebase or cherry-pick `golden-harness` |
+| R6 | **Provider ABI as hook/mock framework** — per-export overrides and call-through spies | `rine-dlls`, `rine-runtime-core`, `rine-types` | R2 | ABI v2 sketch: override + call-through descriptors |
+| R7 | **Embedding API** — a typed session builder for driving rine from Rust | `rine` (lib target) | R4, R5 | API sketch mirroring `run.rs:347-546` as a struct |
+| R8 | **State snapshots + queries** — handles, regions and registries become answers on the dev socket | `rine-runtime-core`, `rine-types`, `rine-channel` | R4 | define the query schema; region-map dump first |
+| R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | license check + port of `kernel32` thread tests |
+| R10 | **Per-session context** — the global registries move behind a session struct | `rine-types`, `rine-common-*`, `rine-runtime-core` | R7, R8 | inventory of the singletons with owners (audit-only PR) |
 
 ## Ordering rationale
 
@@ -69,6 +69,76 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 - **R9** makes conformance work self-steering: divergence diffs pick the next
   API targets, and each divergence carries its exact call + maturity tag.
 - **R10** is long-horizon; do the singleton audit early, the refactor late.
+
+## Track briefs
+
+The matrix names the tracks; the briefs carry their designs. Pick up a
+track by checking what the code answers today — status lives in the code
+and the issues, not in this file.
+
+### R3 — Memory + exception fidelity as data
+
+`VirtualQuery`/`VirtualProtect` answering from `VIRTUAL_REGIONS` incl.
+host-allocated (non-module) regions and `PAGE_GUARD` reported without
+faulting; exact exception chain (SEH → `SetUnhandledExceptionFilter` →
+`TerminateProcess` exit-code path); privileged instructions (INT1/ICEBP)
+surfaced as named fault records, not crashes; replace `stub_function`'s
+`abort()` (`registry.rs:490`) with a configurable disposition (return-0 /
+raise / terminate-case).
+
+### R4 — API-call recording
+
+Optional recording wrapper emitted by `generate_metadata_code()` around
+every registered export: name, scalar args, return value, and the
+`implemented`/`partial`/`stubbed` maturity tag; stream as a new
+`DevEvent::ApiCall` on the existing socket (`rine-channel`) and/or write
+`trace.json` beside the run.
+
+### R5 — Hermetic runs + determinism knobs
+
+In-memory config/registry option (no `$HOME` writes; today state is keyed
+by the guest's absolute path, `config.rs:240-277`); scratch-root override;
+wire the dead `PathTranslator`
+(`crates/rine/src/subsys/filesystem.rs:51`) so `[filesystem.drives]` and
+non-ASCII host paths work; virtual clock + seeded RNG behind config;
+per-run hang budget at the exec seam; port the `golden-harness` branch's
+canonical-env knobs (`RINE_CANONICAL_OS_BUILD` etc.) onto main.
+
+### R6 — Provider ABI as hook/mock framework
+
+Extend the dynamic-provider ABI (`dynamic_provider.rs`) with **per-export
+override** and a typed **call-through spy** (wrap one export, keep the
+DLL's rest); wire `DllConfig { search_order, force_stub }` (`config.rs:181`,
+parsed but never read) so a DLL can be forced to stub mode from config;
+post-load IAT re-patch utility for tests that hook after bind.
+
+### R7 — Embedding API
+
+`crates/rine` gains `src/lib.rs`: a session builder (guest path, env
+allowlist, hermetic opts, dev-event callback, provenance out, exit code
+in); driver code is typed Rust, no stdin/stdout wire protocol needed; keep
+process-per-guest as the isolation boundary.
+
+### R8 — State snapshots + queries
+
+Generalize `rine-memory-snapshot-v1` into a query format over the dev
+socket / embedding API: handle table, virtual-region map, window/GDI
+registries, TEB/PEB; session-scoped enumeration of guest threads/child
+processes (so consumers stop sniffing `/proc`).
+
+### R9 — Differential conformance runner
+
+Port a slice of Wine's LGPL conformance tests (kernel32/user32 first); one
+runner executes the same cases under Wine **and** rine, diffs the captures,
+and files divergences as coverage bugs with the R4 trace attached; replaces
+the self-asserting C fixtures over time (`tests/fixtures` currently avoid
+APIs rine lacks).
+
+### R10 — Per-session context
+
+Move `HANDLE_TABLE`, `TLS_BITMAP`, `VIRTUAL_REGIONS`/`DEFAULT_HEAP`,
+window/GDI registries, version globals behind a session struct; enables
+multi-guest-per-process, replay from recorded events, and snapshot/restore.
 
 ## Endgame — definition of done for the oracle objective
 
