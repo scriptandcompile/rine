@@ -113,6 +113,44 @@ fn delay_dlls_answer_their_pass_in_the_dev_event() {
         marks_the_delay_pass && names_the_ordinary_kernel32,
         "the dev event marks the delay DLLs, one summary per pass:\n{summaries:?}"
     );
+
+    // The Imports tab lists one row per function (imports-tab.js): the delay
+    // summaries carry their function entries beside the counts, the delay
+    // kernel32.dll rows arrive by name and by ordinal number, and the
+    // ordinal belongs to no ordinary summary.
+    let lists_the_delay_functions = summaries
+        .iter()
+        .any(|dll| {
+            dll.delay_load
+                && dll.dll_name == "kernel32.dll"
+                && dll.imports.iter().any(|entry| {
+                    entry.name == "GetCurrentProcessId"
+                        && matches!(entry.kind, rine_channel::ImportResolutionKind::Implemented)
+                })
+                && dll.imports.iter().any(|entry| {
+                    entry.name == "#61"
+                        && matches!(entry.kind, rine_channel::ImportResolutionKind::Implemented)
+                })
+        })
+        && summaries.iter().any(|dll| {
+            dll.delay_load
+                && dll.dll_name == "delay_lib.dll"
+                && dll.imports.iter().any(|entry| {
+                    entry.name == "delay_answer"
+                        && matches!(
+                            entry.kind,
+                            rine_channel::ImportResolutionKind::Unimplemented
+                        )
+                })
+        })
+        && !summaries.iter().any(|dll| {
+            !dll.delay_load
+                && dll.imports.iter().any(|entry| entry.name == "#61")
+        });
+    assert!(
+        lists_the_delay_functions,
+        "the dev event names each delay-loaded function, for the Imports tab:\n{summaries:?}"
+    );
 }
 
 #[test]
