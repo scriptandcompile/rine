@@ -1,5 +1,21 @@
 use super::*;
 
+/// `MEMORY_BASIC_INFORMATION` as the x86_64 guest lays it out: the pointers
+/// carry the region and allocation bases, and `region_size` follows
+/// `allocation_protect` at the pointer width's offset, so the record is 48
+/// bytes with the trailing pad the guest's own struct carries.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MemoryBasicInformation {
+    base_address: *mut u8,
+    allocation_base: *mut u8,
+    allocation_protect: u32,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    region_type: u32,
+}
+
 // ---------------------------------------------------------------------------
 // VirtualAlloc / VirtualFree
 // ---------------------------------------------------------------------------
@@ -133,40 +149,78 @@ pub unsafe extern "win64" fn VirtualProtect(
     unsafe { common::memory::virtual_protect(address, size, new_protect, old_protect) }
 }
 
-/// Query information about a range of pages in the virtual address space of the calling process.
+/// Reports information about a range of pages in the guest's virtual address
+/// space, answering the region record that covers the queried address.
 ///
 /// # Arguments
-/// * `_address` - A pointer to the base address of the region of pages to be queried.
-///   This can be any address in the process's virtual address space, and does not need to be the base address of an allocated region.
-/// * `_buffer` - A pointer to a buffer that receives information about the specified page range.
-///   The structure of this buffer is implementation-defined and may not match the MEMORY_BASIC_INFORMATION
-///   structure used by the Windows API.
-/// * `_length` - The size of the buffer in bytes.
-///   The function fails if this parameter is smaller than the size of the information returned by the function.
+/// * `address` - Any address in the process's virtual address space. It does
+///   not need to be the base address of an allocated region.
+/// * `buffer` - A pointer to the `MEMORY_BASIC_INFORMATION` that receives the
+///   answer for the region covering `address`.
+/// * `length` - The size of the buffer in bytes. The function fails if this
+///   parameter is smaller than the size of `MEMORY_BASIC_INFORMATION`.
 ///
 /// # Safety
-/// The caller is responsible for ensuring that the specified address range is valid and that the buffer is large
-/// enough to receive the information returned by the function.
-/// The caller must also ensure that the function is not called on memory that has already been freed or decommitted,
-/// as this may result in undefined behavior.
-/// Additionally, the caller must ensure that the buffer pointed to by `_buffer` is properly aligned for the information
-/// returned by the function, as misaligned access may result in undefined behavior.
-/// Finally, the caller must ensure that the function is not called concurrently from multiple threads with overlapping
-/// address ranges, as this may also result in undefined behavior.
+/// `buffer` must point to `length` writable bytes, at least
+/// `MEMORY_BASIC_INFORMATION`'s size. `address` may be any address in the
+/// process's virtual address space, allocated or not.
 ///
 /// # Returns
-/// The function returns the size of the information returned in bytes, or `-1` (usize::MAX) if the specified address is
-/// invalid or if the buffer is too small to receive the information.
-/// Extended error information should be (but currently cannot be) obtained by calling GetLastError.
-#[rine_dlls::stubbed]
+/// The size of `MEMORY_BASIC_INFORMATION` in bytes on success, or `0` when
+/// `buffer` is `NULL` or `length` names too little space, in which case
+/// `GetLastError` returns `ERROR_INVALID_PARAMETER`.
+///
+/// A range no region record covers answers state `MEM_FREE` with every other
+/// field zero, the way Windows answers an unreserved range. A region
+/// `VirtualAlloc` allocated answers `MEM_PRIVATE`, and the main image or a DLL
+/// the loader mapped answers `MEM_IMAGE`.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The `MEM_FREE` answer names no range: Windows answers the base address
+///   and the size of the free range the query lands in.
+/// - An image answers one record for the whole mapping, so the protection of
+///   its first page stands in for every page.
+/// - Guard pages are not region data yet, so a query inside one answers no
+///   guard page (issue #28).
+/// - A region mapped from a file answers no `MEM_MAPPED` type: the table holds
+///   only the regions the memory APIs allocated and the images it mapped.
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn VirtualQuery(
-    _address: *const u8,
-    _buffer: *mut u8,
-    _length: usize,
+    address: *const u8,
+    buffer: *mut u8,
+    length: usize,
 ) -> usize {
-    unsafe { common::memory::virtual_query(_address, _buffer, _length) }
+    if !common::memory::query_buffer_accepts(
+        buffer,
+        length,
+        std::mem::size_of::<MemoryBasicInformation>(),
+    ) {
+        return 0;
+    }
+
+    let record = common::memory::virtual_query(address as usize);
+
+    // The layout the x86_64 guest names `MEMORY_BASIC_INFORMATION`.
+    let answered = MemoryBasicInformation {
+        base_address: record.base as *mut u8,
+        allocation_base: record.allocation_base as *mut u8,
+        allocation_protect: record.allocation_protect,
+        region_size: record.size,
+        state: record.state,
+        protect: record.protect,
+        region_type: record.region_type,
+    };
+
+    // SAFETY: `buffer` names `length` writable bytes, which covers the record.
+    // The write needs no alignment: an unaligned store carries the bytes.
+    unsafe {
+        std::ptr::write_unaligned(buffer as *mut MemoryBasicInformation, answered);
+    }
+
+    std::mem::size_of::<MemoryBasicInformation>()
 }
 
 #[cfg(test)]
@@ -335,5 +389,68 @@ mod tests {
         };
         assert!(result.is_true());
         unsafe { VirtualFree(ptr, 0, common::memory::MEM_RELEASE) };
+    }
+
+    // -- VirtualQuery --------------------------------------------------
+
+    /// The `MEMORY_BASIC_INFORMATION` an x86_64 guest reads is 48 bytes, with
+    /// the 32-bit protection padded out to the pointer width.
+    #[test]
+    fn memory_basic_information_matches_the_guests_layout() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<MemoryBasicInformation>(), 48);
+        assert_eq!(offset_of!(MemoryBasicInformation, base_address), 0);
+        assert_eq!(offset_of!(MemoryBasicInformation, allocation_base), 8);
+        assert_eq!(offset_of!(MemoryBasicInformation, allocation_protect), 16);
+        assert_eq!(offset_of!(MemoryBasicInformation, region_size), 24);
+        assert_eq!(offset_of!(MemoryBasicInformation, state), 32);
+        assert_eq!(offset_of!(MemoryBasicInformation, protect), 36);
+        assert_eq!(offset_of!(MemoryBasicInformation, region_type), 40);
+    }
+
+    #[test]
+    fn virtual_query_answers_an_allocated_region_across_the_abi() {
+        let region = unsafe {
+            VirtualAlloc(
+                std::ptr::null_mut(),
+                4096,
+                common::memory::MEM_COMMIT | common::memory::MEM_RESERVE,
+                common::memory::PAGE_READWRITE,
+            )
+        };
+        assert!(!region.is_null());
+
+        let mut answered = MemoryBasicInformation::default();
+        let written = unsafe {
+            VirtualQuery(
+                region,
+                &raw mut answered as *mut u8,
+                core::mem::size_of::<MemoryBasicInformation>(),
+            )
+        };
+        assert_eq!(written, core::mem::size_of::<MemoryBasicInformation>());
+        assert_eq!(answered.base_address, region);
+        assert_eq!(answered.allocation_base, region);
+        assert!(answered.region_size >= 4096);
+        assert_eq!(
+            answered.state,
+            common::memory::MEM_COMMIT | common::memory::MEM_RESERVE
+        );
+        assert_eq!(answered.region_type, common::memory::MEM_PRIVATE);
+        assert_eq!(answered.allocation_protect, common::memory::PAGE_READWRITE);
+        assert_eq!(answered.protect, common::memory::PAGE_READWRITE);
+
+        // A buffer too small answers 0, and the guest's `GetLastError` names
+        // `ERROR_INVALID_PARAMETER`.
+        let written = unsafe {
+            VirtualQuery(
+                region,
+                &raw mut answered as *mut u8,
+                core::mem::size_of::<MemoryBasicInformation>() - 1,
+            )
+        };
+        assert_eq!(written, 0);
+
+        unsafe { VirtualFree(region, 0, common::memory::MEM_RELEASE) };
     }
 }

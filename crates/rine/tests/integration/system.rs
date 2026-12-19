@@ -57,6 +57,18 @@ fn heap_memory() {
 }
 
 #[test]
+fn virtual_query() {
+    assert_run(
+        "virtual_query",
+        0,
+        "allocated_region: ok\n\
+         free_range: ok\n\
+         image_region: ok\n\
+         loaded_image_region: ok",
+    );
+}
+
+#[test]
 fn registry_ops() {
     assert_run(
         "registry_ops",

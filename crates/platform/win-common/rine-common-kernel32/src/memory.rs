@@ -1,6 +1,6 @@
 use std::alloc::Layout;
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{LazyLock, Mutex, Once};
 
 use rine_types::errors::BOOL;
 use rine_types::handles::{HANDLE, HGLOBAL, HLOCAL, HandleEntry, HeapState, handle_table};
@@ -10,6 +10,13 @@ pub const HEAP_ZERO_MEMORY: u32 = 0x00000008;
 pub const MEM_COMMIT: u32 = 0x00001000;
 pub const MEM_RESERVE: u32 = 0x00002000;
 pub const MEM_RELEASE: u32 = 0x00008000;
+/// The state a range no region record covers answers.
+pub const MEM_FREE: u32 = 0x00010000;
+/// The state and the type of a region an image mapping backs: the main image,
+/// or a DLL the module table mapped. One value covers both, as on Windows.
+pub const MEM_IMAGE: u32 = 0x01000000;
+/// The type of a region the memory APIs allocated for the guest.
+pub const MEM_PRIVATE: u32 = 0x00020000;
 
 pub const PAGE_NOACCESS: u32 = 0x01;
 pub const PAGE_READONLY: u32 = 0x02;
@@ -17,6 +24,8 @@ pub const PAGE_READWRITE: u32 = 0x04;
 pub const PAGE_EXECUTE: u32 = 0x10;
 pub const PAGE_EXECUTE_READ: u32 = 0x20;
 pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+/// The protection Windows reports for the copy-backed pages of a mapped image.
+pub const PAGE_WRITECOPY: u32 = 0x00000008;
 
 #[allow(dead_code)]
 const HEAP_GENERATE_EXCEPTIONS: u32 = 0x00000004;
@@ -54,11 +63,124 @@ pub const LMEM_NOCOMPACT: u32 = 0x00000080;
 /// but this behavior is not implemented in modern Windows versions.
 pub const LMEM_NODISCARD: u32 = 0x00000020;
 
-/// VirtualAlloc region tracking
-/// This is used to track memory regions allocated by VirtualAlloc so that VirtualFree can unmap them.
-/// It maps the base address of each allocated region to its size.
-pub static VIRTUAL_REGIONS: LazyLock<Mutex<HashMap<usize, usize>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// One region of the address space, as `VirtualQuery` answers it.
+///
+/// The record names where the region was allocated (`allocation_base`), where
+/// it reaches from (`base`), how far it goes (`size`), the protection it was
+/// allocated with and has now, its state (`MEM_COMMIT` and `MEM_RESERVE` bits,
+/// or `MEM_FREE`), and its type (`MEM_PRIVATE` or `MEM_IMAGE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryRegionRecord {
+    /// Where the region reaches from.
+    pub base: usize,
+    /// Where the region was allocated.
+    pub allocation_base: usize,
+    /// How far the region goes, in bytes.
+    pub size: usize,
+    /// The protection the region was allocated with.
+    pub allocation_protect: u32,
+    /// The protection the region answers today.
+    pub protect: u32,
+    /// `MEM_COMMIT` and `MEM_RESERVE` bits for a live region, `MEM_FREE` for a free answer.
+    pub state: u32,
+    /// `MEM_PRIVATE` or `MEM_IMAGE`.
+    pub region_type: u32,
+}
+
+impl MemoryRegionRecord {
+    /// A region the memory APIs allocated. The record's base and size name the
+    /// host mapping `VirtualFree` unmaps.
+    fn allocated(address: usize, size: usize, allocation_protect: u32, state: u32) -> Self {
+        Self {
+            base: address,
+            allocation_base: address,
+            size,
+            allocation_protect,
+            protect: allocation_protect,
+            state,
+            region_type: MEM_PRIVATE,
+        }
+    }
+
+    /// A region the loader mapped an image into. Windows reports one protection
+    /// for the whole image, the copy-backed page protection.
+    fn image(base: usize, size: usize) -> Self {
+        Self {
+            base,
+            allocation_base: base,
+            size,
+            allocation_protect: PAGE_WRITECOPY,
+            protect: PAGE_WRITECOPY,
+            state: MEM_IMAGE,
+            region_type: MEM_IMAGE,
+        }
+    }
+
+    /// The answer for a range no record covers, as Windows answers it: state
+    /// `MEM_FREE`, every other field zero.
+    fn free() -> Self {
+        Self {
+            base: 0,
+            allocation_base: 0,
+            size: 0,
+            allocation_protect: 0,
+            protect: 0,
+            state: MEM_FREE,
+            region_type: 0,
+        }
+    }
+
+    /// Whether `address` falls inside the region.
+    fn covers(&self, address: usize) -> bool {
+        self.size != 0 && address >= self.base && address < self.base + self.size
+    }
+}
+
+/// The region table: every region rine's memory APIs and the loader know about.
+///
+/// `VirtualQuery` answers a record from this table; `VirtualProtect` reads it,
+/// and keeps the same record once issue #28 reports a prior protection from it.
+/// Its owner: the memory APIs in this module, which `VirtualAlloc` inserts a record
+/// for and `VirtualFree` drops it; the loader, whose `LoadLibrary` and
+/// `FreeLibrary` in `process` insert and drop the images it maps; and the
+/// launcher, whose published environment names the main image. Process-wide
+/// until roadmap R10 moves it behind a session.
+///
+/// Keyed by base address so a query walks the range ending at or before the
+/// queried address.
+pub static VIRTUAL_REGIONS: LazyLock<Mutex<BTreeMap<usize, MemoryRegionRecord>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// The main image's record enters the table once, from the base and size the
+/// launcher publishes. The kernel32 image's plugin copy never sees the
+/// launcher's mapping, so the environment is the channel (see `main_image_base`).
+static MAIN_IMAGE_REGION: Once = Once::new();
+
+/// Records an image region the loader mapped, so a query inside it answers an
+/// image region rather than a free range.
+pub fn map_image_region(base: usize, size: usize) {
+    if base == 0 || size == 0 {
+        return;
+    }
+    VIRTUAL_REGIONS
+        .lock()
+        .unwrap()
+        .insert(base, MemoryRegionRecord::image(base, size));
+}
+
+/// Drops the image region a `FreeLibrary` unmapped.
+pub fn unmap_image_region(base: usize) {
+    VIRTUAL_REGIONS.lock().unwrap().remove(&base);
+}
+
+/// Puts the main image's region in the table, once, reading the launcher's
+/// published base and size.
+fn seed_main_image_region() {
+    MAIN_IMAGE_REGION.call_once(|| {
+        let (base, size) = crate::process::main_image_region();
+        map_image_region(base, size);
+    });
+}
 
 /// The default process heap, used by HeapAlloc with a null heap handle.
 /// This is lazily initialized on first use.
@@ -441,11 +563,16 @@ pub unsafe fn virtual_alloc(
 
     let ptr = result as *mut u8;
 
-    // Track the region so VirtualFree can unmap it.
-    VIRTUAL_REGIONS
-        .lock()
-        .unwrap()
-        .insert(ptr as usize, alloc_size);
+    // Track the region so VirtualFree can unmap it and VirtualQuery can answer it.
+    VIRTUAL_REGIONS.lock().unwrap().insert(
+        ptr as usize,
+        MemoryRegionRecord::allocated(
+            ptr as usize,
+            alloc_size,
+            protect,
+            alloc_type & (MEM_COMMIT | MEM_RESERVE),
+        ),
+    );
 
     rine_types::dev_notify!(on_memory_allocated(
         ptr as u64,
@@ -498,9 +625,19 @@ pub unsafe fn virtual_free(address: *mut u8, _size: usize, free_type: u32) -> BO
     // MEM_RELEASE: release the entire region (size must be 0 on Windows,
     // but we're lenient).
     if free_type & MEM_RELEASE != 0 {
-        let region_size = match VIRTUAL_REGIONS.lock().unwrap().remove(&(address as usize)) {
-            Some(s) => s,
-            None => return BOOL::FALSE,
+        // Only a record the memory APIs made leaves the table here: an image
+        // region the loader mapped leaves it through `FreeLibrary`.
+        let region_size = {
+            let mut table = VIRTUAL_REGIONS.lock().unwrap();
+            let Some(record) = table.get(&(address as usize)) else {
+                return BOOL::FALSE;
+            };
+            if record.region_type != MEM_PRIVATE {
+                return BOOL::FALSE;
+            }
+            let size = record.size;
+            table.remove(&(address as usize));
+            size
         };
 
         let result = unsafe { libc::munmap(address.cast(), region_size) };
@@ -523,33 +660,57 @@ pub unsafe fn virtual_free(address: *mut u8, _size: usize, free_type: u32) -> BO
     BOOL::TRUE
 }
 
-/// Query information about a range of pages in the virtual address space of the calling process.
+/// Whether the guest's buffer can hold a `MEMORY_BASIC_INFORMATION` of
+/// `record_size` bytes. Both bitness crates share the failure convention: a
+/// null buffer or one that names less space than the record needs fails the
+/// query with `ERROR_INVALID_PARAMETER`.
+pub fn query_buffer_accepts(buffer: *const u8, length: usize, record_size: usize) -> bool {
+    if buffer.is_null() || length < record_size {
+        crate::process::set_last_error(rine_types::errors::ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    true
+}
+
+/// Query information about a range of pages in the virtual address space of
+/// the calling process, and answer with the region record that covers it.
+///
+/// The record carries where the region was allocated, where it reaches from,
+/// its size, the protection it was allocated with and has now, its state
+/// (`MEM_COMMIT`/`MEM_RESERVE` bits), and its type (`MEM_PRIVATE` or
+/// `MEM_IMAGE`). The main image and every DLL the module table mapped enter
+/// the same table as the regions `VirtualAlloc` allocated.
 ///
 /// # Arguments
-/// * `_address` - A pointer to the base address of the region of pages to be queried.
-///   This can be any address in the process's virtual address space, and does not need to be the base address of an allocated region.
-/// * `_buffer` - A pointer to a buffer that receives information about the specified page range.
-///   The structure of this buffer is implementation-defined and may not match the MEMORY_BASIC_INFORMATION
-///   structure used by the Windows API.
-/// * `_length` - The size of the buffer in bytes.
-///   The function fails if this parameter is smaller than the size of the information returned by the function.
-///
-/// # Safety
-/// The caller is responsible for ensuring that the specified address range is valid and that the buffer is large
-/// enough to receive the information returned by the function.
-/// The caller must also ensure that the function is not called on memory that has already been freed or decommitted,
-/// as this may result in undefined behavior.
-/// Additionally, the caller must ensure that the buffer pointed to by `_buffer` is properly aligned for the information
-/// returned by the function, as misaligned access may result in undefined behavior.
-/// Finally, the caller must ensure that the function is not called concurrently from multiple threads with overlapping
-/// address ranges, as this may also result in undefined behavior.
+/// * `address` - Any address in the process's virtual address space. It does
+///   not need to be the base of an allocated region.
 ///
 /// # Returns
-/// The function returns the size of the information returned in bytes, or `-1` (usize::MAX) if the specified address is
-/// invalid or if the buffer is too small to receive the information.
-/// Extended error information should be (but currently cannot be) obtained by calling GetLastError.
-pub unsafe fn virtual_query(_address: *const u8, _buffer: *mut u8, _length: usize) -> usize {
-    0
+/// The record covering `address`. A range no record covers answers a
+/// `MEM_FREE` record whose every other field is zero.
+///
+/// # Note
+/// Missing implementation features:
+/// * The `MEM_FREE` answer names no range: Windows answers the base and size
+///   of the free range the query lands in.
+/// * An image answers one record for the whole mapping, so the protection its
+///   first page carries stands in for every page.
+/// * A region reserved without being committed still reaches the host as
+///   committed pages, so the answer names the state the guest asked for, not
+///   a host reservation.
+/// * No record carries the `MEM_MAPPED` type a file mapping Windows reports:
+///   the table holds only what the memory APIs allocated and what the loader
+///   mapped an image into.
+pub fn virtual_query(address: usize) -> MemoryRegionRecord {
+    seed_main_image_region();
+    let record = VIRTUAL_REGIONS
+        .lock()
+        .unwrap()
+        .range(..=address)
+        .next_back()
+        .filter(|(_, record)| record.covers(address))
+        .map(|(_, record)| record.clone());
+    record.unwrap_or_else(MemoryRegionRecord::free)
 }
 
 /// Change the protection on a region of committed pages in the virtual address space of the calling process.
@@ -902,6 +1063,10 @@ pub unsafe fn global_realloc(_hmem: HGLOBAL, _new_size: usize, _flags: u32) -> H
 mod tests {
     use super::*;
 
+    /// The region table is a process-wide static, so the region tests take it
+    /// one at a time.
+    static REGION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn protect_translation() {
         assert_eq!(win_protect_to_linux(PAGE_NOACCESS), libc::PROT_NONE);
@@ -924,5 +1089,83 @@ mod tests {
             win_protect_to_linux(0xFF),
             libc::PROT_READ | libc::PROT_WRITE
         );
+    }
+
+    #[test]
+    fn query_answers_an_allocated_region_and_its_own_range() {
+        let _guard = REGION_TEST_LOCK.lock().unwrap();
+        let ptr = unsafe {
+            virtual_alloc(
+                std::ptr::null_mut(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!ptr.is_null());
+
+        let record = virtual_query(ptr as usize);
+        assert_eq!(record.base, ptr as usize);
+        assert_eq!(record.allocation_base, ptr as usize);
+        assert!(record.size >= 4096);
+        assert_eq!(record.state, MEM_COMMIT | MEM_RESERVE);
+        assert_eq!(record.region_type, MEM_PRIVATE);
+        assert_eq!(record.allocation_protect, PAGE_READWRITE);
+        assert_eq!(record.protect, PAGE_READWRITE);
+
+        // The record owns the range from its base to its end.
+        assert!(record.covers(record.base));
+        assert!(record.covers(record.base + record.size - 1));
+        assert!(!record.covers(record.base + record.size));
+
+        assert_eq!(
+            unsafe { virtual_free(ptr, 0, MEM_RELEASE) },
+            BOOL::TRUE,
+            "the record for an allocation the guest made should answer"
+        );
+        // A free range keeps no record for it.
+        assert_eq!(virtual_query(ptr as usize).state, MEM_FREE);
+    }
+
+    #[test]
+    fn query_answers_a_range_no_record_covers_with_zeroed_fields() {
+        let _guard = REGION_TEST_LOCK.lock().unwrap();
+        // The test's own stack belongs to no region record, so the query
+        // answers the free answer Windows gives an unreserved range.
+        let stack = &0u8 as *const u8 as usize;
+        let record = virtual_query(stack);
+        assert_eq!(record.state, MEM_FREE);
+        assert_eq!(
+            (record.base, record.allocation_base, record.size),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            (
+                record.allocation_protect,
+                record.protect,
+                record.region_type
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn query_answers_a_mapped_image_region_not_free() {
+        let _guard = REGION_TEST_LOCK.lock().unwrap();
+        // A stand-in for a DLL the loader mapped: the module table's records
+        // enter the table through `map_image_region`.
+        const IMAGE_BASE: usize = 0x6_8000;
+        map_image_region(IMAGE_BASE, 0x2000);
+
+        let record = virtual_query(IMAGE_BASE + 0x1_000);
+        assert_eq!(record.base, IMAGE_BASE);
+        assert_eq!(record.allocation_base, IMAGE_BASE);
+        assert_eq!(record.size, 0x2000);
+        assert_eq!(record.state, MEM_IMAGE);
+        assert_eq!(record.region_type, MEM_IMAGE);
+        assert_eq!(record.allocation_protect, PAGE_WRITECOPY);
+
+        unmap_image_region(IMAGE_BASE);
+        assert_eq!(virtual_query(IMAGE_BASE + 0x1_000).state, MEM_FREE);
     }
 }

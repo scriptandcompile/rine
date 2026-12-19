@@ -848,6 +848,10 @@ unsafe fn load_module(
         image: Some(image),
     });
 
+    // The image enters the region table beside the module record, so a
+    // `VirtualQuery` inside it answers an image region (issue #27).
+    crate::memory::map_image_region(base, size);
+
     debug!(
         api = "LoadLibraryExW",
         path = %path.display(),
@@ -1449,6 +1453,10 @@ pub unsafe fn free_library(module: usize, abi: &LoaderAbi) -> BOOL {
     let record = table.remove(index);
     drop(table);
 
+    // The image's region record leaves the table with the module record, so
+    // `VirtualQuery` past the unmapped image answers a free range (issue #27).
+    crate::memory::unmap_image_region(record.base);
+
     if record.plugin_backed {
         // The reverse export index may still map this module's registered
         // export addresses to its dropped handle: forget the name so the
@@ -1867,6 +1875,14 @@ fn main_image_base() -> usize {
                 0
             })
     })
+}
+
+/// The main image's mapped range: its guest-visible base and its size, both
+/// zero when the launcher published neither. The region table reads this to
+/// seed the image's record, so a probe inside the image answers an image
+/// region.
+pub fn main_image_region() -> (usize, usize) {
+    (main_image_base(), main_image_size())
 }
 
 /// The main image's mapped size in bytes, read once from the environment

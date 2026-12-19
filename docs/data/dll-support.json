@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-19T06:19:55.665684+00:00",
+  "generatedAt": "2026-12-19T07:21:39.160042+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -1814,12 +1814,12 @@
         {
           "name": "VirtualQuery",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "memory::virtual_memory::VirtualQuery",
             "source": "kernel32 - memory/virtual_memory.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "memory::VirtualQuery",
             "source": "kernel32 - memory.rs"
           }
@@ -4117,14 +4117,14 @@
     "functions": 312,
     "x64": {
       "implemented": 109,
-      "partial": 173,
-      "stubbed": 30,
+      "partial": 174,
+      "stubbed": 29,
       "unimplemented": 0
     },
     "x86": {
       "implemented": 109,
-      "partial": 173,
-      "stubbed": 30,
+      "partial": 174,
+      "stubbed": 29,
       "unimplemented": 0
     }
   }
