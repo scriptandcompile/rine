@@ -615,7 +615,7 @@ mod tests {
         unsafe extern "C" fn indexed_ordinal() {}
 
         let reg = DllRegistry::from_plugins(&[]);
-        assert_eq!(reg.export_addresses("indexed.dll"), Vec::new());
+        assert!(reg.export_addresses("indexed.dll").is_empty());
 
         struct IndexedPlugin;
         impl DllPlugin for IndexedPlugin {

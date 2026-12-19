@@ -79,6 +79,32 @@ pub fn set_dev_hook(hook: Box<dyn DevHook>) -> Result<(), Box<dyn DevHook>> {
     DEV_HOOK.set(hook)
 }
 
+/// Install a host-provided dev hook inside this module's copy of the hook
+/// slot.  A dynamic provider (a plugin DLL) dlopens this symbol right after
+/// its handshake, and the host hands it the very [`DevHook`] its own bridge
+/// installed: the `dyn` fat pointer travels with the host's vtable, so every
+/// `dev_notify!` in the plugin's code reaches the host's channel.
+///
+/// # Safety
+///
+/// `hook` must be a `&dyn DevHook` the host keeps alive for the process's
+/// lifetime (the bridge outlives every provider that receives it).
+///
+/// The fat pointer is the point: it crosses the plugin seam carrying the
+/// host's vtable, so this is deliberately not a C-shape pointer.
+#[allow(improper_ctypes_definitions)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rine_install_host_dev_hook(hook: *mut dyn DevHook) -> std::ffi::c_int {
+    if hook.is_null() {
+        return 0;
+    }
+    let boxed = unsafe { Box::from_raw(hook) };
+    DEV_HOOK.set(boxed).is_ok() as std::ffi::c_int
+}
+
+/// The export name a host looks up to reach [`rine_install_host_dev_hook`].
+pub const RINE_HOST_DEV_HOOK_EXPORT: &[u8] = b"rine_install_host_dev_hook\0";
+
 /// Get a reference to the installed dev hook, if any.
 #[inline]
 pub fn dev_hook() -> Option<&'static dyn DevHook> {

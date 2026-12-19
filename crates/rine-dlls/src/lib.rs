@@ -4,7 +4,7 @@
 //! `rine-msvcrt`) and implements the [`DllPlugin`] trait. The [`DllRegistry`]
 //! collects plugins and provides import resolution at load time.
 
-mod dynamic_provider;
+pub mod dynamic_provider;
 mod registry;
 
 pub use dynamic_provider::{

@@ -482,7 +482,14 @@ fn run(exe_path: &Path, exe_args: &[String]) -> Result<i32, Run32Error> {
         entry::execute(&image, &parsed)
     })?;
     rine_types::dev_notify!(on_thread_exited(main_tid, exit_code as u32));
-    dev_emit!(dev_bridge, DevEvent::ProcessExited { exit_code });
+    // ProcessExited + channel close live here for guests that return from
+    // their entry point.  The exit()-style guest is covered by the
+    // `on_process_exiting` hook, which reaches this bridge through the
+    // provider hook install.
+    if let Some(bridge) = &dev_bridge {
+        dev_emit!(Some(bridge), DevEvent::ProcessExited { exit_code });
+        bridge.shutdown();
+    }
     Ok(exit_code)
 }
 

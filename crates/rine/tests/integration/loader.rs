@@ -147,6 +147,91 @@ fn delay_dlls_answer_their_pass_in_the_dev_event() {
 }
 
 #[test]
+fn guest_exits_answer_in_the_dev_exit_events() {
+    // The Threads tab pins the main thread row shut through the dev exit
+    // events: the synthetic ThreadCreated row closes with a ThreadExited
+    // carrying the guest's own code, and the run ends with one
+    // ProcessExited carrying that same code — never the dashboard's
+    // placeholder for a connection that died mid-run.
+    let socket_dir = unique_temp_dir("exit-dev-events");
+    let socket = socket_dir.join("dev.sock");
+    let receiver = std::thread::spawn({
+        let socket = socket.clone();
+        move || {
+            let receiver = rine_channel::DevReceiver::bind(&socket).expect("dev socket connection");
+            receiver
+                .into_stream()
+                .filter_map(|event| event.ok())
+                .collect::<Vec<_>>()
+        }
+    });
+    while !socket.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let output = run_rine_with_env(
+        &fixture("exit_three"),
+        &[],
+        &[("RINE_DEV_SOCKET", socket.to_str().unwrap())],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "the guest still exits with its own code"
+    );
+    let events = receiver.join().expect("the dev socket reader");
+
+    let main_thread = events
+        .iter()
+        .find_map(|event| match event {
+            rine_channel::DevEvent::ThreadCreated {
+                handle: -2,
+                thread_id,
+                ..
+            } => Some(*thread_id),
+            _ => None,
+        })
+        .expect("a synthetic main-thread row on the dev socket");
+    let thread_exits: Vec<u32> = events
+        .iter()
+        .filter_map(|event| match event {
+            rine_channel::DevEvent::ThreadExited {
+                thread_id,
+                exit_code,
+            } if *thread_id == main_thread => Some(*exit_code),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        thread_exits,
+        vec![3],
+        "the main thread row closes exactly once with the guest's code:\n{events:?}"
+    );
+
+    let closed_at = events
+        .iter()
+        .position(|event| matches!(event, rine_channel::DevEvent::ProcessExited { .. }))
+        .expect("one ProcessExited closes the run");
+    let exited_at = events
+        .iter()
+        .rposition(|event| {
+            matches!(event, rine_channel::DevEvent::ThreadExited { thread_id, .. } if *thread_id == main_thread)
+        })
+        .expect("the main thread's ThreadExited event");
+    assert!(
+        exited_at < closed_at,
+        "the main thread row closes before the run does:\n{events:?}"
+    );
+    assert_eq!(
+        events.iter().rev().find_map(|event| match event {
+            rine_channel::DevEvent::ProcessExited { exit_code } => Some(*exit_code),
+            _ => None,
+        }),
+        Some(3),
+        "the ProcessExited event carries the guest's code"
+    );
+}
+
+#[test]
 fn load_library_exw() {
     // The mapped DLL's DllMain would print `loader_mapped_dll dllmain:
     // ran`; its absence from this expected stdout is what proves rine

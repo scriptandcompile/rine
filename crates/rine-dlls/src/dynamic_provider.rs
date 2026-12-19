@@ -14,6 +14,28 @@ pub const DYNAMIC_PROVIDER_ENTRYPOINT: &str = "rine_dynamic_provider_v1";
 
 pub type DynamicProviderEntrypoint = unsafe extern "C" fn() -> *const DynamicProviderDescriptor;
 
+/// A supplier for the host dev hook every provider loaded after this point
+/// installs into its own process-wide hook slot (see
+/// `rine_types::dev_hooks::RINE_HOST_DEV_HOOK_EXPORT`).
+///
+/// The supplier boxes a fresh copy per call: each plugin owns the hook it
+/// drops into its static, so no allocation is shared across plugins.
+/// A host dev hook handed to a plugin as a raw owned pointer: the plugin's
+/// installer export takes it back over the FFI seam (see
+/// `rine_types::dev_hooks::rine_install_host_dev_hook`).
+pub type HostDevHookPtr = *mut dyn rine_types::dev_hooks::DevHook;
+
+/// Boxes a fresh copy per call: each plugin owns the hook it drops into
+/// its static, so no allocation is shared across plugins.
+pub fn set_host_dev_hook_supplier(supplier: fn() -> HostDevHookPtr) {
+    let _ = HOST_DEV_HOOK.set(supplier);
+}
+
+/// The plugin export every loaded provider calls to install the host hook.
+const HOST_DEV_HOOK_INSTALL: &[u8] = b"rine_install_host_dev_hook\0";
+
+static HOST_DEV_HOOK: std::sync::OnceLock<fn() -> HostDevHookPtr> = std::sync::OnceLock::new();
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum DynamicProviderArch {
@@ -302,10 +324,38 @@ impl LoadedDynamicProviderLibrary {
         }
 
         let resolved = unsafe { resolve_descriptor(&path, &*descriptor) }?;
+        if let Some(supplier) = HOST_DEV_HOOK.get() {
+            unsafe { install_hook(&library, *supplier) };
+        }
         Ok(Self {
             resolved,
             _library: library,
         })
+    }
+}
+
+/// Hand the plugin a hook that reaches the host's dev channel.  A plugin
+/// that predates this export simply keeps its own empty hook slot, which is
+/// exactly as quiet as a provider that never saw it.
+///
+/// # Safety
+///
+/// `supplier` must return a heap hook that the plugin can take ownership
+/// of, per the contract of `rine_types::dev_hooks::rine_install_host_dev_hook`.
+unsafe fn install_hook(library: &Library, supplier: fn() -> HostDevHookPtr) {
+    let installer: Result<Symbol<'_, unsafe extern "C" fn(_) -> i32>, _> =
+        unsafe { library.get(HOST_DEV_HOOK_INSTALL) };
+    match installer {
+        Ok(installer) => {
+            if unsafe { installer(supplier()) } != 1 {
+                tracing::warn!(
+                    "dev: provider already had a dev hook; its telemetry will not reach the dashboard"
+                );
+            }
+        }
+        Err(_) => {
+            tracing::debug!("dev: provider carries no dev-hook install symbol");
+        }
     }
 }
 

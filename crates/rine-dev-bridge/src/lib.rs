@@ -85,6 +85,9 @@ impl DevBridge {
             bridge: self.clone(),
             observer: Arc::new(observer),
         };
+        // The same hook travels into every dynamic provider this process
+        // dlopens, so plugin `dev_notify!` calls reach this channel.
+        register_provider_hook(&hook);
         if dev_hooks::set_dev_hook(Box::new(hook)).is_err() {
             warn!("dev hook already installed; skipping duplicate bridge hook registration");
         }
@@ -105,9 +108,30 @@ impl DevBridge {
     }
 }
 
+#[derive(Clone)]
 struct ChannelDevHook {
     bridge: DevBridge,
     observer: Arc<dyn DevBridgeObserver>,
+}
+
+/// Publishes this process's channel hook for dynamic providers (plugin
+/// DLLs). Every provider the process dlopens installs a copy into its own
+/// dev-hook slot, so `dev_notify!` in plugin code reaches the dashboard.
+pub(crate) fn register_provider_hook(hook: &ChannelDevHook) {
+    if HOST_CHANNEL_HOOK.set(hook.clone()).is_ok() {
+        rine_dlls::dynamic_provider::set_host_dev_hook_supplier(provider_hook_boxed);
+    }
+}
+
+static HOST_CHANNEL_HOOK: std::sync::OnceLock<ChannelDevHook> = std::sync::OnceLock::new();
+
+/// A fresh heap copy of the host channel, for one provider to own.
+fn provider_hook_boxed() -> *mut dyn rine_types::dev_hooks::DevHook {
+    let channel = HOST_CHANNEL_HOOK
+        .get()
+        .expect("the supplier is registered with the channel set");
+    let boxed: Box<dyn rine_types::dev_hooks::DevHook> = Box::new(channel.clone());
+    Box::into_raw(boxed)
 }
 
 impl DevHook for ChannelDevHook {
