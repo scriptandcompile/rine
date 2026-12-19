@@ -26,6 +26,18 @@ pub const PAGE_EXECUTE_READ: u32 = 0x20;
 pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 /// The protection Windows reports for the copy-backed pages of a mapped image.
 pub const PAGE_WRITECOPY: u32 = 0x00000008;
+/// The modifier Windows ORs onto a base protection to mark guard pages, e.g.
+/// `PAGE_READWRITE | PAGE_GUARD`. Windows answers the guest's first access into
+/// a guarded page with `STATUS_GUARD_PAGE_VIOLATION`; rine records the bit on
+/// the region record and reports it to `VirtualQuery`, and issue #26's
+/// dispatcher owns the fault.
+pub const PAGE_GUARD: u32 = 0x0000_0100;
+
+/// Strips the `PAGE_GUARD` modifier off a protection value, leaving the base
+/// access bits Windows records for the region and maps onto the host pages.
+pub fn base_protect(protect: u32) -> u32 {
+    protect & !PAGE_GUARD
+}
 
 #[allow(dead_code)]
 const HEAP_GENERATE_EXCEPTIONS: u32 = 0x00000004;
@@ -90,13 +102,15 @@ pub struct MemoryRegionRecord {
 impl MemoryRegionRecord {
     /// A region the memory APIs allocated. The record's base and size name the
     /// host mapping `VirtualFree` unmaps.
-    fn allocated(address: usize, size: usize, allocation_protect: u32, state: u32) -> Self {
+    fn allocated(address: usize, size: usize, protect: u32, state: u32) -> Self {
         Self {
             base: address,
             allocation_base: address,
             size,
-            allocation_protect,
-            protect: allocation_protect,
+            // The guard modifier is region data the current protection carries,
+            // never part of what the region was allocated with.
+            allocation_protect: base_protect(protect),
+            protect,
             state,
             region_type: MEM_PRIVATE,
         }
@@ -138,8 +152,8 @@ impl MemoryRegionRecord {
 
 /// The region table: every region rine's memory APIs and the loader know about.
 ///
-/// `VirtualQuery` answers a record from this table; `VirtualProtect` reads it,
-/// and keeps the same record once issue #28 reports a prior protection from it.
+/// `VirtualQuery` answers a record from this table, and `VirtualProtect` reads
+/// its prior protection from the same record it then updates.
 /// Its owner: the memory APIs in this module, which `VirtualAlloc` inserts a record
 /// for and `VirtualFree` drops it; the loader, whose `LoadLibrary` and
 /// `FreeLibrary` in `process` insert and drop the images it maps; and the
@@ -150,6 +164,19 @@ impl MemoryRegionRecord {
 /// queried address.
 pub static VIRTUAL_REGIONS: LazyLock<Mutex<BTreeMap<usize, MemoryRegionRecord>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// The record covering `address`, keyed by its base address so `VirtualProtect`
+/// can write its protection onto the record `VirtualQuery` answers.
+fn covering_mut(
+    table: &mut BTreeMap<usize, MemoryRegionRecord>,
+    address: usize,
+) -> Option<&mut MemoryRegionRecord> {
+    table
+        .range_mut(..=address)
+        .next_back()
+        .map(|(_, record)| record)
+        .filter(|record| record.covers(address))
+}
 
 /// The main image's record enters the table once, from the base and size the
 /// launcher publishes. The kernel32 image's plugin copy never sees the
@@ -488,8 +515,12 @@ pub fn heap_size(heap_handle: HANDLE, _flags: u32, ptr: *const u8) -> usize {
 /// * `PAGE_EXECUTE` (0x10) → `PROT_EXEC`
 /// * `PAGE_EXECUTE_READ` (0x20) → `PROT_READ | PROT_EXEC`
 /// * `PAGE_EXECUTE_READWRITE` (0x40) → `PROT_READ | PROT_WRITE | PROT_EXEC`
+///
+/// The `PAGE_GUARD` modifier masks off before the translation: rine's host
+/// mapping keeps the base access, so the guest never faults through the host
+/// because a page is a guard page.
 pub fn win_protect_to_linux(protect: u32) -> i32 {
-    match protect {
+    match base_protect(protect) {
         PAGE_NOACCESS => libc::PROT_NONE,
         PAGE_READONLY => libc::PROT_READ,
         PAGE_READWRITE => libc::PROT_READ | libc::PROT_WRITE,
@@ -513,6 +544,8 @@ pub fn win_protect_to_linux(protect: u32) -> i32 {
 /// * `protect` - Memory protection options. Supported flags:
 ///   * `PAGE_READWRITE` (0x04): Enables read and write access to the committed region of pages. If an attempt is made to write to a
 ///     page that is committed with `PAGE_READWRITE` protection, the system raises a guard page exception.
+///   * `PAGE_GUARD` (0x100) ORed onto a base protection: marks the region's pages as guard pages. The region record carries
+///     the bit in its current protection; its allocation protection keeps the base access.
 ///
 /// # Safety
 /// The caller is responsible for ensuring that the specified address range is valid and does not overlap with any existing allocations.
@@ -752,6 +785,21 @@ pub fn virtual_query(address: usize) -> MemoryRegionRecord {
 /// # Returns
 /// If the function succeeds, the return value is `TRUE`. If the function fails, the return value is `FALSE`, and extended
 /// error information should be (but currently cannot be) obtained by calling GetLastError.
+///
+/// The protection the region record carries is what `old_protect` receives: the
+/// region's prior protection, not the `new_protect` the caller asked for. A
+/// successful call leaves that record holding the new protection, guard bit
+/// included, so `VirtualQuery` answers a guarded region as guarded.
+///
+/// # Note
+/// Missing implementation features:
+/// * One protection per record: a protect over part of a region rewrites the
+///   whole record.
+/// * A range no record covers answers `PAGE_READWRITE` for the prior
+///   protection: only the records say what a region's pages were set to.
+/// * The guard bit is region data, not a host fault: reading a guarded page
+///   answers the page's data, and issue #26's dispatcher owns the fault that
+///   would name a `STATUS_GUARD_PAGE_VIOLATION`.
 #[allow(non_snake_case)]
 pub unsafe fn virtual_protect(
     address: *mut u8,
@@ -759,13 +807,26 @@ pub unsafe fn virtual_protect(
     new_protect: u32,
     old_protect: *mut u32,
 ) -> BOOL {
-    if !old_protect.is_null() {
-        unsafe { *old_protect = new_protect };
-    }
+    // One critical section around the record: read the protection the region
+    // carries now, hand it back as the prior protection, and leave the record
+    // holding the new one.
+    let mut table = VIRTUAL_REGIONS.lock().unwrap();
+    let prior = covering_mut(&mut table, address as usize).map(|record| record.protect);
 
     let prot = win_protect_to_linux(new_protect);
     let result = unsafe { libc::mprotect(address.cast(), size, prot) };
-    if result == 0 { BOOL::TRUE } else { BOOL::FALSE }
+    if result != 0 {
+        return BOOL::FALSE;
+    }
+    if let Some(record) = covering_mut(&mut table, address as usize) {
+        record.protect = new_protect;
+    }
+
+    if !old_protect.is_null() {
+        // A range no record covers has no prior protection to answer from.
+        unsafe { *old_protect = prior.unwrap_or(PAGE_READWRITE) };
+    }
+    BOOL::TRUE
 }
 
 /// Allocates a block of memory from the default process heap.
@@ -1089,6 +1150,16 @@ mod tests {
             win_protect_to_linux(0xFF),
             libc::PROT_READ | libc::PROT_WRITE
         );
+        // The guard modifier masks off the base protection: the host mapping
+        // keeps the base access, never a guard page's fault.
+        assert_eq!(
+            win_protect_to_linux(PAGE_READONLY | PAGE_GUARD),
+            libc::PROT_READ
+        );
+        assert_eq!(
+            win_protect_to_linux(PAGE_READWRITE | PAGE_GUARD),
+            libc::PROT_READ | libc::PROT_WRITE
+        );
     }
 
     #[test]
@@ -1147,6 +1218,97 @@ mod tests {
             ),
             (0, 0, 0)
         );
+    }
+
+    #[test]
+    fn protect_answers_the_prior_protection_from_the_record_and_records_the_new_one() {
+        let _guard = REGION_TEST_LOCK.lock().unwrap();
+        let region = unsafe {
+            virtual_alloc(
+                std::ptr::null_mut(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!region.is_null());
+
+        let mut prior = 0u32;
+        let changed = unsafe { virtual_protect(region, 4096, PAGE_READONLY, &raw mut prior) };
+        assert!(changed.is_true());
+        // The answer names what the pages were before the call, not what the
+        // call was asked to set.
+        assert_eq!(prior, PAGE_READWRITE);
+        // The record carries the new protection, and the allocation it was
+        // allocated with stands untouched.
+        assert_eq!(virtual_query(region as usize).protect, PAGE_READONLY);
+        assert_eq!(
+            virtual_query(region as usize).allocation_protect,
+            PAGE_READWRITE
+        );
+
+        // The prior protection for the new round names the protection the
+        // last call recorded.
+        let mut prior = 0u32;
+        let changed = unsafe { virtual_protect(region, 4096, PAGE_READWRITE, &raw mut prior) };
+        assert!(changed.is_true());
+        assert_eq!(prior, PAGE_READONLY);
+
+        assert_eq!(unsafe { virtual_free(region, 0, MEM_RELEASE) }, BOOL::TRUE);
+    }
+
+    #[test]
+    fn protect_and_query_land_the_guard_bit_on_the_region() {
+        let _guard = REGION_TEST_LOCK.lock().unwrap();
+        let region = unsafe {
+            virtual_alloc(
+                std::ptr::null_mut(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!region.is_null());
+
+        let mut prior = 0u32;
+        let changed =
+            unsafe { virtual_protect(region, 4096, PAGE_READWRITE | PAGE_GUARD, &raw mut prior) };
+        assert!(changed.is_true());
+        assert_eq!(prior, PAGE_READWRITE);
+
+        let record = virtual_query(region as usize);
+        assert_eq!(record.protect, PAGE_READWRITE | PAGE_GUARD);
+        // The guard modifier never reaches the allocation record.
+        assert_eq!(record.allocation_protect, PAGE_READWRITE);
+
+        // The guarded region still answers its own data: rine has no fault
+        // stage for a guard page until issue #26's dispatcher lands.
+        unsafe {
+            *region = 0x5A;
+            assert_eq!(*region, 0x5A);
+        }
+
+        assert_eq!(unsafe { virtual_free(region, 0, MEM_RELEASE) }, BOOL::TRUE);
+    }
+
+    #[test]
+    fn alloc_accepts_the_guard_bit_and_reports_it() {
+        let _guard = REGION_TEST_LOCK.lock().unwrap();
+        let region = unsafe {
+            virtual_alloc(
+                std::ptr::null_mut(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE | PAGE_GUARD,
+            )
+        };
+        assert!(!region.is_null());
+
+        let record = virtual_query(region as usize);
+        assert_eq!(record.protect, PAGE_READWRITE | PAGE_GUARD);
+        assert_eq!(record.allocation_protect, PAGE_READWRITE);
+
+        assert_eq!(unsafe { virtual_free(region, 0, MEM_RELEASE) }, BOOL::TRUE);
     }
 
     #[test]

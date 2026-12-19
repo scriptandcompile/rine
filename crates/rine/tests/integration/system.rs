@@ -69,6 +69,17 @@ fn virtual_query() {
 }
 
 #[test]
+fn virtual_protect() {
+    assert_run(
+        "virtual_protect",
+        0,
+        "prior_protection: ok\n\
+         guard_commit: ok\n\
+         guard_alloc: ok",
+    );
+}
+
+#[test]
 fn registry_ops() {
     assert_run(
         "registry_ops",

@@ -33,6 +33,8 @@ struct MemoryBasicInformation {
 /// * `protect` - Memory protection options. Supported flags:
 ///   * `PAGE_READWRITE` (0x04): Enables read and write access to the committed region of pages. If an attempt is made to write to a
 ///     page that is committed with `PAGE_READWRITE` protection, the system raises a guard page exception.
+///   * `PAGE_GUARD` (0x100): ORed onto a base protection, e.g. `PAGE_READWRITE | PAGE_GUARD`: marks the region's pages guard pages. The
+///     region record carries the bit and `VirtualQuery` answers it; the record's allocation protection keeps the base protection.
 ///
 /// # Safety
 /// The caller is responsible for ensuring that the specified address range is valid and does not overlap with any existing allocations.
@@ -120,10 +122,12 @@ pub unsafe extern "win64" fn VirtualFree(address: *mut u8, _size: usize, free_ty
 ///   * `PAGE_EXECUTE_READWRITE` (0x40): Enables execute, read, and write access to the committed region of pages.
 ///     An attempt to write to a page that is committed with `PAGE_EXECUTE_READWRITE` protection causes the system to
 ///     raise a guard page exception.
+///   * `PAGE_GUARD` (0x100): ORed onto a base protection, e.g. `PAGE_READWRITE | PAGE_GUARD`: commits guard pages. The
+///     region record carries the bit and `VirtualQuery` answers it.
 /// * `old_protect` - An optional pointer to a variable that receives the previous access protection of the first page in
-///   the specified region of pages. If this parameter is `NULL`, the function does not return the previous access protection.
-///   The function fails if this parameter is not `NULL` and the caller does not have read access to the memory pointed to
-///   by this parameter.
+///   the specified region of pages, read from the region record. If this parameter is `NULL`, the function does not
+///   return the previous access protection. The function fails if this parameter is not `NULL` and the caller does not
+///   have read access to the memory pointed to by this parameter.
 ///
 /// # Safety
 /// The caller is responsible for ensuring that the specified address range is valid and was allocated by VirtualAlloc.
@@ -137,6 +141,18 @@ pub unsafe extern "win64" fn VirtualFree(address: *mut u8, _size: usize, free_ty
 /// # Returns
 /// If the function succeeds, the return value is `TRUE`. If the function fails, the return value is `FALSE`, and extended
 /// error information should be (but currently cannot be) obtained by calling GetLastError.
+///
+/// # Notes
+/// Missing implementation features:
+/// - One protection per region record: a protect over part of a region
+///   records its protection on the whole region.
+/// - A range no region record covers answers `PAGE_READWRITE` for the prior
+///   protection; the records are where the prior protection lives.
+/// - A `NULL` `lpflOldProtect` is accepted; Windows fails the call when its
+///   `lpflOldProtect` is `NULL`.
+/// - The guard bit is region data, not a host fault: reading a guarded page
+///   answers the page's data, not `STATUS_GUARD_PAGE_VIOLATION` — the
+///   dispatcher of issue #26's design owns that fault.
 #[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
@@ -173,7 +189,9 @@ pub unsafe extern "win64" fn VirtualProtect(
 /// A range no region record covers answers state `MEM_FREE` with every other
 /// field zero, the way Windows answers an unreserved range. A region
 /// `VirtualAlloc` allocated answers `MEM_PRIVATE`, and the main image or a DLL
-/// the loader mapped answers `MEM_IMAGE`.
+/// the loader mapped answers `MEM_IMAGE`. A region carrying guard pages answers
+/// its base protection ORed with `PAGE_GUARD` (0x100); the query itself never
+/// faults.
 ///
 /// # Notes
 /// Missing implementation features:
@@ -181,8 +199,9 @@ pub unsafe extern "win64" fn VirtualProtect(
 ///   and the size of the free range the query lands in.
 /// - An image answers one record for the whole mapping, so the protection of
 ///   its first page stands in for every page.
-/// - Guard pages are not region data yet, so a query inside one answers no
-///   guard page (issue #28).
+/// - A guarded region answers the guard bit but keeps answering its own data:
+///   a guest read into one takes no `STATUS_GUARD_PAGE_VIOLATION` (issue #26's
+///   dispatcher owns the fault).
 /// - A region mapped from a file answers no `MEM_MAPPED` type: the table holds
 ///   only the regions the memory APIs allocated and the images it mapped.
 #[rine_dlls::partial]
@@ -351,8 +370,8 @@ mod tests {
     // -- VirtualProtect -------------------------------------------------
 
     #[test]
-    fn virtual_protect_sets_old_protect() {
-        let ptr = unsafe {
+    fn virtual_protect_answers_the_prior_protection_and_records_the_new_one() {
+        let region = unsafe {
             VirtualAlloc(
                 std::ptr::null_mut(),
                 4096,
@@ -360,12 +379,29 @@ mod tests {
                 common::memory::PAGE_READWRITE,
             )
         };
-        assert!(!ptr.is_null());
-        let mut old: u32 = 0;
-        let result = unsafe { VirtualProtect(ptr, 4096, common::memory::PAGE_READONLY, &mut old) };
+        assert!(!region.is_null());
+        let mut prior: u32 = 0;
+        let result =
+            unsafe { VirtualProtect(region, 4096, common::memory::PAGE_READONLY, &mut prior) };
         assert!(result.is_true());
-        assert_eq!(old, common::memory::PAGE_READONLY);
-        unsafe { VirtualFree(ptr, 0, common::memory::MEM_RELEASE) };
+        // The answer names what the pages were set to, not what the guest
+        // asked for.
+        assert_eq!(prior, common::memory::PAGE_READWRITE);
+
+        // The record carries the new protection, and VirtualQuery says so.
+        let mut answered = MemoryBasicInformation::default();
+        let written = unsafe {
+            VirtualQuery(
+                region,
+                &raw mut answered as *mut u8,
+                core::mem::size_of::<MemoryBasicInformation>(),
+            )
+        };
+        assert_eq!(written, core::mem::size_of::<MemoryBasicInformation>());
+        assert_eq!(answered.protect, common::memory::PAGE_READONLY);
+        assert_eq!(answered.allocation_protect, common::memory::PAGE_READWRITE);
+
+        unsafe { VirtualFree(region, 0, common::memory::MEM_RELEASE) };
     }
 
     #[test]
@@ -389,6 +425,55 @@ mod tests {
         };
         assert!(result.is_true());
         unsafe { VirtualFree(ptr, 0, common::memory::MEM_RELEASE) };
+    }
+
+    #[test]
+    fn virtual_query_answers_a_guard_region_with_the_guard_bit() {
+        let region = unsafe {
+            VirtualAlloc(
+                std::ptr::null_mut(),
+                4096,
+                common::memory::MEM_COMMIT | common::memory::MEM_RESERVE,
+                common::memory::PAGE_READWRITE,
+            )
+        };
+        assert!(!region.is_null());
+        let committed = unsafe {
+            VirtualProtect(
+                region,
+                4096,
+                common::memory::PAGE_READWRITE | common::memory::PAGE_GUARD,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(committed.is_true());
+
+        let prior = 0;
+        let mut answered = MemoryBasicInformation::default();
+        let written = unsafe {
+            VirtualQuery(
+                region,
+                &raw mut answered as *mut u8,
+                core::mem::size_of::<MemoryBasicInformation>(),
+            )
+        };
+        assert_eq!(written, core::mem::size_of::<MemoryBasicInformation>());
+        assert_eq!(
+            answered.protect,
+            common::memory::PAGE_READWRITE | common::memory::PAGE_GUARD
+        );
+        // The allocation record keeps the base protection clean.
+        assert_eq!(answered.allocation_protect, common::memory::PAGE_READWRITE);
+        assert_eq!(prior, 0, "no prior protection asked for");
+
+        // The guarded region still answers its data: rine reports the guard
+        // bit, and no host fault reaches the guest.
+        unsafe {
+            *region = 0x5A;
+            assert_eq!(*region, 0x5A);
+        }
+
+        unsafe { VirtualFree(region, 0, common::memory::MEM_RELEASE) };
     }
 
     // -- VirtualQuery --------------------------------------------------

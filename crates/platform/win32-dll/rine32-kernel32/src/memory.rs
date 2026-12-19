@@ -210,6 +210,8 @@ pub unsafe extern "stdcall" fn HeapReAlloc(
 /// * `protect` - Memory protection options. Supported flags:
 ///   * `PAGE_READWRITE` (0x04): Enables read and write access to the committed region of pages. If an attempt is made to write to a
 ///     page that is committed with `PAGE_READWRITE` protection, the system raises a guard page exception.
+///   * `PAGE_GUARD` (0x100): ORed onto a base protection, e.g. `PAGE_READWRITE | PAGE_GUARD`: marks the region's pages guard pages. The
+///     region record carries the bit and `VirtualQuery` answers it; the record's allocation protection keeps the base protection.
 ///
 /// # Safety
 /// The caller is responsible for ensuring that the specified address range is valid and does not overlap with any existing allocations.
@@ -297,10 +299,12 @@ pub unsafe extern "stdcall" fn VirtualFree(address: *mut u8, _size: usize, free_
 ///   * `PAGE_EXECUTE_READWRITE` (0x40): Enables execute, read, and write access to the committed region of pages.
 ///     An attempt to write to a page that is committed with `PAGE_EXECUTE_READWRITE` protection causes the system to
 ///     raise a guard page exception.
+///   * `PAGE_GUARD` (0x100): ORed onto a base protection, e.g. `PAGE_READWRITE | PAGE_GUARD`: commits guard pages. The
+///     region record carries the bit and `VirtualQuery` answers it.
 /// * `old_protect` - An optional pointer to a variable that receives the previous access protection of the first page in
-///   the specified region of pages. If this parameter is `NULL`, the function does not return the previous access protection.
-///   The function fails if this parameter is not `NULL` and the caller does not have read access to the memory pointed to
-///   by this parameter.
+///   the specified region of pages, read from the region record. If this parameter is `NULL`, the function does not
+///   return the previous access protection. The function fails if this parameter is not `NULL` and the caller does not
+///   have read access to the memory pointed to by this parameter.
 ///
 /// # Safety
 /// The caller is responsible for ensuring that the specified address range is valid and was allocated by VirtualAlloc.
@@ -314,6 +318,18 @@ pub unsafe extern "stdcall" fn VirtualFree(address: *mut u8, _size: usize, free_
 /// # Returns
 /// If the function succeeds, the return value is `TRUE`. If the function fails, the return value is `FALSE`, and extended
 /// error information should be (but currently cannot be) obtained by calling GetLastError.
+///
+/// # Notes
+/// Missing implementation features:
+/// - One protection per region record: a protect over part of a region
+///   records its protection on the whole region.
+/// - A range no region record covers answers `PAGE_READWRITE` for the prior
+///   protection; the records are where the prior protection lives.
+/// - A `NULL` `lpflOldProtect` is accepted; Windows fails the call when its
+///   `lpflOldProtect` is `NULL`.
+/// - The guard bit is region data, not a host fault: reading a guarded page
+///   answers the page's data, not `STATUS_GUARD_PAGE_VIOLATION` — the
+///   dispatcher of issue #26's design owns that fault.
 #[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
@@ -350,7 +366,9 @@ pub unsafe extern "stdcall" fn VirtualProtect(
 /// A range no region record covers answers state `MEM_FREE` with every other
 /// field zero, the way Windows answers an unreserved range. A region
 /// `VirtualAlloc` allocated answers `MEM_PRIVATE`, and the main image or a DLL
-/// the loader mapped answers `MEM_IMAGE`.
+/// the loader mapped answers `MEM_IMAGE`. A region carrying guard pages answers
+/// its base protection ORed with `PAGE_GUARD` (0x100); the query itself never
+/// faults.
 ///
 /// # Notes
 /// Missing implementation features:
@@ -358,8 +376,9 @@ pub unsafe extern "stdcall" fn VirtualProtect(
 ///   and the size of the free range the query lands in.
 /// - An image answers one record for the whole mapping, so the protection of
 ///   its first page stands in for every page.
-/// - Guard pages are not region data yet, so a query inside one answers no
-///   guard page (issue #28).
+/// - A guarded region answers the guard bit but keeps answering its own data:
+///   a guest read into one takes no `STATUS_GUARD_PAGE_VIOLATION` (issue #26's
+///   dispatcher owns the fault).
 /// - A region mapped from a file answers no `MEM_MAPPED` type: the table holds
 ///   only the regions the memory APIs allocated and the images it mapped.
 #[rine_dlls::partial]
