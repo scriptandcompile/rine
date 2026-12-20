@@ -109,8 +109,31 @@ fn main() {
             let exit_item = MenuItemBuilder::with_id("exit", "Exit")
                 .accelerator("CmdOrCtrl+Q")
                 .build(app)?;
+            // The executables the dashboard was last told to run, newest
+            // first. Every one becomes a menu item whose id is the file
+            // itself: the menu handler relaunches with that path.
+            let recent_exes = load_recent_exes(app.handle());
+            let no_recent_item = MenuItemBuilder::with_id("recent-none", "No recent executables")
+                .enabled(false)
+                .build(app)?;
+            let mut recent_builder = SubmenuBuilder::new(app, "Recent");
+            if recent_exes.is_empty() {
+                recent_builder = recent_builder.item(&no_recent_item);
+            } else {
+                for remembered in &recent_exes {
+                    let label = PathBuf::from(remembered)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| remembered.clone());
+                    let recent_item = MenuItemBuilder::with_id(remembered, label).build(app)?;
+                    recent_builder = recent_builder.item(&recent_item);
+                }
+            }
+            let recent_submenu = recent_builder.build()?;
             let file_menu = SubmenuBuilder::new(app, "File")
                 .item(&load_executable_item)
+                .separator()
+                .item(&recent_submenu)
                 .separator()
                 .item(&exit_item)
                 .build()?;
@@ -118,6 +141,8 @@ fn main() {
             app.set_menu(menu)?;
 
             let menu_handle = app.handle().clone();
+            let recent_handle = app.handle().clone();
+            let recent_menu = recent_exes.clone();
             app.on_menu_event(move |_app, event| match event.id().as_ref() {
                 "load-executable" => {
                     if let Err(err) = load_executable_from_file_menu(&menu_handle) {
@@ -127,7 +152,17 @@ fn main() {
                 "exit" => {
                     std::process::exit(0);
                 }
-                _ => {}
+                // An id naming one of the remembered executables: a Recent
+                // pick. Disabled "No recent executables" never fires.
+                chosen => {
+                    if recent_menu.iter().any(|remembered| remembered == chosen) {
+                        if let Err(err) = relaunch_rine_dev_with_exe(&PathBuf::from(chosen)) {
+                            eprintln!("rine-dev: failed to relaunch from recent {chosen}: {err}");
+                        } else {
+                            recent_handle.exit(0);
+                        }
+                    }
+                }
             });
 
             if let Some(window) = app.get_webview_window("main") {
@@ -163,6 +198,9 @@ fn main() {
 
             // If --exe was provided, spawn rine as a child process with piped output.
             if let Some(ref exe_path) = exe_arg {
+                // Every load path — menu, drop, and CLI alike — relaunches
+                // this binary with --exe, so the remembered list grows here.
+                remember_recent_exe(app.handle(), std::path::Path::new(exe_path));
                 let exe_path = exe_path.clone();
                 let socket_str = socket.to_string_lossy().to_string();
 
@@ -263,6 +301,62 @@ fn relaunch_rine_dev_with_exe(exe_path: &std::path::Path) -> Result<(), String> 
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", dev_bin.display()))?;
     Ok(())
+}
+
+/// How many executables the File menu keeps under Recent.
+const MAX_RECENT_EXES: usize = 8;
+
+/// Where the remembered executables live, beside the dashboard's other
+/// app state.
+fn recent_exes_file(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    Ok(dir.join("recent_exes.json"))
+}
+
+/// The remembered spelling of an executable: canonical so the same file
+/// entered under different working directories or spellings stays one
+/// entry, and with the Windows verbatim prefix trimmed when
+/// `canonicalize` hands one back.
+fn displayable_exe(exe: &std::path::Path) -> PathBuf {
+    let canonical = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    let text = canonical.to_string_lossy().into_owned();
+    match text.strip_prefix(r"\\?\") {
+        Some(trimmed) => PathBuf::from(trimmed),
+        None => canonical,
+    }
+}
+
+/// The executables the File menu remembers, newest first.
+fn load_recent_exes(app: &AppHandle) -> Vec<String> {
+    let Ok(path) = recent_exes_file(app) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// Move an executable to the front of the remembered list, dropping any
+/// older entry for the same file and cutting the tail past the cap.
+fn remember_recent_exe(app: &AppHandle, exe: &std::path::Path) {
+    let Ok(path) = recent_exes_file(app) else {
+        return;
+    };
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let key = displayable_exe(exe).to_string_lossy().into_owned();
+    let mut recents = load_recent_exes(app);
+    recents.retain(|remembered| *remembered != key);
+    recents.insert(0, key);
+    recents.truncate(MAX_RECENT_EXES);
+    if let Ok(json) = serde_json::to_string_pretty(&recents) {
+        let _ = std::fs::write(&path, json);
+    }
 }
 
 /// Spawn a runtime child process, piping stdout/stderr.
