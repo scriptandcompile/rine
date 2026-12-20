@@ -356,13 +356,10 @@ fn stage_run_provenance(
     exe_path: &Path,
     arch: PeArchitecture,
     parsed: &ParsedPe,
-    mgr: &ConfigManager,
+    destination: run_record::Destination,
     app_config: &AppConfig,
     config_file: &Path,
 ) {
-    // `RINE_RUN_RECORD` routes the record's destination; unset, the record
-    // still lands beside this app's config state, so a plain run stamps one.
-    let destination = run_record::route_destination(&mgr.app_dir(exe_path));
     run_record::stage_run_record(
         run_record::RunRecord {
             rine: run_record::RineBuild {
@@ -440,9 +437,13 @@ pub fn run(exe_path: &Path, cli: &Cli) -> Result<std::convert::Infallible, RunEr
 
     // 0. Load the run's configuration. `--config <path>` supplies the whole
     // AppConfig from the named file, and the run never consults the per-app
-    // config.toml (issue #49).
+    // config.toml (issue #49). A run whose config arrives by flag is
+    // hermetic (issue #50): it persists nothing under the state tree, and
+    // one switch — the persistence policy below — carries that to every
+    // state-reading seam.
     let mgr = ConfigManager::new();
     let named_config = cli.named_config();
+    let hermetic = named_config.is_some();
     let app_config = match named_config {
         Some(path) => rine_types::config::load_config_file(path).map_err(RunError::Config)?,
         None => mgr.load(exe_path).map_err(RunError::Config)?,
@@ -456,6 +457,17 @@ pub fn run(exe_path: &Path, cli: &Cli) -> Result<std::convert::Infallible, RunEr
         config = %config_file.display(),
         "app config loaded"
     );
+
+    // A hermetic run (GLOSSARY: reads and persists no state tree) has no
+    // app state directory to hold a fallback record, so it refuses one: the
+    // destination variable must name the record's place, or the launcher
+    // fails the run on that refusal, before any state exists (issue #50).
+    // A plain run keeps the app state fallback.
+    let record_destination = if hermetic {
+        run_record::require_explicit_destination().ok_or(RunError::NoRunRecordDestination)?
+    } else {
+        run_record::route_destination(&mgr.app_dir(exe_path))
+    };
 
     // Publish the runtime section's disposition before any slot is served:
     // a call into the registry's fallback stub obeys it, and the
@@ -494,10 +506,11 @@ pub fn run(exe_path: &Path, cli: &Cli) -> Result<std::convert::Infallible, RunEr
         unsafe { std::env::set_var(key, value) };
     }
 
-    // Initialise the registry store from the per-app, per-version JSON file
-    // (or write the version defaults if none exists yet).
-    registry_runtime::init_registry_for_app(exe_path, app_config.windows_version);
-    registry_runtime::try_import_win_ini_for_app(exe_path);
+    // The registry store's persistence policy is the one switch that says
+    // whether this run touches the state tree (issue #50).
+    let persistence = registry_runtime::PersistencePolicy::for_named_config(hermetic);
+    registry_runtime::init_registry_for_app(exe_path, app_config.windows_version, persistence);
+    registry_runtime::try_import_win_ini_for_app(exe_path, persistence);
 
     // 1. Parse the PE file.
     let parsed = ParsedPe::load(exe_path)?;
@@ -513,7 +526,14 @@ pub fn run(exe_path: &Path, cli: &Cli) -> Result<std::convert::Infallible, RunEr
     // the run: glibc's `on_exit` sees the exit code every path ends in, the
     // launcher's failure exit included. A guest that faults leaves by a
     // signal handler, which stamps the record before its `libc::_exit`.
-    stage_run_provenance(exe_path, arch, &parsed, &mgr, &app_config, &config_file);
+    stage_run_provenance(
+        exe_path,
+        arch,
+        &parsed,
+        record_destination,
+        &app_config,
+        &config_file,
+    );
 
     // 2. Load PE into memory (mmap sections, apply relocations).
     let image = LoadedImage::load(&parsed)?;
@@ -656,6 +676,9 @@ pub fn run(exe_path: &Path, cli: &Cli) -> Result<std::convert::Infallible, RunEr
 pub enum RunError {
     #[error("{0}")]
     Config(#[source] ConfigError),
+
+    #[error("{}", run_record::no_destination_diagnostic())]
+    NoRunRecordDestination,
 
     #[error("{0}")]
     Probe(#[from] ProbeError),

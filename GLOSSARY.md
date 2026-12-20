@@ -66,6 +66,7 @@ repeated here.
 | scratch root | The directory `RINE_STATE_DIR` names in place of `~/.rine`, holding the whole state tree. Unset, resolution is today's `~/.rine` byte for byte. |
 | per-app config file | The `config.toml` in an app's state directory that keys its state. A bare `--config` shows or creates it. |
 | named config file | The whole AppConfig that `--config <path>` reads for one run; the run consults no per-app config file, and its record names the file it read. |
+| hermetic run | A run whose config arrives as a named config file, so it reads and persists no state tree: no per-app config file, no registry JSON, no win.ini import. Its record refuses the app state directory fallback and demands an explicit `RINE_RUN_RECORD` destination. |
 
 ## Windowing (user32)
 

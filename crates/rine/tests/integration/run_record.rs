@@ -831,8 +831,10 @@ fn a_scratch_root_holds_the_drive_state_a_guest_writes() {
 
 #[test]
 fn a_named_config_file_supplies_the_whole_run_config() {
-    // `--config <path>`: the named file IS the run's AppConfig, and the
-    // per-app config.toml path stays untouched for the run.
+    // `--config <path>`: the named file IS the run's AppConfig, and the run
+    // is hermetic (issue #50): it persists no per-app state at all and
+    // reads none, so its in-memory registry store answers from the named
+    // file's spoofed version without ever keying a JSON file.
     if fixture_arch() == "x86" && x86_helper().is_none() {
         panic!(
             "the x86 config lane needs the helper runtime; run \
@@ -840,7 +842,7 @@ fn a_named_config_file_supplies_the_whole_run_config() {
         );
     }
 
-    let guest = fixture("exit_code");
+    let guest = fixture("registry_probe");
     let home = unique_temp_dir("named-config-home");
     let root = unique_temp_dir("named-config-root");
     let lane = unique_temp_dir("named-config-lane").join("lane.toml");
@@ -867,9 +869,16 @@ fn a_named_config_file_supplies_the_whole_run_config() {
 
     assert_eq!(
         output.status.code(),
-        Some(42),
-        "the guest's exit code must reach the harness, stderr: {}",
+        Some(0),
+        "the guest must reach its registry probe, stderr: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The probe guest's registry state survives for its own run …
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("marker: absent"),
+        "the first hermetic run inherits nothing: {stdout}"
     );
 
     // The record names the file the run read, and hashes that file's bytes.
@@ -884,30 +893,30 @@ fn a_named_config_file_supplies_the_whole_run_config() {
         "the digest covers the named file's bytes"
     );
 
-    // The named file's spoofed version keys the registry state the run
-    // writes, and the per-app config.toml the run never consulted stays
-    // where the scratch root puts it: absent.
-    let app_state_dir = single_app_state_dir(&root);
-    assert_eq!(
-        registry_json_files(&app_state_dir),
-        vec!["registry-win7.json".to_owned()],
-        "the named config's version keys the registry state"
+    // The hermetic run leaves no state tree at all: not an app state
+    // directory under the scratch root, not a registry JSON beside it, not
+    // a config.toml the run never consulted.
+    assert!(
+        !root.join("apps").exists(),
+        "a `--config` run writes no app state under the scratch root"
     );
     assert!(
-        !app_state_dir.join("config.toml").exists(),
-        "a `--config` run never consults the per-app config file"
+        !home.join(".rine").exists(),
+        "a `--config` run writes no state under the pristine home"
     );
 }
 
 #[test]
 fn a_named_config_file_outranks_the_per_app_config_file() {
     // The per-app config.toml does exist here, spelling a different version:
-    // the named file still supplies the whole run config (issue #49).
+    // the named file still supplies the whole run config (issue #49), and
+    // its version keys the hermetic run's in-memory store while the seed
+    // keeps every byte (issue #50).
     if fixture_arch() != "x64" {
         return;
     }
 
-    let guest = fixture("exit_code");
+    let guest = fixture("registry_probe");
     let home = unique_temp_dir("outrank-home");
     let root = unique_temp_dir("outrank-root");
     let app_state_dir = root.join("apps").join(rine_types::config::app_hash(&guest));
@@ -920,33 +929,273 @@ fn a_named_config_file_outranks_the_per_app_config_file() {
     std::fs::write(&lane, "windows_version = \"win7\"\n")
         .expect("the named config must be writable");
 
+    let record_path = unique_temp_dir("outrank-record").join("run.json");
+    let mut envs: Vec<(&str, &str)> = scratch_envs(&home, &root).to_vec();
+    envs.push((
+        "RINE_RUN_RECORD",
+        record_path
+            .to_str()
+            .expect("a temp path that is plain UTF-8"),
+    ));
     let output = run_rine_with_env(
         &guest,
         &[
             "--config",
             lane.to_str().expect("a temp path that is plain UTF-8"),
         ],
-        &scratch_envs(&home, &root),
+        &envs,
     );
 
     assert_eq!(
         output.status.code(),
-        Some(42),
-        "the guest's exit code must reach the harness, stderr: {}",
+        Some(0),
+        "the guest must reach its registry probe, stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // Registry state under the version the named file names, not the
-    // per-app file's, and the per-app file's bytes never rewritten.
+    // The named file supplied the run: the record's config digest covers
+    // the named file's bytes, not the seeded per-app file's.
+    let record = record_in_file(&record_path);
     assert_eq!(
-        registry_json_files(&app_state_dir),
-        vec!["registry-win7.json".to_owned()],
-        "the per-app config.toml is not consulted for the run"
+        field(&record, "config", "path").and_then(Value::as_str),
+        Some(lane.to_str().expect("the named config path is plain ASCII")),
+        "the named file, not the seeded per-app file, supplied the run config"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("marker: absent"),
+        "the hermetic run inherits nothing beside the seeded state: {stdout}"
     );
     assert_eq!(
         std::fs::read_to_string(&per_app).expect("the per-app config file stays readable"),
         "windows_version = \"win11\"\n",
         "the run leaves the per-app config file's bytes alone"
+    );
+    assert!(
+        registry_json_files(&app_state_dir).is_empty(),
+        "a hermetic run writes no registry JSON beside the seeded state"
+    );
+}
+
+// ── Issue #50: a hermetic run persists nothing ────────────────────────────
+
+#[test]
+fn a_hermetic_run_persists_no_state_and_inherits_no_state() {
+    // A run whose config arrives by flag leaves nothing under a pristine
+    // `HOME`: no `.rine` tree, no config.toml, no registry JSON. Two runs
+    // of one guest cannot inherit the other's registry value either way,
+    // because no file backs the value.
+    if fixture_arch() == "x86" && x86_helper().is_none() {
+        panic!(
+            "the x86 hermetic lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    }
+
+    let guest = fixture("registry_probe");
+    let home = unique_temp_dir("hermetic-home");
+    let lane = unique_temp_dir("hermetic-lane").join("lane.toml");
+    std::fs::write(&lane, "windows_version = \"win11\"\n")
+        .expect("the named config file must be writable");
+    let record_dir = unique_temp_dir("hermetic-record");
+
+    // A plain run first, so a hermetic run has an earlier marker to (not)
+    // inherit: the marker the plain run wrote has no file to hide behind,
+    // and the plain run keeps the registry JSON it persists (issue #50
+    // leaves non-hermetic runs exactly as they were).
+    let plain_home = unique_temp_dir("hermetic-plain-home");
+    let plain_root = unique_temp_dir("hermetic-plain-root");
+    let plain = run_rine_with_env(&guest, &[], &scratch_envs(&plain_home, &plain_root));
+    assert_eq!(
+        plain.status.code(),
+        Some(0),
+        "a plain run still runs its guest, stderr: {}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    let plain_stdout = String::from_utf8_lossy(&plain.stdout).into_owned();
+    assert!(
+        plain_stdout.contains("marker: absent"),
+        "a plain run inherits no marker either: {plain_stdout}"
+    );
+    let plain_app_state = single_app_state_dir(&plain_root);
+    assert!(
+        !registry_json_files(&plain_app_state).is_empty(),
+        "a plain run keeps the registry JSON it persists"
+    );
+
+    let mut probes = Vec::new();
+    for run in 0..2 {
+        let output = run_rine_with_env(
+            &guest,
+            &[
+                "--config",
+                lane.to_str().expect("a temp path that is plain UTF-8"),
+            ],
+            &[
+                (
+                    "HOME",
+                    home.to_str().expect("a temp path that is plain UTF-8"),
+                ),
+                (
+                    "RINE_RUN_RECORD",
+                    record_dir
+                        .to_str()
+                        .expect("a temp path that is plain UTF-8"),
+                ),
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "hermetic run {run} must reach its guest, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            stdout.contains("marker: absent"),
+            "hermetic run {run} may not see the marker an earlier run wrote: {stdout}"
+        );
+        probes.push(stdout);
+    }
+
+    // The explicit destination takes the record on every run.
+    let record = record_in_file(&record_dir.join(RECORD_FILE_NAME));
+    assert_eq!(
+        record.get("schema").and_then(Value::as_str),
+        Some("rine-run-record/v1")
+    );
+    assert_eq!(
+        field(&record, "outcome", "exit_code").and_then(Value::as_i64),
+        Some(0)
+    );
+
+    // The temp-`HOME` assertion: no state tree hangs off the home at all.
+    assert!(
+        !home.join(".rine").exists(),
+        "a hermetic run writes no state under {}",
+        home.display()
+    );
+}
+
+#[test]
+fn a_hermetic_run_without_an_explicit_record_destination_names_the_variable() {
+    // The per-app record fallback is refused: the run fails with a
+    // diagnostic naming `RINE_RUN_RECORD` rather than writing the state a
+    // hermetic run must never create. Unset and empty both name no
+    // destination, and both refusals leave the pristine home untouched.
+    if fixture_arch() == "x86" && x86_helper().is_none() {
+        panic!(
+            "the x86 refusal lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    }
+
+    let guest = fixture("exit_code");
+    let home = unique_temp_dir("hermetic-refusal-home");
+    let lane = unique_temp_dir("hermetic-refusal-lane").join("lane.toml");
+    std::fs::write(&lane, "windows_version = \"win11\"\n")
+        .expect("the named config file must be writable");
+
+    for empty in [None, Some("")] {
+        let mut envs: Vec<(&str, &str)> = vec![(
+            "HOME",
+            home.to_str().expect("a temp path that is plain UTF-8"),
+        )];
+        if let Some(value) = empty {
+            envs.push(("RINE_RUN_RECORD", value));
+        }
+        let output = run_rine_with_env(
+            &guest,
+            &[
+                "--config",
+                lane.to_str().expect("a temp path that is plain UTF-8"),
+            ],
+            &envs,
+        );
+
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "the refusal must fail the run, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("RINE_RUN_RECORD"),
+            "the diagnostic must name the destination variable: {stderr}"
+        );
+    }
+
+    assert!(
+        !home.join(".rine").exists(),
+        "a refused hermetic run writes no state under {}",
+        home.display()
+    );
+}
+
+#[test]
+fn a_hermetic_run_stages_its_record_on_the_failed_exit_path_too() {
+    // A hermetic run stages the record there on every exit path: the run
+    // that import resolution sinks writes its record at the explicit
+    // destination, through the launcher's failure exit. The x86 lane drives
+    // this through the helper runtime, which stages before its own import
+    // resolution.
+    if fixture_arch() == "x86" && x86_helper().is_none() {
+        panic!(
+            "the x86 refusal lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    }
+
+    let guest = fixture("unimplemented_import");
+    let home = unique_temp_dir("hermetic-failed-home");
+    let lane = unique_temp_dir("hermetic-failed-lane").join("lane.toml");
+    std::fs::write(&lane, "windows_version = \"win11\"\n")
+        .expect("the named config file must be writable");
+    let record_dir = unique_temp_dir("hermetic-failed-record");
+
+    let output = run_rine_with_env(
+        &guest,
+        &[
+            "--config",
+            lane.to_str().expect("a temp path that is plain UTF-8"),
+        ],
+        &[
+            (
+                "HOME",
+                home.to_str().expect("a temp path that is plain UTF-8"),
+            ),
+            (
+                "RINE_RUN_RECORD",
+                record_dir
+                    .to_str()
+                    .expect("a temp path that is plain UTF-8"),
+            ),
+        ],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a run that import resolution sinks answers with its failure exit, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let record = record_in_file(&record_dir.join(RECORD_FILE_NAME));
+    assert_eq!(
+        record.get("schema").and_then(Value::as_str),
+        Some("rine-run-record/v1")
+    );
+    assert_eq!(
+        field(&record, "outcome", "exit_code").and_then(Value::as_i64),
+        Some(1),
+        "the failed run stamps the code it ended with"
+    );
+
+    assert!(
+        !home.join(".rine").exists(),
+        "a failed hermetic run writes no state under {}",
+        home.display()
     );
 }
 

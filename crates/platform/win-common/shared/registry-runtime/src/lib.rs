@@ -298,17 +298,51 @@ fn store_to_snapshot(store: &RegistryStore) -> RegistryStoreSnapshot {
     }
 }
 
-pub fn init_registry_for_app(exe_path: &std::path::Path, version: WindowsVersion) {
+/// Decides whether the per-app, per-version JSON file backs a run's
+/// registry store. The launcher names the policy once per run (issue #50);
+/// everywhere the registry runtime touches the file, it asks this value
+/// first rather than deciding for itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PersistencePolicy {
+    /// Read and write the JSON file: the run's store is backed on disk,
+    /// today's behaviour for a run that read its per-app config file.
+    Persist,
+    /// Keep the store the process-wide in-memory one it already is: a run
+    /// whose config arrives by flag reads no file and writes none, so two
+    /// runs of one guest cannot inherit each other's registry state.
+    InMemory,
+}
+
+impl PersistencePolicy {
+    /// Names the policy from how the run got its config: `true` when the
+    /// config arrived by flag (`--config <path>`, issue #49), which makes
+    /// the run persist nothing; `false` when the run read its per-app
+    /// config file and may keep state.
+    pub fn for_named_config(named_config_arrived: bool) -> Self {
+        if named_config_arrived {
+            PersistencePolicy::InMemory
+        } else {
+            PersistencePolicy::Persist
+        }
+    }
+}
+
+pub fn init_registry_for_app(
+    exe_path: &std::path::Path,
+    version: WindowsVersion,
+    policy: PersistencePolicy,
+) {
     if REGISTRY_STORE.get().is_some() {
         return;
     }
 
-    let store = load_registry_store_for_app(exe_path, version);
+    let store = load_registry_store_for_app(exe_path, version, policy);
     let _ = REGISTRY_STORE.set(store);
 }
 
 pub fn reinit_registry_for_app(exe_path: &std::path::Path, version: WindowsVersion) {
-    let store = load_registry_store_for_app(exe_path, version);
+    // The config command's own flow always reads the file it writes.
+    let store = load_registry_store_for_app(exe_path, version, PersistencePolicy::Persist);
 
     if let Some(existing) = REGISTRY_STORE.get() {
         let mut existing_inner = existing.inner.lock().unwrap();
@@ -323,11 +357,26 @@ pub fn reinit_registry_for_app(exe_path: &std::path::Path, version: WindowsVersi
 fn load_registry_store_for_app(
     exe_path: &std::path::Path,
     version: WindowsVersion,
+    policy: PersistencePolicy,
 ) -> RegistryStore {
-    let path = config::registry_path(exe_path, version);
+    load_registry_store(&config::registry_path(exe_path, version), version, policy)
+}
+
+/// Builds a run's registry store. The policy names whether the JSON file
+/// at `path` backs that store: an in-memory run answers the version
+/// defaults and touches no file, a persisting run reads the file when one
+/// exists and writes the version defaults when none does.
+fn load_registry_store(
+    path: &std::path::Path,
+    version: WindowsVersion,
+    policy: PersistencePolicy,
+) -> RegistryStore {
+    if policy == PersistencePolicy::InMemory {
+        return build_default_store(version);
+    }
 
     if path.exists() {
-        match std::fs::read_to_string(&path)
+        match std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|s| {
                 serde_json::from_str::<RegistryStoreSnapshot>(&s).map_err(|e| e.to_string())
@@ -339,24 +388,30 @@ fn load_registry_store_for_app(
                     path.display(),
                     e
                 );
-                build_default_store_and_save(version, &path)
+                let store = build_default_store(version);
+                save_default_store(&store, path);
+                store
             }
         }
     } else {
-        build_default_store_and_save(version, &path)
+        let store = build_default_store(version);
+        save_default_store(&store, path);
+        store
     }
 }
 
-fn build_default_store_and_save(version: WindowsVersion, path: &std::path::Path) -> RegistryStore {
+fn build_default_store(version: WindowsVersion) -> RegistryStore {
     let ver_data = match version {
         WindowsVersion::WinXP => VersionDefaults::WIN_XP,
         WindowsVersion::Win7 => VersionDefaults::WIN7,
         WindowsVersion::Win10 => VersionDefaults::WIN10,
         WindowsVersion::Win11 => VersionDefaults::WIN11,
     };
-    let store = RegistryStore::new_for_version_data(ver_data);
+    RegistryStore::new_for_version_data(ver_data)
+}
 
-    let snap = store_to_snapshot(&store);
+fn save_default_store(store: &RegistryStore, path: &std::path::Path) {
+    let snap = store_to_snapshot(store);
     if let Some(parent) = path.parent()
         && let Err(e) = std::fs::create_dir_all(parent)
     {
@@ -365,7 +420,7 @@ fn build_default_store_and_save(version: WindowsVersion, path: &std::path::Path)
             parent.display(),
             e
         );
-        return store;
+        return;
     }
     match serde_json::to_string_pretty(&snap) {
         Ok(json) => {
@@ -381,7 +436,6 @@ fn build_default_store_and_save(version: WindowsVersion, path: &std::path::Path)
             eprintln!("rine: failed to serialise registry defaults: {}", e);
         }
     }
-    store
 }
 
 pub fn save_registry_for_app(
@@ -437,7 +491,14 @@ pub fn import_win_ini(path: &std::path::Path) {
     }
 }
 
-pub fn try_import_win_ini_for_app(exe_path: &std::path::Path) {
+pub fn try_import_win_ini_for_app(exe_path: &std::path::Path, policy: PersistencePolicy) {
+    // The win.ini import follows the persistence policy the store reads: a
+    // A run that persists nothing (issue #50) imports no win.ini either:
+    // those files live in the state tree the run never consults, so the
+    // policy that gates the store gates this step too.
+    if policy == PersistencePolicy::InMemory {
+        return;
+    }
     let root = config::rine_root();
     let app_ini = root
         .join("apps")
@@ -457,6 +518,69 @@ pub fn try_import_win_ini_for_app(exe_path: &std::path::Path) {
 mod tests {
     use super::*;
     use serial_test::serial;
+
+    fn product_name(store: &RegistryStore) -> Option<String> {
+        store
+            .with_root(HKEY_LOCAL_MACHINE, |root| {
+                root.open_subkey("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")
+                    .and_then(|k| k.get_value("ProductName"))
+                    .and_then(|v| match v {
+                        RegistryValue::String(s) => Some(s.clone()),
+                        _ => None,
+                    })
+            })
+            .flatten()
+    }
+
+    fn unique_policy_path(kind: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "registry-policy-{kind}-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    #[serial]
+    fn the_persist_policy_writes_and_reads_the_json_file() {
+        let path = unique_policy_path("persist");
+        let store = load_registry_store(&path, WindowsVersion::Win7, PersistencePolicy::Persist);
+        assert_eq!(
+            product_name(&store).as_deref(),
+            Some("Windows 7 Professional"),
+            "the version's defaults fill the store"
+        );
+        assert!(
+            path.exists(),
+            "the persist policy writes the JSON file the store is backed by"
+        );
+        let store = load_registry_store(&path, WindowsVersion::Win7, PersistencePolicy::Persist);
+        assert_eq!(
+            product_name(&store).as_deref(),
+            Some("Windows 7 Professional"),
+            "the persist policy reads the file back"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    #[serial]
+    fn the_in_memory_policy_touches_no_file() {
+        // A hermetic load (issue #50) fills the version defaults in memory
+        // and leaves the JSON path — and its parent — untouched.
+        let path = unique_policy_path("in-memory");
+        let store = load_registry_store(&path, WindowsVersion::Win10, PersistencePolicy::InMemory);
+        assert_eq!(
+            product_name(&store).as_deref(),
+            Some("Windows 10 Pro"),
+            "the version's defaults fill the in-memory store"
+        );
+        assert!(
+            !path.exists(),
+            "an in-memory load reads and writes no JSON file"
+        );
+    }
 
     #[test]
     #[serial]

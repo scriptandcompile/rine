@@ -291,6 +291,9 @@ enum Run32Error {
     #[error("{0}")]
     Config(#[from] ConfigError),
 
+    #[error("{}", run_record::no_destination_diagnostic())]
+    NoRunRecordDestination,
+
     #[error("{0}")]
     Pe(#[from] PeError),
 
@@ -434,10 +437,12 @@ fn run(
 
     apply_dialog_policy_env(&app_config);
 
-    // Initialise the registry store from the per-app, per-version JSON file
-    // (or write the version defaults if none exists yet).
-    registry_runtime::init_registry_for_app(exe_path, app_config.windows_version);
-    registry_runtime::try_import_win_ini_for_app(exe_path);
+    // The registry store's persistence policy is the one switch that says
+    // whether this run touches the state tree (issue #50).
+    let hermetic = named_config.is_some();
+    let persistence = registry_runtime::PersistencePolicy::for_named_config(hermetic);
+    registry_runtime::init_registry_for_app(exe_path, app_config.windows_version, persistence);
+    registry_runtime::try_import_win_ini_for_app(exe_path, persistence);
 
     let parsed = ParsedPe::load(&resolved)?;
     if parsed.format != PeFormat::Pe32 {
@@ -457,7 +462,23 @@ fn run(
     // loaded its config and registry state under `exe_path`, and `resolved`
     // only appends a missing `.exe` suffix. Naming `exe_path` keeps the
     // record's app state directory and config digest the ones this run used.
-    stage_run_provenance(exe_path, &parsed, &app_config, &config_file);
+    //
+    // A hermetic run (GLOSSARY: reads and persists no state tree) refuses
+    // the per-app-state fallback for its record: the destination variable
+    // must name the record's place, or the helper fails the run on that
+    // refusal naming the variable (issue #50).
+    let record_destination = if hermetic {
+        run_record::require_explicit_destination().ok_or(Run32Error::NoRunRecordDestination)?
+    } else {
+        run_record::route_destination(&rine_types::config::app_dir(exe_path))
+    };
+    stage_run_provenance(
+        exe_path,
+        &parsed,
+        record_destination,
+        &app_config,
+        &config_file,
+    );
 
     let mut registry = DllRegistry::new_lazy();
     register_required_dynamic_providers(&mut registry, &parsed)?;
@@ -559,13 +580,10 @@ fn run(
 fn stage_run_provenance(
     exe_path: &Path,
     parsed: &ParsedPe,
+    destination: run_record::Destination,
     app_config: &AppConfig,
     config_file: &Path,
 ) {
-    // The destination the launcher hands on `RINE_RUN_RECORD` routes where the
-    // record goes; unset, the record still lands beside this app's config
-    // state, the directory the launcher would have used.
-    let destination = run_record::route_destination(&rine_types::config::app_dir(exe_path));
     run_record::stage_run_record(
         run_record::RunRecord {
             rine: run_record::RineBuild {

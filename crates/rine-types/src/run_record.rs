@@ -206,31 +206,51 @@ pub fn stage_mapped_image(loaded: LoadedRun) {
 /// launcher routes once, at the stage: a guest that rewrites the variable
 /// afterwards cannot move a record already staged.
 pub fn route_destination(app_state_dir: &Path) -> Destination {
-    route_destination_value(
-        &std::env::var_os(DESTINATION_ENV).unwrap_or_default(),
-        app_state_dir,
+    explicit_destination_value(&std::env::var_os(DESTINATION_ENV).unwrap_or_default())
+        .unwrap_or_else(|| Destination::File(app_state_dir.join(RECORD_FILE_NAME)))
+}
+
+/// Routes the record of a run whose config arrived by flag (issue #50).
+/// Such a run persists no per-app state, so it has no app state directory
+/// to fall back on: its destination variable must name a place outright —
+/// a file, a directory, or `-` for standard output. `None` is the refusal
+/// the run fails on, with the text from [`no_destination_diagnostic`].
+pub fn require_explicit_destination() -> Option<Destination> {
+    explicit_destination_value(&std::env::var_os(DESTINATION_ENV).unwrap_or_default())
+}
+
+/// The one refusal text both launchers print when a run whose config
+/// arrived by flag names no record destination, so the diagnostic reads
+/// the same however the run reached the launcher.
+pub fn no_destination_diagnostic() -> String {
+    format!(
+        "a run whose config arrives by flag persists no per-app state, so its run record has no \
+         fallback: set {DESTINATION_ENV} to a file path, a directory, or `-` for standard output"
     )
 }
 
 /// The routing rules on one value, so a unit test can name each destination
-/// without a process to set the environment for.
-fn route_destination_value(value: &std::ffi::OsStr, app_state_dir: &Path) -> Destination {
+/// without a process to set the environment for. The empty value names
+/// nothing; every other value names a destination outright.
+fn explicit_destination_value(value: &std::ffi::OsStr) -> Option<Destination> {
     if value.is_empty() {
-        return Destination::File(app_state_dir.join(RECORD_FILE_NAME));
+        return None;
     }
     if value == "-" {
-        return Destination::Stdout;
+        return Some(Destination::Stdout);
     }
     // A trailing separator is how a run names a directory it has not made
     // yet; without the marker the same value would name a plain file.
     if value.as_bytes().ends_with(b"/") {
-        return Destination::File(without_trailing_separator(value).join(RECORD_FILE_NAME));
+        return Some(Destination::File(
+            without_trailing_separator(value).join(RECORD_FILE_NAME),
+        ));
     }
     let path = PathBuf::from(value);
     if path.is_dir() {
-        return Destination::File(path.join(RECORD_FILE_NAME));
+        return Some(Destination::File(path.join(RECORD_FILE_NAME)));
     }
-    Destination::File(path)
+    Some(Destination::File(path))
 }
 
 fn without_trailing_separator(value: &std::ffi::OsStr) -> PathBuf {
@@ -426,32 +446,34 @@ mod tests {
 
     #[test]
     fn each_destination_routes_where_the_schema_names() {
-        let state = Path::new("/home/rine/.rine/apps/guest-8d1f");
-        // No variable: a plain run keeps the record beside its app state.
-        assert_eq!(
-            route_destination_value(std::ffi::OsStr::new(""), state),
-            Destination::File(state.join(RECORD_FILE_NAME))
-        );
+        // No variable (or an empty one): the value names no destination, so
+        // a plain run keeps the record beside its app state, and a hermetic
+        // run refuses it (issue #50).
+        assert_eq!(explicit_destination_value(std::ffi::OsStr::new("")), None);
         // `-` names standard output.
         assert_eq!(
-            route_destination_value(std::ffi::OsStr::new("-"), state),
-            Destination::Stdout
+            explicit_destination_value(std::ffi::OsStr::new("-")),
+            Some(Destination::Stdout)
         );
         // A directory takes the record inside it, under the fixed name: an
         // existing one by what it is …
         assert_eq!(
-            route_destination_value(std::ffi::OsStr::new("/tmp"), state),
-            Destination::File(PathBuf::from("/tmp").join(RECORD_FILE_NAME))
+            explicit_destination_value(std::ffi::OsStr::new("/tmp")),
+            Some(Destination::File(
+                PathBuf::from("/tmp").join(RECORD_FILE_NAME)
+            ))
         );
         // … and a trailing separator names one before it exists on disk.
         assert_eq!(
-            route_destination_value(std::ffi::OsStr::new("/tmp/lane/"), state),
-            Destination::File(PathBuf::from("/tmp/lane").join(RECORD_FILE_NAME))
+            explicit_destination_value(std::ffi::OsStr::new("/tmp/lane/")),
+            Some(Destination::File(
+                PathBuf::from("/tmp/lane").join(RECORD_FILE_NAME)
+            ))
         );
         // Any other value is a file path of its own.
         assert_eq!(
-            route_destination_value(std::ffi::OsStr::new("/tmp/capture.json"), state),
-            Destination::File(PathBuf::from("/tmp/capture.json"))
+            explicit_destination_value(std::ffi::OsStr::new("/tmp/capture.json")),
+            Some(Destination::File(PathBuf::from("/tmp/capture.json")))
         );
     }
 

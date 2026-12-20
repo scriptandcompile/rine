@@ -1,7 +1,8 @@
 use crate::file_kind::{is_config_toml_path, is_exe_path};
 use crate::registry_ui;
 use registry_runtime::{
-    init_registry_for_app, registry_store, reinit_registry_for_app, save_registry_for_app,
+    PersistencePolicy, init_registry_for_app, registry_store, reinit_registry_for_app,
+    save_registry_for_app,
 };
 use rine_config_lib::VersionOption;
 use rine_types::config::{self, AppConfig, WindowsVersion};
@@ -42,7 +43,7 @@ pub fn open_config_target(path: String) -> Result<OpenedConfig, String> {
             .into_owned();
 
         // Initialize the registry for this exe and version (creates defaults if needed).
-        init_registry_for_app(&input, cfg.windows_version);
+        init_registry_for_app(&input, cfg.windows_version, PersistencePolicy::Persist);
 
         return Ok(OpenedConfig {
             exe_path: Some(exe_path),
