@@ -96,7 +96,11 @@ wrapper follows the existing bitness split too: 32-bit targets compile it
 with pointer-sized scalar slots, so an x86 guest's calls recorded by the
 i686 helper land the same events over the dev socket's follow-up stream,
 pinned by the x86 test lane.
-Open: exports with newtype-shaped signatures.
+Issues #39 and #40 carried it over the named seams. The handle spellings
+and the string pointers now cross the wrapper on both arches.
+Open: the exports the seam vocabulary does not name stay bare and report
+their reasons. By-value struct spellings like `LPSYSTEMTIME` and `Point`,
+`common::DLGPROC` callbacks and the float-class `sqrt` await their seams.
 
 ### R5 — Hermetic runs + determinism knobs
 

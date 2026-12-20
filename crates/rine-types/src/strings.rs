@@ -45,6 +45,18 @@ impl LPCSTR {
     /// A null pointer representing an empty string.
     pub const NULL: Self = Self(core::ptr::null());
 
+    /// The named seam: build the pointer from the raw pointer a wrapper slot carries.
+    #[inline]
+    pub const fn from_raw(pointer: *const u8) -> Self {
+        Self(pointer)
+    }
+
+    /// The named seam: widen the pointer back out of the newtype.
+    #[inline]
+    pub const fn as_raw(self) -> *const u8 {
+        self.0
+    }
+
     /// Check if the pointer is null.
     ///
     /// # Returns
@@ -178,6 +190,18 @@ impl LPSTR {
     /// A null pointer representing an empty string.
     pub const NULL: Self = Self(core::ptr::null_mut());
 
+    /// The named seam: build the pointer from the raw pointer a wrapper slot carries.
+    #[inline]
+    pub const fn from_raw(pointer: *mut u8) -> Self {
+        Self(pointer)
+    }
+
+    /// The named seam: widen the pointer back out of the newtype.
+    #[inline]
+    pub const fn as_raw(self) -> *mut u8 {
+        self.0
+    }
+
     /// Check if the pointer is null.
     ///
     /// # Returns
@@ -202,6 +226,18 @@ impl LPWSTR {
     /// A null pointer representing an empty string.
     pub const NULL: Self = Self(core::ptr::null_mut());
 
+    /// The named seam: build the pointer from the raw pointer a wrapper slot carries.
+    #[inline]
+    pub const fn from_raw(pointer: *mut u16) -> Self {
+        Self(pointer)
+    }
+
+    /// The named seam: widen the pointer back out of the newtype.
+    #[inline]
+    pub const fn as_raw(self) -> *mut u16 {
+        self.0
+    }
+
     /// Check if the pointer is null.
     ///
     /// # Returns
@@ -225,6 +261,18 @@ pub struct LPCWSTR(*const u16);
 impl LPCWSTR {
     /// A null pointer representing an empty string.
     pub const NULL: Self = Self(core::ptr::null());
+
+    /// The named seam: build the pointer from the raw pointer a wrapper slot carries.
+    #[inline]
+    pub const fn from_raw(pointer: *const u16) -> Self {
+        Self(pointer)
+    }
+
+    /// The named seam: widen the pointer back out of the newtype.
+    #[inline]
+    pub const fn as_raw(self) -> *const u16 {
+        self.0
+    }
 
     /// Check if the pointer is null.
     ///

@@ -305,6 +305,30 @@ const SEAM_VOCABULARY: &[NamedSeam] = &[
         raw: "usize",
         pub_field: false,
     },
+    NamedSeam {
+        spelling: "LPCSTR",
+        path: "rine_types::strings::LPCSTR",
+        raw: "*const u8",
+        pub_field: false,
+    },
+    NamedSeam {
+        spelling: "LPCWSTR",
+        path: "rine_types::strings::LPCWSTR",
+        raw: "*const u16",
+        pub_field: false,
+    },
+    NamedSeam {
+        spelling: "LPSTR",
+        path: "rine_types::strings::LPSTR",
+        raw: "*mut u8",
+        pub_field: false,
+    },
+    NamedSeam {
+        spelling: "LPWSTR",
+        path: "rine_types::strings::LPWSTR",
+        raw: "*mut u16",
+        pub_field: false,
+    },
 ];
 
 /// The vocabulary entry for a bare spelling, or `None` when the wrapper
@@ -2138,8 +2162,9 @@ mod tests {
         // A seam the vocabulary knows now crosses the wrapper beside the
         // stub and partial lanes (issue #39), exactly like the implemented
         // lane — so this pin holds for spellings the vocabulary does not
-        // know: the alias `LPCSTR` and the handle-shaped `HGADGET` the
-        // #37 report keeps naming.
+        // know: the handle-shaped `HGADGET` and `LPSECURITY_ATTRIBUTES`,
+        // both still named by their by-value struct parameters in the
+        // #37 report.
         let stub = syn::parse_quote! {
             #[stubbed]
             pub unsafe extern "win64" fn _lclose(hfile: HGADGET) -> HGADGET {
@@ -2148,7 +2173,10 @@ mod tests {
         };
         let partial = syn::parse_quote! {
             #[partial]
-            pub unsafe extern "win64" fn LoadLibraryA(file_name: LPCSTR) -> usize {
+            pub unsafe extern "win64" fn CreateDirectoryExA(
+                template: LPCSTR,
+                attributes: LPSECURITY_ATTRIBUTES,
+            ) -> usize {
                 0
             }
         };
@@ -2165,8 +2193,87 @@ mod tests {
             "the bare stub entry stays: {stubs_expr}"
         );
         assert!(
-            partials_expr.contains("as_win_api!(LoadLibraryA)"),
+            partials_expr.contains("as_win_api!(CreateDirectoryExA)"),
             "the bare partial entry stays: {partials_expr}"
+        );
+    }
+
+    #[test]
+    fn string_pointer_spellings_cross_the_wrapper() {
+        // Issue #40: the four string-pointer spellings sit in the seam
+        // vocabulary too — each entry knows its raw pointer type — and an
+        // export spelled with them builds every parameter from its slot.
+        for (spelling, raw) in [
+            ("LPCSTR", "*const u8"),
+            ("LPSTR", "*mut u8"),
+            ("LPWSTR", "*mut u16"),
+            ("LPCWSTR", "*const u16"),
+        ] {
+            let entry = seam_vocab(spelling).expect(spelling);
+            assert_eq!(entry.raw, raw);
+            assert_eq!(
+                entry.path,
+                format!("rine_types::strings::{spelling}"),
+                "the vocabulary path lands the rine-types newtype"
+            );
+        }
+
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn SetEnvironmentVariableA(
+                name: LPCSTR,
+                value: LPCSTR,
+            ) -> BOOL {
+                BOOL::FALSE
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert!(signature.wrapable, "string seams cross the wrapper");
+        assert_eq!(
+            signature.param_seams,
+            vec![seam_vocab("LPCSTR"), seam_vocab("LPCSTR")]
+        );
+        assert_eq!(signature.return_seam, seam_vocab("BOOL"));
+
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr.contains(
+                "rine_dlls::recorded_export!(\"test.dll\", \"SetEnvironmentVariableA\", \
+                 \"implemented\", seam(rine_types::strings::LPCSTR::from_raw(arg0 as _), \
+                 rine_types::strings::LPCSTR::from_raw(arg1 as _)), as_raw_ret(), \
+                 \"win64\", SetEnvironmentVariableA, arg0, arg1)"
+            ),
+            "the wrapper carries the string conversions: {exports_expr}"
+        );
+    }
+
+    #[test]
+    fn string_pointer_returns_widen_through_their_seam() {
+        // `lstrcpyA` returns the `LPSTR` its plugin spells, so the wrapper
+        // widens it through the newtype's `as_raw` seam before the slot.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn lstrcpyA(
+                destination: LPSTR,
+                source: LPCSTR,
+            ) -> LPSTR {
+                destination
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert_eq!(signature.return_seam, seam_vocab("LPSTR"));
+
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr.contains(
+                "seam(rine_types::strings::LPSTR::from_raw(arg0 as _), \
+                 rine_types::strings::LPCSTR::from_raw(arg1 as _)), as_raw_ret(),"
+            ),
+            "the LPSTR return widens: {exports_expr}"
         );
     }
 

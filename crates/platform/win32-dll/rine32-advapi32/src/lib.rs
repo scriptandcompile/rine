@@ -7,7 +7,7 @@ compile_error!(
 
 mod registry;
 
-use rine_dlls::{DllPlugin, as_win_api};
+use rine_dlls::DllPlugin;
 
 pub struct Advapi32Plugin32;
 

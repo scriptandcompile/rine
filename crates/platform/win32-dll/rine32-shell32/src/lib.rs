@@ -8,7 +8,7 @@ compile_error!(
 mod dialogs;
 mod window;
 
-use rine_dlls::{DllPlugin, as_win_api};
+use rine_dlls::DllPlugin;
 
 pub struct Shell32Plugin32;
 

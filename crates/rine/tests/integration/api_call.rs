@@ -10,7 +10,8 @@
 //! over the receiver's follow-up stream. Issue #39: exports spelled on a
 //! named seam (HANDLE, HWND, BOOL, …) cross the wrapper as well — slots
 //! in, `from_raw` construction, and the seam's `as_raw` answer widened
-//! out — on both arches.
+//! out — on both arches. Issue #40: so do the string-pointer spellings —
+//! `LPCSTR`, `LPSTR`, `LPCWSTR`, `LPWSTR`.
 
 use std::time::Duration;
 
@@ -415,6 +416,123 @@ fn an_x86_guest_lands_the_seam_shaped_events() {
         Some(guest_handle),
         "the as_raw widening lands the handle the guest read"
     );
+}
+
+// Issue #40: the string-pointer spellings sit in the seam vocabulary too.
+// The env_ops fixture drives SetEnvironmentVariableA(LPCSTR, LPCSTR) ->
+// BOOL and GetEnvironmentVariableA(LPCSTR, LPSTR, DWORD) through the IAT.
+// Every string parameter rides a slot the wrapper builds through
+// `from_raw`. The BOOL answer rides back out widened through `as_raw`.
+#[test]
+fn string_shaped_calls_land_slot_arguments_and_bool_answers() {
+    if fixture_arch() != "x64" {
+        return;
+    }
+    let capture = run_captured("env_ops");
+    assert_eq!(
+        capture.exit_code,
+        Some(0),
+        "the recorded call keeps the guest's exit path\nstdout:\n{}",
+        capture.stdout_text
+    );
+    assert!(
+        capture.stdout_text.contains("set_and_get: ok"),
+        "the fixture ran through the string wrappers: {}",
+        capture.stdout_text
+    );
+
+    // SetEnvironmentVariableA: four guest calls, each two string slots,
+    // each answer the widened TRUE the guest read.
+    let set = api_calls(&capture.events, "kernel32.dll", "SetEnvironmentVariableA");
+    assert!(!set.is_empty(), "the implemented string export now records");
+    for event in set.iter() {
+        let DevEvent::ApiCall {
+            maturity,
+            args,
+            retval,
+            ..
+        } = *event
+        else {
+            unreachable!("api_calls filters ApiCall events")
+        };
+        assert_eq!(maturity.as_str(), "implemented");
+        assert_eq!(args.len(), 2, "the name and value ride their LPCSTR slots");
+        assert_ne!(args[0], 0, "the name slot rides the guest's pointer");
+        assert_eq!(retval, &Some(1), "the BOOL answer widens TRUE");
+    }
+    // The variable-deletion call passes NULL for the value slot.
+    assert!(
+        set.iter().any(|event| {
+            let DevEvent::ApiCall { args, .. } = *event else {
+                unreachable!("api_calls filters ApiCall events")
+            };
+            args[1] == 0
+        }),
+        "the NULL value slot rides through untouched"
+    );
+
+    // GetEnvironmentVariableA lives in the partial lane: its LPSTR buffer
+    // parameter also rides `from_raw`, and the partial tag lands.
+    let get = api_calls(&capture.events, "kernel32.dll", "GetEnvironmentVariableA");
+    assert!(!get.is_empty(), "the partial string export now records");
+    let event = get.first().copied().expect("one recorded call");
+    let DevEvent::ApiCall {
+        maturity,
+        args,
+        retval,
+        ..
+    } = event
+    else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    assert_eq!(maturity.as_str(), "partial");
+    assert_eq!(args.len(), 3, "the name, buffer and size ride slots");
+    assert_ne!(args[1], 0, "the LPSTR buffer slot rides a pointer");
+    assert!(retval.is_some(), "the DWORD answer widens out");
+}
+
+// Issue #40 holds beside #38's x86 lane: the i686 helper's 32-bit wrapper
+// declares pointer-sized slots for the same string spellings.
+#[test]
+fn an_x86_guest_lands_the_string_shaped_events() {
+    if fixture_arch() != "x86" {
+        return;
+    }
+    let Some(_helper) = x86_helper() else {
+        panic!(
+            "the x86 api-call lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    };
+
+    let capture = run_captured("env_ops");
+    assert_eq!(
+        capture.exit_code,
+        Some(0),
+        "the recorded call keeps the guest's exit path\nstdout:\n{}",
+        capture.stdout_text
+    );
+
+    let set = api_calls(&capture.events, "kernel32.dll", "SetEnvironmentVariableA");
+    assert!(!set.is_empty(), "the helper wraps the string export");
+    let event = set.first().copied().expect("one recorded call");
+    let DevEvent::ApiCall {
+        maturity,
+        args,
+        retval,
+        ..
+    } = event
+    else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    assert_eq!(
+        maturity.as_str(),
+        "implemented",
+        "the helper's wrapper carries the implemented lane"
+    );
+    assert_eq!(args.len(), 2, "the name and value ride their LPCSTR slots");
+    assert_ne!(args[0], 0, "the name slot rides a pointer");
+    assert_eq!(retval, &Some(1), "the BOOL answer widens TRUE");
 }
 
 /// Reads one decimal answer of the shape `markerNNN` from fixture stdout.
