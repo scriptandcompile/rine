@@ -103,7 +103,10 @@ the diverging lane: an export the guest never returns from records its
 event before the call-through, so `ExitProcess` crosses too.
 Open: the classifier's remaining two refusals stay bare and report their
 reasons. `sqrt` moves its floats in registers, and
-`ChildWindowFromPoint` carries a by-value `Point`.
+`ChildWindowFromPoint` carries a by-value `Point`. Issues #44, #45 and
+#46 carry both over a typed-slot lane: the wrapper declares the real
+parameter types, forwards them to the tail call, and records float-class
+slots through their bits.
 
 ### R5 — Hermetic runs + determinism knobs
 
