@@ -156,22 +156,24 @@ struct ExportSignature {
     abi: String,
     /// True when every parameter and the return are plain scalars or
     /// named seams: any pointer, a fixed-width integer as spelled or
-    /// through a real type alias like `ATOM` or `LPARAM`, or a handle
-    /// spelling the vocabulary carries through its raw seam (issue #39).
-    /// A spelling the vocabulary does not know keeps the bare entry, so
+    /// through a real type alias like `ATOM` or `LPARAM`, or a seam
+    /// spelling the vocabulary carries through the plugin file's imports
+    /// (issues #39 and #42). A spelling the vocabulary does not name, or
+    /// names without the file importing it, keeps the bare entry, so
     /// codegen registers a recording wrapper instead of the bare function
     /// only for the plain and known-shape spellings.
     wrapable: bool,
-    /// The seam-vocabulary parameters, aligned with the wrapper's slot
-    /// list: each `Some` entry builds its seam type from the slot through
-    /// the `from_raw` seam (or the `pub` field), and each `None` parameter
-    /// travels as-is through an `as _` cast (issue #39).
-    param_seams: Vec<Option<&'static NamedSeam>>,
+    /// The seam sites aligned with the wrapper's slot list: each `Some`
+    /// entry names the seam spelling and the construction path the plugin
+    /// file's imports give, and each `None` parameter travels as-is
+    /// through an `as _` cast (issue #39).
+    param_seams: Vec<Option<SeamSite>>,
     /// Set when the return names a seam whose `as_raw` answer the wrapper
     /// widens into the slot type (issue #39).
-    return_seam: Option<&'static NamedSeam>,
+    return_seam: Option<SeamSite>,
     /// When `wrapable` is false, why: one reason per float-class slot,
-    /// by-value struct parameter, diverging return or other non-scalar
+    /// by-value struct parameter, unresolved seam spelling, diverging
+    /// return or other non-scalar
     /// shape, and per extra
     /// fact (variadic signature, missing extern ABI) that keeps the export
     /// out of a wrapper (issue #37). Codegen reports these reasons in the
@@ -218,158 +220,419 @@ const WRAPABLE_SPELLINGS: &[&str] = &[
     "common::DLGPROC",
 ];
 
-/// An entry in the seam vocabulary: one of the named seams the recording
-/// wrapper carries, by its `#[repr(transparent)] pattern name. `raw` names
-/// the backing type and `path` spells the type for the generated
-/// conversion. `pub_field` marks the entries the wrapper builds through
-/// their `pub` field — `BOOL`, `LCID` and `LCTYPE`. The rest of the
-/// entries share a `from_raw`/`as_raw` seam.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct NamedSeam {
-    spelling: &'static str,
-    path: &'static str,
-    raw: &'static str,
-    pub_field: bool,
-}
-
-/// The named seams whose exports cross the recording wrapper (issue #39):
-/// the wrapper builds each such parameter from its scalar slot through
-/// `from_raw` (or the `pub` field) and widens a return through `as_raw`
-/// before the slot type carries it. Anything this table does not name
-/// stays bare, so the issue #37 report keeps naming it and the wrapper
-/// never guesses a guest layout.
-const SEAM_VOCABULARY: &[NamedSeam] = &[
-    NamedSeam {
-        spelling: "BOOL",
-        path: "rine_types::errors::BOOL",
-        raw: "i32",
-        pub_field: true,
-    },
-    NamedSeam {
-        spelling: "HACCEL",
-        path: "rine_types::handles::HACCEL",
-        raw: "usize",
-        pub_field: false,
-    },
-    NamedSeam {
-        spelling: "HDC",
-        path: "rine_types::windows::HDC",
-        raw: "usize",
-        pub_field: false,
-    },
-    NamedSeam {
-        spelling: "HDROP",
-        path: "rine_types::windows::HDROP",
-        raw: "usize",
-        pub_field: false,
-    },
-    NamedSeam {
-        spelling: "HFILE",
-        path: "rine_types::handles::HFILE",
-        raw: "i32",
-        pub_field: false,
-    },
-    NamedSeam {
-        spelling: "HGLOBAL",
-        path: "rine_types::handles::HGLOBAL",
-        raw: "isize",
-        pub_field: false,
-    },
-    NamedSeam {
-        spelling: "HANDLE",
-        path: "rine_types::handles::HANDLE",
-        raw: "isize",
-        pub_field: false,
-    },
-    NamedSeam {
-        spelling: "HINSTANCE",
-        path: "rine_types::handles::HINSTANCE",
-        raw: "usize",
-        pub_field: false,
-    },
-    NamedSeam {
-        spelling: "HLOCAL",
-        path: "rine_types::handles::HLOCAL",
-        raw: "isize",
-        pub_field: false,
-    },
-    NamedSeam {
-        spelling: "HMENU",
-        path: "rine_types::handles::HMENU",
-        raw: "isize",
-        pub_field: false,
-    },
-    NamedSeam {
-        spelling: "HMODULE",
-        path: "rine_types::handles::HMODULE",
-        raw: "usize",
-        pub_field: false,
-    },
-    NamedSeam {
-        spelling: "HWND",
-        path: "rine_types::windows::HWND",
-        raw: "usize",
-        pub_field: false,
-    },
-    NamedSeam {
-        spelling: "LPCSTR",
-        path: "rine_types::strings::LPCSTR",
-        raw: "*const u8",
-        pub_field: false,
-    },
-    NamedSeam {
-        spelling: "LPCWSTR",
-        path: "rine_types::strings::LPCWSTR",
-        raw: "*const u16",
-        pub_field: false,
-    },
-    NamedSeam {
-        spelling: "LPSTR",
-        path: "rine_types::strings::LPSTR",
-        raw: "*mut u8",
-        pub_field: false,
-    },
-    NamedSeam {
-        spelling: "LPWSTR",
-        path: "rine_types::strings::LPWSTR",
-        raw: "*mut u16",
-        pub_field: false,
-    },
-    NamedSeam {
-        spelling: "LCID",
-        path: "rine_types::locale::LCID",
-        raw: "u32",
-        pub_field: true,
-    },
-    NamedSeam {
-        spelling: "LCTYPE",
-        path: "rine_types::locale::LCTYPE",
-        raw: "u32",
-        pub_field: true,
-    },
-    NamedSeam {
-        spelling: "LPSYSTEMTIME",
-        path: "rine_types::date_time::LPSYSTEMTIME",
-        raw: "*mut SYSTEMTIME",
-        pub_field: false,
-    },
+/// The seam spellings the recording wrapper carries: the bare
+/// `#[repr(transparent)]` newtypes from rine-types, listed by the spelling
+/// a plugin signature writes. The plugin file's own imports supply each
+/// construction path (issue #42). Each newtype carries the `from_raw` and
+/// `as_raw` pair the wrapper builds through, so no entry restates a module
+/// path, a backing scalar or a field's visibility.
+const SEAM_VOCABULARY: &[&str] = &[
+    "BOOL",
+    "HACCEL",
+    "HDC",
+    "HDROP",
+    "HFILE",
+    "HGLOBAL",
+    "HANDLE",
+    "HINSTANCE",
+    "HLOCAL",
+    "HMENU",
+    "HMODULE",
+    "HWND",
+    "LPCSTR",
+    "LPCWSTR",
+    "LPSTR",
+    "LPWSTR",
+    "LCID",
+    "LCTYPE",
+    "LPSYSTEMTIME",
 ];
 
-/// The vocabulary entry for a bare spelling, or `None` when the wrapper
-/// knows no seam for it.
-fn seam_vocab(spelling: &str) -> Option<&'static NamedSeam> {
-    SEAM_VOCABULARY
-        .iter()
-        .find(|entry| entry.spelling == spelling)
+/// What one module's `use` tree binds once module links are resolved:
+/// exact imports map a bound name to the full outside path it names, and a
+/// whole-module glob records the outside module the file borrowed names
+/// from (issue #42). Every value is a path generated text at the crate
+/// root can name.
+#[derive(Debug, Default)]
+struct FileImports {
+    exact: Vec<(String, String)>,
+    globs: Vec<String>,
 }
 
-/// The named seam behind a parameter or return type, if the type spells
-/// one bare: pointer types, whose element may be a seam type but travels
-/// as-is, answer `None`.
-fn seam_for_type(ty: &Type) -> Option<&'static NamedSeam> {
-    scalar_type_name(ty)
-        .filter(|spelling| !spelling.starts_with('*'))
-        .and_then(|spelling| seam_vocab(&spelling))
+/// What one plugin file's `use` trees spell before module links are
+/// followed: outside paths stand as written, and a tree that borrows names
+/// through another plugin module (`use super::*` in a child, `use
+/// global::*` in a parent) records the module it borrows from. A name
+/// reached through a plugin module rides `reborrows` — the bound name, the
+/// name it picks up there, and the module to look in.
+#[derive(Debug, Default)]
+struct RawImports {
+    exact: Vec<(String, String)>,
+    globs: Vec<String>,
+    links: Vec<String>,
+    reborrows: Vec<(String, String, String)>,
+}
+
+/// The plugin modules codegen parsed, keyed by the module path codegen gave
+/// each file: `""` for the crate root, `"memory"` for `src/memory.rs`,
+/// `"memory::global"` for `src/memory/global.rs`.
+type ModuleSet = std::collections::HashMap<String, RawImports>;
+
+/// The bindings one module sees once module links are followed: its own
+/// outside imports plus everything reachable through its links (issue #42).
+/// Following links is what makes a `use super::*` child see what its
+/// parent imported. Generated text at the crate root cannot name the
+/// parent's private imports, so the child borrows the outside path
+/// instead.
+#[derive(Debug, Default)]
+struct ModuleScopes {
+    modules: ModuleSet,
+}
+
+impl ModuleScopes {
+    /// What one generated file at the crate root can name for one module:
+    /// its own outside imports, plus everything it borrows through a
+    /// module link, plus everything it picks up by name from another
+    /// module's bindings (issue #42).
+    fn imports_for(&self, module_prefix: &str) -> FileImports {
+        let mut imports = FileImports::default();
+        let mut walked = std::collections::BTreeSet::new();
+        let mut queue = std::collections::VecDeque::from([module_prefix.to_string()]);
+        while let Some(module) = queue.pop_front() {
+            if !walked.insert(module.clone()) {
+                continue;
+            }
+            let Some(raw) = self.modules.get(&module) else {
+                continue;
+            };
+            for (bound, path) in &raw.exact {
+                if !imports.exact.iter().any(|(known, _)| known == bound) {
+                    imports.exact.push((bound.clone(), path.clone()));
+                }
+            }
+            for glob in &raw.globs {
+                if !imports.globs.contains(glob) {
+                    imports.globs.push(glob.clone());
+                }
+            }
+            for link in &raw.links {
+                queue.push_back(link.clone());
+            }
+            // A name borrowed through a plugin module rides its home
+            // module's own binding: follow it out to an outside path the
+            // crate root can name.
+            for (bound, name, home) in &raw.reborrows {
+                if let Some(path) = self.borrowed(name, home) {
+                    imports.exact.push((bound.clone(), path));
+                }
+            }
+        }
+        imports
+    }
+
+    /// The outside path a name picks up inside a plugin module, following
+    /// that module's own reborrows against a chain of files that import
+    /// one another.
+    fn borrowed(&self, name: &str, module: &str) -> Option<String> {
+        self.searched(name, module, &mut std::collections::BTreeSet::new())
+    }
+
+    /// The walk behind `borrowed`: follows one reborrow edge at a time,
+    /// guarded against a pair of modules that import one another.
+    fn searched(
+        &self,
+        name: &str,
+        module: &str,
+        walked: &mut std::collections::BTreeSet<String>,
+    ) -> Option<String> {
+        let raw = self.modules.get(module)?;
+        if let Some((_, path)) = raw.exact.iter().find(|(known, _)| known == name) {
+            return Some(path.clone());
+        }
+        for (bound, reborrowed, home) in &raw.reborrows {
+            if bound == name && walked.insert(format!("{module}::{name}")) {
+                return self.searched(reborrowed, home, walked);
+            }
+        }
+        None
+    }
+}
+
+/// Parses every plugin file, keeping the imports each one spells beside
+/// the module codegen gave it, so links can be followed once every module
+/// sits in scope.
+fn collect_module_imports(files: &[(String, &syn::File)]) -> ModuleScopes {
+    let module_paths: Vec<&str> = files.iter().map(|(prefix, _)| prefix.as_str()).collect();
+    let mut scopes = ModuleScopes::default();
+    for (module_prefix, file) in files {
+        let mut raw = RawImports::default();
+        for item in &file.items {
+            if let Item::Use(item_use) = item {
+                record_use_tree(&item_use.tree, "", module_prefix, &module_paths, &mut raw);
+            }
+        }
+        scopes.modules.insert(module_prefix.clone(), raw);
+    }
+    scopes
+}
+
+/// Walks one use tree, recording the names it binds and the plugin
+/// modules it borrows names through.
+fn record_use_tree(
+    tree: &syn::UseTree,
+    prefix: &str,
+    module_prefix: &str,
+    module_paths: &[&str],
+    raw: &mut RawImports,
+) {
+    match tree {
+        syn::UseTree::Path(use_path) => {
+            let prefix = join_path(prefix, &use_path.ident.to_string());
+            record_use_tree(&use_path.tree, &prefix, module_prefix, module_paths, raw);
+        }
+        syn::UseTree::Name(name) => {
+            if name.ident != "self" {
+                let spelling = name.ident.to_string();
+                bind_leaf(
+                    &join_path(prefix, &spelling),
+                    &spelling,
+                    &spelling,
+                    module_prefix,
+                    module_paths,
+                    raw,
+                );
+            }
+        }
+        syn::UseTree::Rename(rename) => {
+            bind_leaf(
+                &join_path(prefix, &rename.ident.to_string()),
+                &rename.rename.to_string(),
+                &rename.ident.to_string(),
+                module_prefix,
+                module_paths,
+                raw,
+            );
+        }
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                record_use_tree(item, prefix, module_prefix, module_paths, raw);
+            }
+        }
+        syn::UseTree::Glob(_) => {
+            let reached = anchored(prefix, module_prefix, module_paths)
+                .and_then(|absolute| longest_home(&absolute, module_paths));
+            match reached {
+                Some((home, rest)) => {
+                    let target = if rest.is_empty() {
+                        home
+                    } else {
+                        join_path(&home, &rest)
+                    };
+                    if module_paths.iter().any(|module| *module == target) {
+                        raw.links.push(target);
+                    }
+                }
+                None => {
+                    if let Some(full) = outside_path(prefix) {
+                        raw.globs.push(full);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Records one leaf name: a path that reaches through a plugin module
+/// borrows the name from that module's bindings, and an outside path
+/// binds directly (issue #42).
+fn bind_leaf(
+    path: &str,
+    bound: &str,
+    looked: &str,
+    module_prefix: &str,
+    module_paths: &[&str],
+    raw: &mut RawImports,
+) {
+    let reached = anchored(path, module_prefix, module_paths)
+        .and_then(|absolute| longest_home(&absolute, module_paths));
+    match reached {
+        Some((home, rest)) if rest == looked => {
+            raw.reborrows
+                .push((bound.to_string(), looked.to_string(), home));
+        }
+        None => {
+            if let Some(full) = outside_path(path) {
+                raw.exact.push((bound.to_string(), full));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The plugin module path an import reaches, resolved against the module
+/// the file sits in: `super` climbs, `self` and `crate` anchor, and an
+/// unqualified first segment is relative only when the crate has a module
+/// by that name — Rust 2018 spells a dependency's path by its extern
+/// name. An import that starts at an outside crate answers `None`.
+fn anchored(path: &str, module_prefix: &str, module_paths: &[&str]) -> Option<String> {
+    if let Some(rest) = path.strip_prefix("crate::") {
+        return Some(rest.to_string());
+    }
+    if let Some(rest) = path.strip_prefix("self::") {
+        return Some(join_path(module_prefix, rest));
+    }
+    if path == "self" {
+        return Some(module_prefix.to_string());
+    }
+    let mut target = module_prefix.to_string();
+    let mut rest = path;
+    let mut climbed = false;
+    while let Some(tail) = rest.strip_prefix("super::") {
+        target = parent_module(&target)?;
+        rest = tail;
+        climbed = true;
+    }
+    if rest == "super" {
+        return parent_module(&target);
+    }
+    if climbed {
+        return Some(join_path(&target, rest));
+    }
+    let first = rest.split("::").next().unwrap_or(rest);
+    let home = join_path(module_prefix, first);
+    module_paths
+        .iter()
+        .any(|module| *module == home)
+        .then(|| join_path(module_prefix, rest))
+}
+
+/// The longest plugin module prefix a path reaches through, with the
+/// segments the import spells past it.
+fn longest_home(path: &str, module_paths: &[&str]) -> Option<(String, String)> {
+    let segments: Vec<&str> = path.split("::").collect();
+    for cut in (1..=segments.len()).rev() {
+        let home = segments[..cut].join("::");
+        if module_paths.iter().any(|module| *module == home) {
+            return Some((home, segments[cut..].join("::")));
+        }
+    }
+    None
+}
+
+/// The module above the one a file sits in, or `None` at the crate root.
+fn parent_module(module_prefix: &str) -> Option<String> {
+    if module_prefix.is_empty() {
+        return None;
+    }
+    match module_prefix.rfind("::") {
+        Some(split) => Some(module_prefix[..split].to_string()),
+        None => Some(String::new()),
+    }
+}
+
+/// The outside path an import spells, when it reaches through no plugin
+/// module: `crate::` anchors at the root, and everything else stands as
+/// written because it names a dependency's public surface.
+fn outside_path(path: &str) -> Option<String> {
+    if path.is_empty() || path.starts_with("super") || path.starts_with("self") {
+        return None;
+    }
+    if let Some(rest) = path.strip_prefix("crate::") {
+        return Some(rest.to_string());
+    }
+    Some(path.to_string())
+}
+
+/// Appends one import segment to a dotted module path.
+fn join_path(prefix: &str, segment: &str) -> String {
+    if prefix.is_empty() {
+        segment.to_string()
+    } else {
+        format!("{prefix}::{segment}")
+    }
+}
+
+/// The seam one parameter or return crosses: the vocabulary spelling, and
+/// the path generated text names when it builds the type from its slot
+/// through `from_raw` (issue #42).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SeamSite {
+    spelling: &'static str,
+    path: String,
+}
+
+/// The vocabulary spelling for a bare type name, or `None` when the wrapper
+/// knows no seam for it.
+fn seam_vocab(spelling: &str) -> Option<&'static str> {
+    SEAM_VOCABULARY
+        .iter()
+        .copied()
+        .find(|known| *known == spelling)
+}
+
+/// The spelling of the last segment of a module-qualified type: the name the
+/// classifier looks up in the vocabulary.
+fn vocabulary_last(spelling: &str) -> &str {
+    spelling.split("::").last().unwrap_or(spelling)
+}
+
+/// The named seam behind a parameter or return type, with its construction
+/// path resolved from the plugin file's own imports (issue #42). An exact
+/// import names the path, a single whole-module glob borrows the spelling
+/// from the glob module, and a module-qualified signature spells the path
+/// itself. Pointer types, whose element may be a seam type but travels
+/// as-is, answer `None`, as does a vocabulary spelling the file imports
+/// nowhere: the export stays bare and the report names that reason.
+fn seam_for_type(ty: &Type, imports: &FileImports) -> Option<SeamSite> {
+    let use_path = match ty {
+        Type::Path(ty_path)
+            if ty_path.path.leading_colon.is_none()
+                && ty_path
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|last| last.arguments.is_empty()) =>
+        {
+            &ty_path.path
+        }
+        _ => return None,
+    };
+    let last = use_path.segments.last()?;
+    let last_ident = last.ident.to_string();
+    let spelling = seam_vocab(&last_ident)?;
+    let segments: Vec<String> = use_path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    let path = if segments.len() == 1 {
+        imports
+            .exact
+            .iter()
+            .find(|(bound, _)| *bound == last_ident)
+            .map(|(_, full)| full.clone())
+            // One glob import means the file resolves the spelling from a
+            // module; two leave codegen guessing, and the export stays
+            // bare.
+            .or_else(|| {
+                (imports.globs.len() == 1).then(|| format!("{}::{spelling}", imports.globs[0]))
+            })?
+    } else {
+        // The signature itself module-qualifies the seam: the spelling
+        // writes the construction path generated text at the crate root
+        // can name. A spelling that leads `self` or `super` resolves
+        // beside the plugin file's module, which the same text cannot
+        // reach: the seam goes unresolved and the export stays bare. A
+        // qualified plugin-relative spelling, like `global::HLOCAL` in a
+        // submodule file, resolves to another module at the crate root
+        // and compiles no better; no plugin signature spells a seam that
+        // way today, and it stays unresolvable text.
+        if matches!(segments[0].as_str(), "self" | "super") {
+            return None;
+        }
+        segments.join("::")
+    };
+    Some(SeamSite { spelling, path })
 }
 
 fn scalar_type_name(ty: &Type) -> Option<String> {
@@ -414,6 +677,7 @@ const FLOAT_CLASS_SPELLINGS: &[&str] = &["f32", "f64", "c_float", "c_double"];
 enum NonScalarSlot {
     FloatClass,
     ByValueStruct,
+    UnresolvedSeam,
     Opaque,
     Diverging,
 }
@@ -422,7 +686,7 @@ enum NonScalarSlot {
 /// the slot travels as-is — any pointer, or a spelling the wrapper carries
 /// through — and otherwise the shape that keeps the export bare with the
 /// spelling the classification report names.
-fn non_scalar_slot(ty: &Type) -> Option<(NonScalarSlot, String)> {
+fn non_scalar_slot(ty: &Type, imports: &FileImports) -> Option<(NonScalarSlot, String)> {
     // A diverging return has no slot to carry an answer, and its shape
     // reads nothing like the scalar families.
     if matches!(ty, Type::Never(_)) {
@@ -430,15 +694,23 @@ fn non_scalar_slot(ty: &Type) -> Option<(NonScalarSlot, String)> {
     }
     match scalar_type_name(ty) {
         // Any pointer, element of any shape, travels as a scalar slot.
-        Some(spelling) if spelling.starts_with('*') => None,
-        Some(spelling) if WRAPABLE_SPELLINGS.contains(&spelling.as_str()) => None,
-        Some(spelling) if FLOAT_CLASS_SPELLINGS.contains(&spelling.as_str()) => {
-            Some((NonScalarSlot::FloatClass, spelling))
+        Some(ref spelling) if spelling.starts_with('*') => None,
+        Some(ref spelling) if WRAPABLE_SPELLINGS.contains(&spelling.as_str()) => None,
+        Some(ref spelling) if FLOAT_CLASS_SPELLINGS.contains(&spelling.as_str()) => {
+            Some((NonScalarSlot::FloatClass, spelling.clone()))
         }
-        // A named seam in the vocabulary crosses the scalar slot through
-        // the wrapper's construction, not a bare registration (issue #39).
-        Some(spelling) if seam_vocab(&spelling).is_some() => None,
-        Some(spelling) => Some((NonScalarSlot::ByValueStruct, spelling)),
+        Some(spelling) => match seam_for_type(ty, imports) {
+            // A named seam in the vocabulary crosses the scalar slot
+            // through the wrapper's construction, not a bare registration
+            // (issue #39). A spelling the file never imports keeps the
+            // export bare: the wrapper cannot name a type the file gives
+            // codegen no way to resolve (issue #42).
+            Some(_) => None,
+            None if seam_vocab(vocabulary_last(&spelling)).is_some() => {
+                Some((NonScalarSlot::UnresolvedSeam, spelling))
+            }
+            None => Some((NonScalarSlot::ByValueStruct, spelling)),
+        },
         None => Some((NonScalarSlot::Opaque, type_spelling(ty))),
     }
 }
@@ -450,6 +722,7 @@ fn slot_reason(slot: NonScalarSlot, position: &str, spelling: &str) -> String {
     let shape = match slot {
         NonScalarSlot::FloatClass => "float-class",
         NonScalarSlot::ByValueStruct => "by-value struct",
+        NonScalarSlot::UnresolvedSeam => "unresolved seam",
         NonScalarSlot::Opaque => "non-scalar",
         NonScalarSlot::Diverging => "diverging",
     };
@@ -495,7 +768,7 @@ fn type_spelling(ty: &Type) -> String {
     }
 }
 
-fn export_signature(sig: &Signature) -> ExportSignature {
+fn export_signature(sig: &Signature, imports: &FileImports) -> ExportSignature {
     let mut arity = 0;
     let mut bare_reasons = Vec::new();
     let mut param_seams = Vec::new();
@@ -512,8 +785,8 @@ fn export_signature(sig: &Signature) -> ExportSignature {
                 // Parameter spellings only feed the classification: the
                 // wrapper's slot list lands in the emitted shape instead.
                 arity += 1;
-                param_seams.push(seam_for_type(&typed.ty));
-                if let Some((slot, spelling)) = non_scalar_slot(&typed.ty) {
+                param_seams.push(seam_for_type(&typed.ty, imports));
+                if let Some((slot, spelling)) = non_scalar_slot(&typed.ty, imports) {
                     bare_reasons.push(slot_reason(slot, "parameter", &spelling));
                 }
             }
@@ -529,10 +802,10 @@ fn export_signature(sig: &Signature) -> ExportSignature {
                 None
             } else {
                 let spelling = type_spelling(ty);
-                if let Some((slot, slot_spelling)) = non_scalar_slot(ty) {
+                if let Some((slot, slot_spelling)) = non_scalar_slot(ty, imports) {
                     bare_reasons.push(slot_reason(slot, "return", &slot_spelling));
                 }
-                return_seam = seam_for_type(ty);
+                return_seam = seam_for_type(ty, imports);
                 Some(spelling)
             }
         }
@@ -816,6 +1089,11 @@ fn parse_attribute_exports(
         return Ok((exports, failures));
     }
 
+    // Generated files sit at the crate root, so a child module's
+    // `use super::*` must resolve to what its parent imported: parse
+    // every file first, then follow the module links once every module
+    // sits in scope (issue #42).
+    let mut parsed_files = Vec::new();
     for file_path in collect_rs_files(&src_dir)? {
         println!("cargo:rerun-if-changed={}", file_path.display());
         let source = fs::read_to_string(&file_path)
@@ -823,13 +1101,23 @@ fn parse_attribute_exports(
         let parsed = syn::parse_file(&source)
             .map_err(|error| format!("failed to parse {}: {error}", file_path.display()))?;
         let module_prefix = module_prefix_for_file(&src_dir, &file_path)?;
+        parsed_files.push((file_path, module_prefix, parsed));
+    }
+    let parsed = parsed_files
+        .iter()
+        .map(|(_, module_prefix, file)| (module_prefix.clone(), file))
+        .collect::<Vec<(String, &syn::File)>>();
+    let scopes = collect_module_imports(&parsed);
 
+    for (file_path, module_prefix, parsed) in parsed_files {
+        let imports = scopes.imports_for(&module_prefix);
         for item in parsed.items {
             match item {
                 Item::Fn(item_fn) => parse_attributed_fn(
                     &file_path,
                     &module_prefix,
                     &item_fn,
+                    &imports,
                     default_dll_names,
                     &mut exports,
                     &mut failures,
@@ -884,6 +1172,7 @@ fn parse_attributed_fn(
     file_path: &Path,
     module_prefix: &str,
     item_fn: &syn::ItemFn,
+    imports: &FileImports,
     default_dll_names: &[String],
     exports: &mut Vec<AttributeExport>,
     failures: &mut Vec<String>,
@@ -957,7 +1246,7 @@ fn parse_attributed_fn(
         dll_names,
         status: attrs.status.expect("checked above"),
         ordinal: attrs.ordinal,
-        signature: Some(export_signature(&item_fn.sig)),
+        signature: Some(export_signature(&item_fn.sig, imports)),
         source,
     });
 }
@@ -1349,27 +1638,22 @@ fn recorded_registration(export: &AttributeExport, signature: &ExportSignature) 
         .collect();
     // A signature with a named seam crosses the recording wrapper (issue
     // #39): the parameter expressions carry each slot into the real
-    // parameter — a vocabulary entry builds through its `from_raw` seam (or
-    // the `pub` field), spelled through the vocabulary path so the
-    // generated file resolves it — and the return marker tells the wrapper
-    // how to widen the answer before the slot type carries it. The marker
-    // is a literal token, not an expression: only the wrapper body names
-    // `retval`, so the generated text stays hygienic. The guest's calling
-    // convention rides the same arity-sized slot list, so one slot per
-    // parameter either way.
+    // parameter — a seam site builds through the `from_raw` seam of the
+    // path the plugin file's imports resolve, so the generated file names
+    // the type the file itself sees (issue #42) — and the return marker
+    // tells the wrapper how to widen the answer before the slot type
+    // carries it. The marker is a literal token, not an expression: only
+    // the wrapper body names `retval`, so the generated text stays
+    // hygienic. The guest's calling convention rides the same arity-sized
+    // slot list, so one slot per parameter either way.
     let crosses_named_seam =
         signature.return_seam.is_some() || signature.param_seams.iter().any(Option::is_some);
     let shape = if crosses_named_seam {
         let params: Vec<String> = args
             .iter()
             .enumerate()
-            .map(|(index, arg)| match signature.param_seams[index] {
-                Some(entry) if entry.pub_field => {
-                    format!("{}({arg} as _)", entry.path)
-                }
-                Some(entry) => {
-                    format!("{}::from_raw({arg} as _)", entry.path)
-                }
+            .map(|(index, arg)| match &signature.param_seams[index] {
+                Some(site) => format!("{}::from_raw({arg} as _)", site.path),
                 None => format!("{arg} as _"),
             })
             .collect();
@@ -1606,8 +1890,9 @@ fn generate_trait_methods(exports: &[AttributeExport]) -> (String, String, Strin
 #[cfg(test)]
 mod tests {
     use super::{
-        AttributeExport, AttributeExportKind, ExportStatus, duplicate_ordinal_failures,
-        generate_trait_methods, parse_attributed_fn, parse_export_attributes, seam_vocab,
+        AttributeExport, AttributeExportKind, ExportStatus, FileImports, RawImports, SeamSite,
+        collect_module_imports, duplicate_ordinal_failures, generate_trait_methods,
+        parse_attributed_fn, parse_export_attributes, record_use_tree, seam_vocab,
         unwrapped_reports,
     };
 
@@ -1643,6 +1928,7 @@ mod tests {
             std::path::Path::new("src/lib.rs"),
             "",
             &item_fn,
+            &FileImports::default(),
             &["test.dll".to_string()],
             &mut exports,
             &mut failures,
@@ -1683,6 +1969,7 @@ mod tests {
             std::path::Path::new("src/lib.rs"),
             "",
             &item_fn,
+            &FileImports::default(),
             &["test.dll".to_string()],
             &mut exports,
             &mut failures,
@@ -1728,17 +2015,48 @@ mod tests {
     }
 
     fn parse_fn(item_fn: &syn::ItemFn) -> (Vec<AttributeExport>, Vec<String>) {
+        parse_fn_with_imports(item_fn, &[])
+    }
+
+    /// Parses one attributed function with the given `use` statements
+    /// standing above it, as if the file spelling the signature opened
+    /// those names (issue #42).
+    fn parse_fn_with_imports(
+        item_fn: &syn::ItemFn,
+        use_sources: &[&str],
+    ) -> (Vec<AttributeExport>, Vec<String>) {
+        let mut raw = RawImports::default();
+        for use_source in use_sources {
+            let use_item = syn::parse_str::<syn::ItemUse>(use_source)
+                .unwrap_or_else(|error| panic!("failed to parse {use_source}: {error}"));
+            record_use_tree(&use_item.tree, "", "", &[], &mut raw);
+        }
+        let imports = FileImports {
+            exact: raw.exact,
+            globs: raw.globs,
+        };
         let mut exports = Vec::new();
         let mut failures = Vec::new();
         parse_attributed_fn(
             std::path::Path::new("src/lib.rs"),
             "",
             item_fn,
+            &imports,
             &["test.dll".to_string()],
             &mut exports,
             &mut failures,
         );
         (exports, failures)
+    }
+
+    /// The seam site a signature's classification is expected to land: the
+    /// vocabulary spelling plus the construction path the file's imports
+    /// resolve.
+    fn seam_site(spelling: &str, path: &str) -> SeamSite {
+        SeamSite {
+            spelling: seam_vocab(spelling).expect("spelling sits in the vocabulary"),
+            path: path.to_string(),
+        }
     }
 
     #[test]
@@ -2007,45 +2325,26 @@ mod tests {
     }
 
     #[test]
-    fn vocabulary_entries_carry_their_raw_seam() {
-        // Each vocabulary entry knows its raw slot type and its rine-types
-        // path, and `BOOL` builds through its `pub` field rather than a
-        // `from_raw` seam.
-        let entry = seam_vocab("BOOL").expect("BOOL sits in the vocabulary");
-        assert_eq!(entry.raw, "i32");
-        assert_eq!(entry.path, "rine_types::errors::BOOL");
-        assert!(entry.pub_field, "BOOL crosses through its `pub` field");
-        let entry = seam_vocab("HANDLE").expect("HANDLE sits in the vocabulary");
-        assert_eq!(entry.raw, "isize");
-        assert_eq!(entry.path, "rine_types::handles::HANDLE");
-        assert_eq!(seam_vocab("HWND").expect("HWND").raw, "usize");
+    fn the_vocabulary_names_the_seam_spellings() {
+        // Issue #42: the table lists bare spellings only — the plugin
+        // file's imports supply the construction path and the newtype's own
+        // methods supply construction, so no entry restates rine-types.
+        assert_eq!(seam_vocab("BOOL"), Some("BOOL"));
+        assert_eq!(seam_vocab("HANDLE"), Some("HANDLE"));
+        assert_eq!(seam_vocab("LCID"), Some("LCID"));
+        assert_eq!(seam_vocab("LPSYSTEMTIME"), Some("LPSYSTEMTIME"));
         assert!(
             seam_vocab("POINT").is_none(),
-            "a spelling the vocabulary does not know stays bare"
+            "a spelling the vocabulary does not name stays bare"
         );
     }
 
     #[test]
     fn locale_and_time_spellings_cross_their_seams() {
-        // Issue #41: the locale spellings are `pub`-field newtypes the
-        // wrapper builds like `BOOL`, and `LPSYSTEMTIME` carries the
-        // `from_raw` seam the string pointers carry.
-        let entry = seam_vocab("LCID").expect("LCID sits in the vocabulary");
-        assert_eq!(entry.raw, "u32");
-        assert_eq!(entry.path, "rine_types::locale::LCID");
-        assert!(entry.pub_field, "LCID crosses through its `pub` field");
-        let entry = seam_vocab("LCTYPE").expect("LCTYPE sits in the vocabulary");
-        assert_eq!(entry.raw, "u32");
-        assert_eq!(entry.path, "rine_types::locale::LCTYPE");
-        assert!(entry.pub_field, "LCTYPE crosses through its `pub` field");
-        let entry = seam_vocab("LPSYSTEMTIME").expect("LPSYSTEMTIME sits in the vocabulary");
-        assert_eq!(entry.raw, "*mut SYSTEMTIME");
-        assert_eq!(entry.path, "rine_types::date_time::LPSYSTEMTIME");
-        assert!(
-            !entry.pub_field,
-            "LPSYSTEMTIME crosses through its `from_raw` seam"
-        );
-
+        // Issue #41 carried over: the wrapper builds the locale spellings
+        // through the `from_raw`/`as_raw` pair each locale newtype carries,
+        // exactly like the string pointers. The construction path comes
+        // from the file's group import (issue #42).
         let item_fn = syn::parse_quote! {
             #[stubbed]
             pub unsafe extern "win64" fn GetDateFormatA(
@@ -2055,7 +2354,8 @@ mod tests {
                 0
             }
         };
-        let (exports, failures) = parse_fn(&item_fn);
+        let (exports, failures) =
+            parse_fn_with_imports(&item_fn, &["use rine_types::locale::{LCID, LCTYPE};"]);
         assert!(failures.is_empty(), "{failures:?}");
         let signature = exports[0].signature.as_ref().expect("signature");
         assert!(signature.wrapable, "locale seams cross the wrapper");
@@ -2063,10 +2363,10 @@ mod tests {
         assert!(
             stubs_expr.contains(
                 "recorded_export!(\"test.dll\", \"GetDateFormatA\", \"stubbed\", \
-                 seam(rine_types::locale::LCID(arg0 as _), \
-                 rine_types::locale::LCTYPE(arg1 as _)), widened_ret(),"
+                 seam(rine_types::locale::LCID::from_raw(arg0 as _), \
+                 rine_types::locale::LCTYPE::from_raw(arg1 as _)), widened_ret(),"
             ),
-            "the wrapper carries the pub-field constructions: {stubs_expr}"
+            "the wrapper builds the locale seams from the group import: {stubs_expr}"
         );
     }
 
@@ -2091,7 +2391,13 @@ mod tests {
             }
         };
         let (mut exports, mut failures) = parse_fn(&item_fn);
-        let (mut partial_exports, partial_failures) = parse_fn(&partial);
+        let (mut partial_exports, partial_failures) = parse_fn_with_imports(
+            &partial,
+            &[
+                "use rine_types::windows::HWND;",
+                "use rine_types::strings::LPCSTR;",
+            ],
+        );
         failures.extend(partial_failures);
         exports.append(&mut partial_exports);
         assert!(failures.is_empty(), "{failures:?}");
@@ -2149,7 +2455,8 @@ mod tests {
                 0
             }
         };
-        let (exports, failures) = parse_fn(&item_fn);
+        let (exports, failures) =
+            parse_fn_with_imports(&item_fn, &["use rine_types::handles::HANDLE;"]);
         assert!(failures.is_empty(), "{failures:?}");
         let signature = exports[0].signature.as_ref().expect("signature");
         assert_eq!(signature.arity, 2);
@@ -2157,7 +2464,13 @@ mod tests {
             signature.wrapable,
             "a vocabulary seam crosses the wrapper: {signature:?}"
         );
-        assert_eq!(signature.param_seams, vec![seam_vocab("HANDLE"), None]);
+        assert_eq!(
+            signature.param_seams,
+            vec![
+                Some(seam_site("HANDLE", "rine_types::handles::HANDLE")),
+                None,
+            ]
+        );
         assert_eq!(signature.return_seam, None);
 
         let (exports_expr, _, _) = generate_trait_methods(&exports);
@@ -2192,6 +2505,195 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_module_glob_resolves_the_seam_spelling() {
+        // The user32 files pull the handle spellings from one glob
+        // import. Generated text borrows the seam name from that glob's
+        // module.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn draw_bridge(hdc: HDC) -> HWND {
+                HWND::NULL
+            }
+        };
+        let (exports, failures) = parse_fn_with_imports(&item_fn, &["use rine_types::windows::*;"]);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert_eq!(
+            signature.param_seams,
+            vec![Some(seam_site("HDC", "rine_types::windows::HDC"))]
+        );
+        assert_eq!(
+            signature.return_seam,
+            Some(seam_site("HWND", "rine_types::windows::HWND"))
+        );
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr
+                .contains("seam(rine_types::windows::HDC::from_raw(arg0 as _)), as_raw_ret()"),
+            "the glob module supplies the construction path: {exports_expr}"
+        );
+    }
+
+    #[test]
+    fn a_module_qualified_seam_names_its_own_path() {
+        // A signature that module-qualifies its seam writes the
+        // construction path right into the source.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn set_truth(value: rine_types::errors::BOOL) -> u32 {
+                0
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert!(signature.wrapable, "the qualified seam resolves itself");
+        assert_eq!(
+            signature.param_seams,
+            vec![Some(seam_site("BOOL", "rine_types::errors::BOOL"))]
+        );
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr.contains("seam(rine_types::errors::BOOL::from_raw(arg0 as _))"),
+            "the signature's own spelling lands: {exports_expr}"
+        );
+    }
+
+    #[test]
+    fn a_super_qualified_seam_keeps_its_bare_registration() {
+        // A signature that names a seam relative to its own module writes
+        // a path generated text at the crate root cannot resolve: the
+        // export stays bare and the report names the seam unresolved.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn keep_bare(handle: super::HANDLE) -> u32 {
+                0
+            }
+        };
+        let (exports, failures) =
+            parse_fn_with_imports(&item_fn, &["use rine_types::handles::HANDLE;"]);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert!(
+            !signature.wrapable,
+            "a module-relative spelling cannot build"
+        );
+        assert_eq!(
+            signature.bare_reasons,
+            vec!["unresolved seam parameter `super::HANDLE`".to_string()]
+        );
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr.contains("as_win_api!(keep_bare)"),
+            "bare entry kept: {exports_expr}"
+        );
+    }
+
+    #[test]
+    fn an_unimported_seam_spelling_keeps_its_bare_registration() {
+        // A file that spells a vocabulary name without importing it never
+        // compiles, and codegen cannot name the type either: the export
+        // stays bare and the report says the seam went unresolved.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn keep_it_bare(handle: HANDLE) -> u32 {
+                0
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert!(!signature.wrapable, "an unimported seam cannot build");
+        assert_eq!(
+            signature.bare_reasons,
+            vec!["unresolved seam parameter `HANDLE`".to_string()]
+        );
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr.contains("as_win_api!(keep_it_bare)"),
+            "bare entry kept: {exports_expr}"
+        );
+    }
+
+    #[test]
+    fn a_super_glob_borrows_the_imports_of_the_parent_module() {
+        // The kernel32 memory files pull handle spellings through `use
+        // super::*;`: generated text at the crate root cannot name the
+        // parent's private imports, so the child borrows the outside path
+        // the parent imported instead (issue #42).
+        let parent: syn::File = syn::parse_str(
+            "use rine_types::errors::BOOL;
+             use rine_types::handles::{HANDLE, HGLOBAL, HLOCAL};",
+        )
+        .expect("a parent file");
+        let child: syn::File = syn::parse_str(
+            "use super::*;
+             use super::HLOCAL;",
+        )
+        .expect("a child file");
+        let scopes = collect_module_imports(&[
+            ("memory".to_string(), &parent),
+            ("memory::global".to_string(), &child),
+        ]);
+        let imports = scopes.imports_for("memory::global");
+        assert_eq!(
+            imports
+                .exact
+                .iter()
+                .find(|(bound, _)| bound == "HGLOBAL")
+                .expect("the glob chain borrows the parent's exact import"),
+            &(
+                "HGLOBAL".to_string(),
+                "rine_types::handles::HGLOBAL".to_string()
+            ),
+        );
+        assert_eq!(
+            imports
+                .exact
+                .iter()
+                .find(|(bound, _)| bound == "HLOCAL")
+                .expect("a reborrowed name lands on the home module's path"),
+            &(
+                "HLOCAL".to_string(),
+                "rine_types::handles::HLOCAL".to_string()
+            ),
+        );
+        assert!(
+            imports.globs.is_empty(),
+            "the parent borrows no outside globs"
+        );
+
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn unlock(mem: HGLOBAL) -> u32 {
+                0
+            }
+        };
+        let mut exports = Vec::new();
+        let mut failures = Vec::new();
+        parse_attributed_fn(
+            std::path::Path::new("src/memory/global.rs"),
+            "memory::global",
+            &item_fn,
+            &imports,
+            &["test.dll".to_string()],
+            &mut exports,
+            &mut failures,
+        );
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert_eq!(
+            signature.param_seams,
+            vec![Some(seam_site("HGLOBAL", "rine_types::handles::HGLOBAL"))]
+        );
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr.contains("seam(rine_types::handles::HGLOBAL::from_raw(arg0 as _))"),
+            "the borrowed outside path lands in the wrapper: {exports_expr}"
+        );
+    }
+
+    #[test]
     fn seam_returns_widen_through_the_as_raw_marker() {
         // The wrapper widens a seam-typed return through `as_raw` before
         // the slot type carries it: one slot in, built by `from_raw`,
@@ -2203,10 +2705,14 @@ mod tests {
                 HFILE::NULL
             }
         };
-        let (exports, failures) = parse_fn(&item_fn);
+        let (exports, failures) =
+            parse_fn_with_imports(&item_fn, &["use rine_types::handles::HFILE;"]);
         assert!(failures.is_empty(), "{failures:?}");
         let signature = exports[0].signature.as_ref().expect("signature");
-        assert_eq!(signature.return_seam, seam_vocab("HFILE"));
+        assert_eq!(
+            signature.return_seam,
+            Some(seam_site("HFILE", "rine_types::handles::HFILE"))
+        );
 
         let (exports_expr, _, _) = generate_trait_methods(&exports);
         assert!(
@@ -2220,26 +2726,27 @@ mod tests {
     }
 
     #[test]
-    fn bool_crosses_through_its_pub_field() {
-        // The vocabulary entry for BOOL builds from the slot through the
-        // `pub` field, and widens a BOOL return through the `as_raw` seam
-        // the rine-types BOOL carries beside the handle seams.
+    fn bool_crosses_through_its_from_raw_seam() {
+        // Issue #42: the rine-types BOOL carries its own `from_raw` seam
+        // beside the `as_raw` seam, so the wrapper builds a BOOL parameter
+        // through the method pair like every other named seam.
         let item_fn = syn::parse_quote! {
             #[implemented]
             pub unsafe extern "win64" fn keep(flag: BOOL) -> BOOL {
                 BOOL::FALSE
             }
         };
-        let (exports, failures) = parse_fn(&item_fn);
+        let (exports, failures) =
+            parse_fn_with_imports(&item_fn, &["use rine_types::errors::BOOL;"]);
         assert!(failures.is_empty(), "{failures:?}");
         let (exports_expr, _, _) = generate_trait_methods(&exports);
         assert!(
             exports_expr.contains(
                 "rine_dlls::recorded_export!(\"test.dll\", \"keep\", \
-                 \"implemented\", seam(rine_types::errors::BOOL(arg0 as _)), \
+                 \"implemented\", seam(rine_types::errors::BOOL::from_raw(arg0 as _)), \
                  as_raw_ret(), \"win64\", keep, arg0)"
             ),
-            "the pub field crosses without a method: {exports_expr}"
+            "the method seam crosses instead of a field: {exports_expr}"
         );
     }
 
@@ -2251,7 +2758,8 @@ mod tests {
             #[implemented]
             pub unsafe extern "win64" fn close(handle: HANDLE) {}
         };
-        let (exports, failures) = parse_fn(&item_fn);
+        let (exports, failures) =
+            parse_fn_with_imports(&item_fn, &["use rine_types::handles::HANDLE;"]);
         assert!(failures.is_empty(), "{failures:?}");
         let (exports_expr, _, _) = generate_trait_methods(&exports);
         assert!(
@@ -2350,22 +2858,11 @@ mod tests {
 
     #[test]
     fn string_pointer_spellings_cross_the_wrapper() {
-        // Issue #40: the four string-pointer spellings sit in the seam
-        // vocabulary too — each entry knows its raw pointer type — and an
-        // export spelled with them builds every parameter from its slot.
-        for (spelling, raw) in [
-            ("LPCSTR", "*const u8"),
-            ("LPSTR", "*mut u8"),
-            ("LPWSTR", "*mut u16"),
-            ("LPCWSTR", "*const u16"),
-        ] {
-            let entry = seam_vocab(spelling).expect(spelling);
-            assert_eq!(entry.raw, raw);
-            assert_eq!(
-                entry.path,
-                format!("rine_types::strings::{spelling}"),
-                "the vocabulary path lands the rine-types newtype"
-            );
+        // Issue #40 carried over: the four string-pointer spellings sit in
+        // the seam vocabulary too, and an export spelled with them builds
+        // every parameter from the path its file imports (issue #42).
+        for spelling in ["LPCSTR", "LPSTR", "LPWSTR", "LPCWSTR"] {
+            assert_eq!(seam_vocab(spelling), Some(spelling));
         }
 
         let item_fn = syn::parse_quote! {
@@ -2377,15 +2874,27 @@ mod tests {
                 BOOL::FALSE
             }
         };
-        let (exports, failures) = parse_fn(&item_fn);
+        let (exports, failures) = parse_fn_with_imports(
+            &item_fn,
+            &[
+                "use rine_types::errors::BOOL;",
+                "use rine_types::strings::LPCSTR;",
+            ],
+        );
         assert!(failures.is_empty(), "{failures:?}");
         let signature = exports[0].signature.as_ref().expect("signature");
         assert!(signature.wrapable, "string seams cross the wrapper");
         assert_eq!(
             signature.param_seams,
-            vec![seam_vocab("LPCSTR"), seam_vocab("LPCSTR")]
+            vec![
+                Some(seam_site("LPCSTR", "rine_types::strings::LPCSTR")),
+                Some(seam_site("LPCSTR", "rine_types::strings::LPCSTR")),
+            ]
         );
-        assert_eq!(signature.return_seam, seam_vocab("BOOL"));
+        assert_eq!(
+            signature.return_seam,
+            Some(seam_site("BOOL", "rine_types::errors::BOOL"))
+        );
 
         let (exports_expr, _, _) = generate_trait_methods(&exports);
         assert!(
@@ -2412,10 +2921,14 @@ mod tests {
                 destination
             }
         };
-        let (exports, failures) = parse_fn(&item_fn);
+        let (exports, failures) =
+            parse_fn_with_imports(&item_fn, &["use rine_types::strings::{LPSTR, LPCSTR};"]);
         assert!(failures.is_empty(), "{failures:?}");
         let signature = exports[0].signature.as_ref().expect("signature");
-        assert_eq!(signature.return_seam, seam_vocab("LPSTR"));
+        assert_eq!(
+            signature.return_seam,
+            Some(seam_site("LPSTR", "rine_types::strings::LPSTR"))
+        );
 
         let (exports_expr, _, _) = generate_trait_methods(&exports);
         assert!(
@@ -2438,7 +2951,8 @@ mod tests {
                 0
             }
         };
-        let (exports, failures) = parse_fn(&stub);
+        let (exports, failures) =
+            parse_fn_with_imports(&stub, &["use rine_types::handles::HFILE;"]);
         assert!(failures.is_empty(), "{failures:?}");
 
         let (_, stubs_expr, _) = generate_trait_methods(&exports);

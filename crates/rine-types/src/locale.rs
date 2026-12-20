@@ -2,9 +2,43 @@
 #[repr(transparent)]
 pub struct LCID(pub u32);
 
+impl LCID {
+    /// Build an LCID from the raw u32 a guest slot carries, spelled like
+    /// the `from_raw` seam of the handle newtypes so a recording wrapper
+    /// builds a locale parameter through the seam pair.
+    #[inline]
+    pub const fn from_raw(value: u32) -> Self {
+        Self(value)
+    }
+
+    /// The raw u32 this LCID wraps, widening the slot the `from_raw`
+    /// seam built.
+    #[inline]
+    pub const fn as_raw(self) -> u32 {
+        self.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct LCTYPE(pub u32);
+
+impl LCTYPE {
+    /// Build an LCTYPE from the raw u32 a guest slot carries, spelled like
+    /// the `from_raw` seam of the handle newtypes so a recording wrapper
+    /// builds a locale parameter through the seam pair.
+    #[inline]
+    pub const fn from_raw(value: u32) -> Self {
+        Self(value)
+    }
+
+    /// The raw u32 this LCTYPE wraps, widening the slot the `from_raw`
+    /// seam built.
+    #[inline]
+    pub const fn as_raw(self) -> u32 {
+        self.0
+    }
+}
 
 // SAFETY: The `lconv` struct is always used behind a process-lifetime static.
 // The raw pointers within point to leaked, never-mutated C strings, making

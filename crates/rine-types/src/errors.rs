@@ -66,6 +66,14 @@ impl BOOL {
     pub const fn as_raw(self) -> i32 {
         self.0
     }
+
+    /// Build a BOOL from the raw i32 a guest slot carries, spelled like the
+    /// `from_raw` seam of the handle newtypes, so a recording wrapper builds
+    /// a BOOL parameter the way it builds any other named seam.
+    #[inline]
+    pub const fn from_raw(value: i32) -> Self {
+        Self(value)
+    }
 }
 
 impl From<bool> for BOOL {
