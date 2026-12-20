@@ -241,11 +241,11 @@ fn main() {
                                 apply_event(&mut snap, event);
                             }
                             // A run's PE arrived: the window names the run too.
-                            if let DevEvent::PeLoaded { exe_path, .. } = event {
-                                if let Some(window) = handle.get_webview_window("main") {
-                                    let _ = window
-                                        .set_title(&run_window_title(std::path::Path::new(exe_path)));
-                                }
+                            if let DevEvent::PeLoaded { exe_path, .. } = event
+                                && let Some(window) = handle.get_webview_window("main")
+                            {
+                                let _ = window
+                                    .set_title(&run_window_title(std::path::Path::new(exe_path)));
                             }
                             let _ = handle.emit("dev-event", event);
                         }
