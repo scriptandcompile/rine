@@ -1073,9 +1073,11 @@ fn parse_string_literal(expr: &Expr) -> Result<String, String> {
     Ok(lit.value())
 }
 
-/// The `recorded_export!` call that registers the wrapper for a wrapable
-/// implemented export (issue #34). The wrapper declares one scalar slot per
-/// parameter, named `arg0..argN` here, so the arity lands in the shape.
+/// The `recorded_export!` call that registers the recording wrapper for a
+/// wrapable export (issues #34 and #35). The wrapper declares one scalar
+/// slot per parameter, named `arg0..argN` here, so the arity lands in the
+/// shape. The export's own maturity tag rides along, naming the API the
+/// guest called: `implemented`, `partial`, or `stubbed`.
 fn recorded_registration(export: &AttributeExport, signature: &ExportSignature) -> String {
     let dll = export.dll_names.first().cloned().unwrap_or_default();
     // The wrapper widens the return to a u64 slot, or reports void when the
@@ -1094,8 +1096,11 @@ fn recorded_registration(export: &AttributeExport, signature: &ExportSignature) 
         format!(", {}", args.join(", "))
     };
     format!(
-        "rine_dlls::recorded_export!(\"{dll}\", \"{}\", {shape}, \"{}\", {}{tail})",
-        export.export_name, signature.abi, export.symbol_path
+        "rine_dlls::recorded_export!(\"{dll}\", \"{}\", \"{}\", {shape}, \"{}\", {}{tail})",
+        export.export_name,
+        export.status.as_label(),
+        signature.abi,
+        export.symbol_path
     )
 }
 
@@ -1215,6 +1220,20 @@ fn generate_trait_methods(exports: &[AttributeExport]) -> (String, String, Strin
     exports_expr.push(']');
 
     for export in &stubs {
+        // A wrapable stubbed export registers a recording wrapper beside
+        // its implemented siblings (issue #35): the ApiCall event carries
+        // the `stubbed` maturity tag, so a failing run names the stubbed
+        // API the guest touched.
+        if export.kind == AttributeExportKind::Func
+            && let Some(signature) = export.signature.as_ref().filter(|s| s.wrapable)
+        {
+            let registration = recorded_registration(export, signature);
+            stubs_expr.push_str(&format!(
+                "    rine_dlls::StubExport {{ name: \"{}\", func: {registration} }},\n",
+                export.export_name
+            ));
+            continue;
+        }
         stubs_expr.push_str(&format!(
             "    rine_dlls::StubExport {{ name: \"{}\", func: as_win_api!({}) }},\n",
             export.export_name, export.symbol_path
@@ -1223,6 +1242,18 @@ fn generate_trait_methods(exports: &[AttributeExport]) -> (String, String, Strin
     stubs_expr.push(']');
 
     for export in &partials {
+        // The partial lane mirrors the stub lane: the wrapper's maturity
+        // tag is `partial`, naming the API the guest called (issue #35).
+        if export.kind == AttributeExportKind::Func
+            && let Some(signature) = export.signature.as_ref().filter(|s| s.wrapable)
+        {
+            let registration = recorded_registration(export, signature);
+            partials_expr.push_str(&format!(
+                "    rine_dlls::PartialExport {{ name: \"{}\", func: {registration} }},\n",
+                export.export_name
+            ));
+            continue;
+        }
         partials_expr.push_str(&format!(
             "    rine_dlls::PartialExport {{ name: \"{}\", func: as_win_api!({}) }},\n",
             export.export_name, export.symbol_path
@@ -1409,8 +1440,8 @@ mod tests {
         assert!(
             exports_expr.contains(
                 "rine_dlls::Export::Func(\"GetSystemMetrics\", \
-                 rine_dlls::recorded_export!(\"test.dll\", \"GetSystemMetrics\", scalar, \
-                 \"win64\", GetSystemMetrics, arg0))"
+                 rine_dlls::recorded_export!(\"test.dll\", \"GetSystemMetrics\", \
+                 \"implemented\", scalar, \"win64\", GetSystemMetrics, arg0))"
             ),
             "recording registration emitted: {exports_expr}"
         );
@@ -1433,7 +1464,7 @@ mod tests {
         let (exports_expr, _, _) = generate_trait_methods(&exports);
         assert!(
             exports_expr.contains(
-                "rine_dlls::recorded_export!(\"test.dll\", \"str_args\", void, \
+                "rine_dlls::recorded_export!(\"test.dll\", \"str_args\", \"implemented\", void, \
                  \"win64\", str_args, arg0, arg1)"
             ),
             "arity lands in the shape: {exports_expr}"
@@ -1463,8 +1494,8 @@ mod tests {
         assert!(
             exports_expr.contains(
                 "let __recorded_get_current_process_id = \
-                 rine_dlls::recorded_export!(\"test.dll\", \"GetCurrentProcessId\", scalar, \
-                 \"win64\", GetCurrentProcessId);"
+                 rine_dlls::recorded_export!(\"test.dll\", \"GetCurrentProcessId\", \
+                 \"implemented\", scalar, \"win64\", GetCurrentProcessId);"
             ),
             "the wrapper binds ahead of the table: {exports_expr}"
         );
@@ -1507,6 +1538,84 @@ mod tests {
         assert!(
             exports_expr.contains("as_win_api!(WaitForSingleObject)"),
             "bare entry kept: {exports_expr}"
+        );
+    }
+
+    #[test]
+    fn partial_and_stubbed_lists_record_their_maturity_tags() {
+        // Issue #35: a wrapable export in the `#[partial]` or `#[stubbed]`
+        // attribute lane registers the same recording wrapper the
+        // implemented list uses, carrying its lane's maturity tag.
+        let partial = syn::parse_quote! {
+            #[partial]
+            pub unsafe extern "win64" fn SetBkMode(hdc: usize, mode: i32) -> i32 {
+                0
+            }
+        };
+        let stub = syn::parse_quote! {
+            #[stubbed]
+            pub unsafe extern "win64" fn GetSystemMetrics(n_index: i32) -> i32 {
+                0
+            }
+        };
+        let (mut partial_exports, mut failures) = parse_fn(&partial);
+        let (mut stub_exports, stub_failures) = parse_fn(&stub);
+        failures.extend(stub_failures);
+        partial_exports.append(&mut stub_exports);
+        assert!(failures.is_empty(), "{failures:?}");
+        let exports = partial_exports;
+
+        let (_, stubs_expr, partials_expr) = generate_trait_methods(&exports);
+        assert!(
+            partials_expr.contains(
+                "rine_dlls::PartialExport { name: \"SetBkMode\", func: \
+                 rine_dlls::recorded_export!(\"test.dll\", \"SetBkMode\", \"partial\", scalar, \
+                 \"win64\", SetBkMode, arg0, arg1) }"
+            ),
+            "the partial lane wraps and tags: {partials_expr}"
+        );
+        assert!(
+            stubs_expr.contains(
+                "rine_dlls::StubExport { name: \"GetSystemMetrics\", func: \
+                 rine_dlls::recorded_export!(\"test.dll\", \"GetSystemMetrics\", \"stubbed\", scalar, \
+                 \"win64\", GetSystemMetrics, arg0) }"
+            ),
+            "the stub lane wraps and tags: {stubs_expr}"
+        );
+    }
+
+    #[test]
+    fn newtype_shaped_stubs_and_partials_stay_bare() {
+        // A newtype-shaped signature can't cross a scalar slot: the stub
+        // and partial lanes keep the bare registration beside the wrapped
+        // ones, exactly like the implemented lane.
+        let stub = syn::parse_quote! {
+            #[stubbed]
+            pub unsafe extern "win64" fn _lclose(hfile: HFILE) -> HFILE {
+                0
+            }
+        };
+        let partial = syn::parse_quote! {
+            #[partial]
+            pub unsafe extern "win64" fn LoadLibraryA(file_name: LPCSTR) -> usize {
+                0
+            }
+        };
+        let (mut stub_exports, mut failures) = parse_fn(&stub);
+        let (mut partial_exports, partial_failures) = parse_fn(&partial);
+        failures.extend(partial_failures);
+        stub_exports.append(&mut partial_exports);
+        assert!(failures.is_empty(), "{failures:?}");
+        let exports = stub_exports;
+
+        let (_, stubs_expr, partials_expr) = generate_trait_methods(&exports);
+        assert!(
+            stubs_expr.contains("as_win_api!(_lclose)"),
+            "the bare stub entry stays: {stubs_expr}"
+        );
+        assert!(
+            partials_expr.contains("as_win_api!(LoadLibraryA)"),
+            "the bare partial entry stays: {partials_expr}"
         );
     }
 

@@ -39,7 +39,7 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
-| R4 | **API-call recording** — every registered export wrapped with a call log | `rine-dll-build`, `rine-dlls`, `rine-types`, `rine-channel` | — | `ApiCall` on the socket for scalar-shaped exports landed (#34); carry `partial`/`stubbed` maturity through the wrapper |
+| R4 | **API-call recording** — every registered export wrapped with a call log | `rine-dll-build`, `rine-dlls`, `rine-types`, `rine-channel` | — | `partial`/`stubbed` maturity through the wrapper landed (#35); carry the wrapper over newtype-shaped signatures |
 | R5 | **Hermetic runs + determinism knobs** — no `$HOME` writes, virtual clock, seeded RNG | `rine-types`, `rine-config`, `rine-common-*` (time/env) | R1 | rebase or cherry-pick `golden-harness` |
 | R6 | **Provider ABI as hook/mock framework** — per-export overrides and call-through spies | `rine-dlls`, `rine-runtime-core`, `rine-types` | R2 | ABI v2 sketch: override + call-through descriptors |
 | R7 | **Embedding API** — a typed session builder for driving rine from Rust | `rine` (lib target) | R4, R5 | API sketch mirroring `run.rs:347-546` as a struct |
@@ -83,11 +83,12 @@ every registered export: name, scalar args, return value, and the
 `DevEvent::ApiCall` on the existing socket (`rine-channel`) and/or write
 `trace.json` beside the run.
 
-Landed (#34): the wrapper is `rine_dlls::recorded_export!`, and codegen
-registers it in place of the bare export for implemented exports whose
-signatures are plain scalars or pointers; the event streams on the socket
-as `DevEvent::ApiCall`. Open: the `partial`/`stubbed` maturity tags and
-exports with newtype-shaped signatures.
+Landed (#34, #35): the wrapper is `rine_dlls::recorded_export!`, and codegen
+registers it in place of the bare function for implemented exports and
+inside the `stubs()` and `partials()` lists for exports whose signatures
+are plain scalars or pointers; the wrapper carries its lane's maturity tag
+(`implemented`, `partial`, `stubbed`) and the event streams on the socket as
+`DevEvent::ApiCall`. Open: exports with newtype-shaped signatures.
 
 ### R5 — Hermetic runs + determinism knobs
 

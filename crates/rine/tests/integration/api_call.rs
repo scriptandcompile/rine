@@ -1,6 +1,8 @@
 //! Issue #34: a guest call to an implemented export crosses the recording
 //! wrapper and lands exactly one `ApiCall` event on the dev socket; a run
-//! with no dev socket stays byte-for-byte identical to before.
+//! with no dev socket stays byte-for-byte identical to before. Issue #35:
+//! the wrapper covers the `partials()` and `stubs()` registrations too, so
+//! the event carries the `partial` and `stubbed` maturity tags.
 
 use std::time::Duration;
 
@@ -154,6 +156,71 @@ fn an_implemented_call_lands_one_full_api_call_event() {
         distinct_threads.len() >= 2,
         "the stamps name the calling threads: {tids:?}"
     );
+}
+
+// Issue #35: the generated `partials()` and `stubs()` registrations use the
+// same recording wrapper as the implemented list, so the ApiCall event
+// carries the `partial` and `stubbed` maturity tags.
+#[test]
+fn partial_and_stubbed_calls_record_their_maturity_tags() {
+    // The maturity_tags fixture calls gdi32's partial SetBkMode and
+    // user32's stubbed GetSystemMetrics through the IAT: each crossing
+    // lands one ApiCall event tagged with its lane's maturity.
+    let capture = run_captured("maturity_tags");
+    assert_eq!(
+        capture.exit_code,
+        Some(0),
+        "the wrapped lanes keep the guest's exit path\nstdout:\n{}",
+        capture.stdout_text
+    );
+    assert!(
+        capture.stdout_text.contains("maturity_partial: ok")
+            && capture.stdout_text.contains("maturity_stubbed: ok"),
+        "the fixture ran through the wrappers: {}",
+        capture.stdout_text
+    );
+
+    let set_bk_mode = api_calls(&capture.events, "gdi32.dll", "SetBkMode");
+    let [event] = set_bk_mode.as_slice() else {
+        panic!("one event for the one partial call: {set_bk_mode:?}");
+    };
+    let DevEvent::ApiCall {
+        maturity,
+        args,
+        retval,
+        ..
+    } = event
+    else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    assert_eq!(
+        maturity.as_str(),
+        "partial",
+        "the partial lane tags its event"
+    );
+    assert_eq!(args.len(), 2, "the arity lands as two slots");
+    assert!(retval.is_some(), "the scalar return widens into the event");
+
+    let get_system_metrics = api_calls(&capture.events, "user32.dll", "GetSystemMetrics");
+    let [event] = get_system_metrics.as_slice() else {
+        panic!("one event for the one stubbed call: {get_system_metrics:?}");
+    };
+    let DevEvent::ApiCall {
+        maturity,
+        args,
+        retval,
+        ..
+    } = event
+    else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    assert_eq!(maturity.as_str(), "stubbed", "the stub lane tags its event");
+    assert_eq!(
+        args.as_slice(),
+        [0u64],
+        "the SM_CXSCREEN index travels as-is"
+    );
+    assert!(retval.is_some(), "the scalar return widens into the event");
 }
 
 #[test]

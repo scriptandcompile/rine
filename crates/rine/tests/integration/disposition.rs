@@ -209,4 +209,21 @@ fn raise_faults_the_chain_with_a_record_naming_the_slot() {
         matches!(record.disposition, -1..=1),
         "the disposition completes with the filter stage's answer"
     );
+
+    // Issue #35: the unimplemented-export fallback keeps publishing its
+    // disposition lane — the fault record above — and not an `ApiCall`
+    // event: the recording wrapper only sits over registered exports, so
+    // the same call is never recorded twice.
+    // Issue #35: the recording wrapper sits over registered exports only.
+    // `broken_helper` answers through the registry's unimplemented fallback
+    // and its configured disposition, so the call above streams as a fault
+    // record, never as an `ApiCall` event. The fixture's calls to registered
+    // exports do cross a wrapper (issue #34).
+    assert!(
+        !capture.events.iter().any(|event| matches!(
+            event,
+            DevEvent::ApiCall { name, .. } if name == "broken_helper"
+        )),
+        "the unimplemented call answers as a fault record, not an ApiCall event"
+    );
 }

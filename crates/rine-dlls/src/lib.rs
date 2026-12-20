@@ -164,19 +164,22 @@ macro_rules! as_win_api {
     };
 }
 
-/// Register a recording wrapper in place of an implemented export (issue
-/// #34). The wrapper declares one scalar slot per parameter and calls the
-/// real export with `as _` casts so the compiler selects the signature the
-/// plugin spelled; on 64-bit targets each slot is a `u64`, and on 32-bit
-/// targets each slot is pointer-sized, matching the guest's stack words. A
-/// 32-bit guest signature with a 64-bit scalar parameter would push 8 bytes
-/// beside a pointer-sized slot and misalign the rest: none exists today,
-/// and adding one means widening the wrapper's slot list first.
-/// Telemetry travels through `dev_notify!` after the real call, so a run
-/// with no dev hook installed records with a single branch-not-taken.
+/// Register a recording wrapper in place of a bare export: the implemented
+/// lane registers one under the `implemented` tag (issue #34), and the
+/// generated `partials()` and `stubs()` lists register one under their
+/// maturity tags (issue #35). The wrapper declares one scalar slot per
+/// parameter and calls the real export with `as _` casts so the compiler
+/// selects the signature the plugin spelled; on 64-bit targets each slot is
+/// a `u64`, and on 32-bit targets each slot is pointer-sized, matching the
+/// guest's stack words. A 32-bit guest signature with a 64-bit scalar
+/// parameter would push 8 bytes beside a pointer-sized slot and misalign
+/// the rest: none exists today, and adding one means widening the wrapper's
+/// slot list first. Telemetry travels through `dev_notify!` after the real
+/// call, so a run with no dev hook installed records with a single
+/// branch-not-taken.
 #[macro_export]
 macro_rules! recorded_export {
-    ($dll:literal, $export:literal, void, $abi:literal, $symbol:path $(, $arg:ident)*) => {{
+    ($dll:literal, $export:literal, $maturity:literal, void, $abi:literal, $symbol:path $(, $arg:ident)*) => {{
         /// # Safety
         /// The guest calls through the wrapper with the plugin's own calling
         /// convention, so each scalar slot matches one real parameter.
@@ -186,7 +189,7 @@ macro_rules! recorded_export {
             $crate::dev_notify!(on_api_call($crate::dev_hooks::ApiCallTelemetry {
                 dll: $dll,
                 name: $export,
-                maturity: "implemented",
+                maturity: $maturity,
                 args: &[$($arg as u64),*],
                 retval: None,
             }));
@@ -201,7 +204,7 @@ macro_rules! recorded_export {
             $crate::dev_notify!(on_api_call($crate::dev_hooks::ApiCallTelemetry {
                 dll: $dll,
                 name: $export,
-                maturity: "implemented",
+                maturity: $maturity,
                 args: &[$($arg as u64),*],
                 retval: None,
             }));
@@ -209,7 +212,7 @@ macro_rules! recorded_export {
 
         $crate::as_win_api!(recorded_export_wrapper)
     }};
-    ($dll:literal, $export:literal, scalar, $abi:literal, $symbol:path $(, $arg:ident)*) => {{
+    ($dll:literal, $export:literal, $maturity:literal, scalar, $abi:literal, $symbol:path $(, $arg:ident)*) => {{
         /// # Safety
         /// The guest calls through the wrapper with the plugin's own calling
         /// convention, so each scalar slot matches one real parameter.
@@ -220,7 +223,7 @@ macro_rules! recorded_export {
             $crate::dev_notify!(on_api_call($crate::dev_hooks::ApiCallTelemetry {
                 dll: $dll,
                 name: $export,
-                maturity: "implemented",
+                maturity: $maturity,
                 args: &[$($arg as u64),*],
                 retval: Some(widened),
             }));
@@ -237,7 +240,7 @@ macro_rules! recorded_export {
             $crate::dev_notify!(on_api_call($crate::dev_hooks::ApiCallTelemetry {
                 dll: $dll,
                 name: $export,
-                maturity: "implemented",
+                maturity: $maturity,
                 args: &[$($arg as u64),*],
                 retval: Some(widened),
             }));
