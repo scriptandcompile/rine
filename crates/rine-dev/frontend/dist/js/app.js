@@ -25,6 +25,7 @@ let state = {
   tls_slots: [],
   windows: [],
   dialog_calls: [],
+  fault_records: [],
   memory_regions: [],
   memory_current_usage: 0,
   memory_peak_usage: 0,
@@ -206,6 +207,9 @@ function addEventEntry(event) {
       break;
     case 'DialogResult':
       detail = `api=${event.api}  theme=${event.theme}  backend=${event.native_backend}  windows_style=${event.windows_theme}  success=${event.success}  error=0x${Number(event.error_code).toString(16).toUpperCase()}${event.selected_path ? `  path=${event.selected_path}` : ''}`;
+      break;
+    case 'FaultRecord':
+      detail = faultDetailLine(event.record);
       break;
     default:
       detail = JSON.stringify(event);
@@ -412,6 +416,10 @@ function handleEvent(event) {
       });
       renderDialogTable();
       break;
+    case 'FaultRecord':
+      state.fault_records.push(event.record);
+      renderFaultTable();
+      break;
     case 'OutputData':
       if (event.stream === 'Stdout') {
         state.stdout += event.data;
@@ -461,6 +469,7 @@ bindMutexesUi();
 bindWindowsUi();
 bindGdiUi();
 bindDialogUi();
+bindFaultUi();
 document.getElementById('event-filter').addEventListener('input', () => {
   const filterText = document.getElementById('event-filter').value.toLowerCase();
   document.querySelectorAll('#event-log .event-entry').forEach(div => {
@@ -500,6 +509,10 @@ invoke('get_state').then(snap => {
   if (snap.dialog_calls && snap.dialog_calls.length) {
     state.dialog_calls = snap.dialog_calls;
     renderDialogTable();
+  }
+  if (snap.fault_records && snap.fault_records.length) {
+    state.fault_records = snap.fault_records;
+    renderFaultTable();
   }
   hydrateMemoryState(snap);
   renderMemorySummary();
