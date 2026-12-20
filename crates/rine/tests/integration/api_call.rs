@@ -284,6 +284,43 @@ fn a_call_resolved_by_ordinal_names_the_export() {
     }
 }
 
+// Issue #37: a float-class export keeps its bare registration, so the
+// guest's call crosses no wrapper: the square root still comes back
+// through the f64 return, and the socket sees no ApiCall event for it.
+#[test]
+fn a_float_export_uses_no_wrapper_and_records_nothing() {
+    // The float_exports fixture asks rine's msvcrt plugin for `sqrt` by
+    // name and takes its answer back over the float registers the wrapper
+    // never mirrors.
+    let capture = run_captured("float_exports");
+    assert_eq!(
+        capture.exit_code,
+        Some(0),
+        "the bare export keeps the guest's exit path\nstdout:\n{}",
+        capture.stdout_text
+    );
+    assert!(
+        capture.stdout_text.contains("float_sqrt: ok"),
+        "the square root crosses the bare registration intact: {}",
+        capture.stdout_text
+    );
+
+    // Filter on the export name alone: had a wrapper ever wrapped `sqrt`,
+    // its event would carry the registered DLL name (issue #34 kept the
+    // first `dll_names` entry), which for msvcrt exports is one of the
+    // api-ms-win-crt forwarder names, not `msvcrt.dll`.
+    let sqrt_events: Vec<_> = capture
+        .events
+        .iter()
+        .filter(|event| matches!(event, DevEvent::ApiCall { name, .. } if name == "sqrt"))
+        .collect();
+    assert!(
+        sqrt_events.is_empty(),
+        "no wrapper, no ApiCall event: {:?}",
+        capture.events
+    );
+}
+
 #[test]
 fn a_run_with_no_dev_socket_records_nothing() {
     // The wrapper registers unconditionally; with no dev hook installed

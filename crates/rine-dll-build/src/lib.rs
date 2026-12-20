@@ -45,6 +45,20 @@ pub fn generate_metadata_code() {
         panic!("{message}");
     }
 
+    // Issue #37: the exports left unwrapped are reported as build warnings,
+    // so an oracle maintainer reads exactly which slice of the API surface
+    // the trace does not cover yet. Warnings never fail the build.
+    let reports = unwrapped_reports(&attribute_exports);
+    if !reports.is_empty() {
+        println!(
+            "cargo:warning={} exports keep their bare registration: no recording wrapper, no ApiCall event",
+            reports.len()
+        );
+        for report in reports {
+            println!("cargo:warning={report}");
+        }
+    }
+
     let (exports_expr, stubs_expr, partials_expr) = generate_trait_methods(&attribute_exports);
     let exports_path = out_dir.join("dll_plugin_generated.rs");
     let stubs_path = out_dir.join("dll_plugin_generated_stubs.rs");
@@ -146,6 +160,12 @@ struct ExportSignature {
     /// aliases and stay out, so codegen can register a recording wrapper
     /// instead of the bare function only for the plain spellings.
     wrapable: bool,
+    /// When `wrapable` is false, why: one reason per float-class slot,
+    /// by-value struct parameter or other non-scalar shape, and per extra
+    /// fact (variadic signature, missing extern ABI) that keeps the export
+    /// out of a wrapper (issue #37). Codegen reports these reasons in the
+    /// build warning naming the exports it left unwrapped.
+    bare_reasons: Vec<String>,
 }
 
 /// The type spellings codegen can carry through a scalar slot: fixed-width
@@ -207,14 +227,48 @@ fn scalar_type_name(ty: &Type) -> Option<String> {
     }
 }
 
-fn is_scalar_type(ty: &Type) -> bool {
+/// The float-class spellings no scalar slot carries: floats travel in the
+/// architecture's own registers, so a wrapper mirroring integer slots would
+/// guess an ABI the guest never made (issue #37).
+const FLOAT_CLASS_SPELLINGS: &[&str] = &["f32", "f64", "c_float", "c_double"];
+
+/// The shape of a parameter or return that keeps an export out of a
+/// recording wrapper (issue #37): the float class, a type the guest carries
+/// by value, and anything else the classifier cannot spell at all.
+#[derive(Debug, Clone, Copy)]
+enum NonScalarSlot {
+    FloatClass,
+    ByValueStruct,
+    Opaque,
+}
+
+/// Classifies a parameter or return for the wrapper decision: `None` when
+/// the slot travels as-is — any pointer, or a spelling the wrapper carries
+/// through — and otherwise the shape that keeps the export bare with the
+/// spelling the classification report names.
+fn non_scalar_slot(ty: &Type) -> Option<(NonScalarSlot, String)> {
     match scalar_type_name(ty) {
         // Any pointer, element of any shape, travels as a scalar slot.
-        Some(spelling) => {
-            spelling.starts_with('*') || WRAPABLE_SPELLINGS.contains(&spelling.as_str())
+        Some(spelling) if spelling.starts_with('*') => None,
+        Some(spelling) if WRAPABLE_SPELLINGS.contains(&spelling.as_str()) => None,
+        Some(spelling) if FLOAT_CLASS_SPELLINGS.contains(&spelling.as_str()) => {
+            Some((NonScalarSlot::FloatClass, spelling))
         }
-        None => false,
+        Some(spelling) => Some((NonScalarSlot::ByValueStruct, spelling)),
+        None => Some((NonScalarSlot::Opaque, type_spelling(ty))),
     }
+}
+
+/// Builds one bare reason: the slot's shape names the classification, and
+/// the position names the parameter or return that carries it, e.g.
+/// `float-class parameter \`f64\`` (issue #37).
+fn slot_reason(slot: NonScalarSlot, position: &str, spelling: &str) -> String {
+    let shape = match slot {
+        NonScalarSlot::FloatClass => "float-class",
+        NonScalarSlot::ByValueStruct => "by-value struct",
+        NonScalarSlot::Opaque => "non-scalar",
+    };
+    format!("{shape} {position} `{spelling}`")
 }
 
 fn type_spelling(ty: &Type) -> String {
@@ -255,16 +309,25 @@ fn type_spelling(ty: &Type) -> String {
 
 fn export_signature(sig: &Signature) -> ExportSignature {
     let mut arity = 0;
-    let mut all_scalar = !matches!(sig.inputs.first(), Some(FnArg::Receiver(_)));
+    let mut bare_reasons = Vec::new();
+
+    // A variadic signature has no fixed parameter list for a wrapper to
+    // mirror, so it keeps its bare registration (issue #37).
+    if sig.variadic.is_some() {
+        bare_reasons.push("variadic signature".to_string());
+    }
+
     for input in &sig.inputs {
         match input {
             FnArg::Typed(typed) => {
-                // Parameter spellings only feed the scalar classification:
-                // the wrapper's slot list lands in the emitted shape instead.
+                // Parameter spellings only feed the classification: the
+                // wrapper's slot list lands in the emitted shape instead.
                 arity += 1;
-                all_scalar &= is_scalar_type(&typed.ty);
+                if let Some((slot, spelling)) = non_scalar_slot(&typed.ty) {
+                    bare_reasons.push(slot_reason(slot, "parameter", &spelling));
+                }
             }
-            FnArg::Receiver(_) => all_scalar = false,
+            FnArg::Receiver(_) => bare_reasons.push("receiver parameter".to_string()),
         }
     }
 
@@ -275,7 +338,9 @@ fn export_signature(sig: &Signature) -> ExportSignature {
                 None
             } else {
                 let spelling = type_spelling(ty);
-                all_scalar &= is_scalar_type(ty);
+                if let Some((slot, slot_spelling)) = non_scalar_slot(ty) {
+                    bare_reasons.push(slot_reason(slot, "return", &slot_spelling));
+                }
                 Some(spelling)
             }
         }
@@ -289,14 +354,19 @@ fn export_signature(sig: &Signature) -> ExportSignature {
             .unwrap_or_else(|| "C".to_string()),
         None => String::new(),
     };
+    if abi.is_empty() {
+        // A Rust-ABI export can sit in the table, but never in a wrapper
+        // that promises the guest's calling convention.
+        bare_reasons.push("missing extern ABI".to_string());
+    }
 
+    let wrapable = bare_reasons.is_empty();
     ExportSignature {
+        bare_reasons,
         arity,
         returns,
-        abi: abi.clone(),
-        // A Rust-ABI or variadic export can sit in the table, but never in
-        // a wrapper that promises the guest's calling convention.
-        wrapable: all_scalar && !abi.is_empty() && sig.variadic.is_none(),
+        abi,
+        wrapable,
     }
 }
 
@@ -1104,6 +1174,35 @@ fn recorded_registration(export: &AttributeExport, signature: &ExportSignature) 
     )
 }
 
+/// The full list codegen reports as a build warning: one line per function
+/// export left bare because its classification keeps it out of a recording
+/// wrapper (issue #37). The line names the DLL, the export, its maturity
+/// lane and the classification reasons, and the list sorts by DLL then
+/// export name so a maintainer reads the same report every build.
+fn unwrapped_reports(exports: &[AttributeExport]) -> Vec<String> {
+    let mut reports = Vec::new();
+    for export in exports {
+        let Some(signature) = export.signature.as_ref() else {
+            continue;
+        };
+        if signature.wrapable {
+            continue;
+        }
+        // The report names the same DLL the generated table cites for the
+        // entry, the first name `recorded_registration` also registers the
+        // wrapper under.
+        let dll = export.dll_names.first().cloned().unwrap_or_default();
+        let reasons = signature.bare_reasons.join(", ");
+        reports.push(format!(
+            "{dll} {} ({}): {reasons}",
+            export.export_name,
+            export.status.as_label()
+        ));
+    }
+    reports.sort();
+    reports
+}
+
 /// The snake-case binding that a shared wrapper gets ahead of the table, so
 /// the generated table passes clippy's name lints as it stands.
 fn wrapper_binding(export_name: &str) -> String {
@@ -1278,7 +1377,7 @@ fn generate_trait_methods(exports: &[AttributeExport]) -> (String, String, Strin
 mod tests {
     use super::{
         AttributeExport, AttributeExportKind, ExportStatus, duplicate_ordinal_failures,
-        generate_trait_methods, parse_attributed_fn, parse_export_attributes,
+        generate_trait_methods, parse_attributed_fn, parse_export_attributes, unwrapped_reports,
     };
 
     #[test]
@@ -1509,6 +1608,170 @@ mod tests {
             exports_expr
                 .contains("rine_dlls::Export::Ordinal(61, __recorded_get_current_process_id)"),
             "the ordinal entry cites the same pointer: {exports_expr}"
+        );
+    }
+
+    // Issue #37: exports whose parameters or return values are not plain
+    // scalars — float-class, by-value struct parameters, variadic
+    // signatures — keep their bare registration and never get recorded,
+    // and codegen reports the full list it left unwrapped.
+    #[test]
+    fn float_class_exports_stay_bare_and_reported() {
+        // msvcrt's `sqrt(f64) -> f64` is the real example: a wrapper
+        // guessing an integer ABI for the float register would corrupt the
+        // call, so the classifier flags both the parameter and the return.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn sqrt(x: f64) -> f64 {
+                x
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0]
+            .signature
+            .as_ref()
+            .expect("a function export keeps its signature");
+        assert!(
+            !signature.wrapable,
+            "a float export stays bare: {signature:?}"
+        );
+        assert_eq!(
+            signature.bare_reasons,
+            vec![
+                "float-class parameter `f64`".to_string(),
+                "float-class return `f64`".to_string(),
+            ]
+        );
+
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr.contains("as_win_api!(sqrt)"),
+            "the bare registration stands: {exports_expr}"
+        );
+
+        let reports = unwrapped_reports(&exports);
+        assert_eq!(
+            reports,
+            vec![
+                "test.dll sqrt (implemented): \
+                  float-class parameter `f64`, float-class return `f64`"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn variadic_exports_stay_bare_and_reported() {
+        // A variadic signature has no fixed argument list for a wrapper to
+        // mirror, so codegen keeps the bare entry and names the export in
+        // the report.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn printf(fmt: *const u8, ...) -> i32 {
+                0
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0]
+            .signature
+            .as_ref()
+            .expect("a function export keeps its signature");
+        assert!(
+            !signature.wrapable,
+            "variadic exports stay bare: {signature:?}"
+        );
+        assert_eq!(
+            signature.bare_reasons,
+            vec!["variadic signature".to_string()]
+        );
+
+        let reports = unwrapped_reports(&exports);
+        assert_eq!(
+            reports,
+            vec!["test.dll printf (implemented): variadic signature".to_string()]
+        );
+    }
+
+    #[test]
+    fn by_value_struct_params_report_their_spelling() {
+        // A by-value struct parameter crosses no scalar slot, and the
+        // classifier names the spelling the report carries.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn poly(point: POINT) -> u32 {
+                0
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0]
+            .signature
+            .as_ref()
+            .expect("a function export keeps its signature");
+        assert!(
+            !signature.wrapable,
+            "a struct export stays bare: {signature:?}"
+        );
+        assert_eq!(
+            signature.bare_reasons,
+            vec!["by-value struct parameter `POINT`".to_string()]
+        );
+    }
+
+    #[test]
+    fn reported_list_names_every_bare_registration() {
+        // The full list the oracle maintainer reads covers every function
+        // export left unwrapped, and nothing that crossed a wrapper: one
+        // sorted line per export, naming DLL, export, maturity and reason.
+        let mut exports = Vec::new();
+        for item_fn in [
+            syn::parse_quote! {
+                #[implemented]
+                #[dll("msvcrt.dll")]
+                pub unsafe extern "win64" fn sqrt(x: f64) -> f64 {
+                    x
+                }
+            },
+            syn::parse_quote! {
+                #[implemented]
+                #[dll("user32.dll")]
+                pub unsafe extern "win64" fn Poly(point: POINT) -> u32 {
+                    0
+                }
+            },
+            syn::parse_quote! {
+                #[stubbed]
+                #[dll("kernel32.dll")]
+                pub unsafe extern "win64" fn printf(fmt: *const u8, ...) -> i32 {
+                    0
+                }
+            },
+            // A plain-scalar export crosses the recording wrapper and never
+            // reaches the report at all.
+            syn::parse_quote! {
+                #[implemented]
+                pub unsafe extern "win64" fn GetSystemMetrics(n_index: i32) -> i32 {
+                    0
+                }
+            },
+        ] {
+            let (mut parsed, failures) = parse_fn(&item_fn);
+            assert!(failures.is_empty(), "{failures:?}");
+            exports.append(&mut parsed);
+        }
+
+        let reports = unwrapped_reports(&exports);
+        assert_eq!(
+            reports,
+            vec![
+                "kernel32.dll printf (stubbed): variadic signature".to_string(),
+                "msvcrt.dll sqrt (implemented): \
+                 float-class parameter `f64`, float-class return `f64`"
+                    .to_string(),
+                "user32.dll Poly (implemented): by-value struct parameter `POINT`".to_string(),
+            ]
         );
     }
 
