@@ -39,7 +39,6 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
-| R3 | **Memory + exception fidelity as data** — regions, exceptions and dispositions become queryable data | `rine-common-kernel32`, `rine-runtime-core`, `rine-dlls` | R2 (lookup semantics) | region-map scan data (issue #32's dispositions landed; memory regions next) |
 | R4 | **API-call recording** — every registered export wrapped with a call log | `rine-dll-build`, `rine-dlls`, `rine-types`, `rine-channel` | — | wrapper codegen prototype on one DLL |
 | R5 | **Hermetic runs + determinism knobs** — no `$HOME` writes, virtual clock, seeded RNG | `rine-types`, `rine-config`, `rine-common-*` (time/env) | R1 | rebase or cherry-pick `golden-harness` |
 | R6 | **Provider ABI as hook/mock framework** — per-export overrides and call-through spies | `rine-dlls`, `rine-runtime-core`, `rine-types` | R2 | ABI v2 sketch: override + call-through descriptors |
@@ -75,16 +74,6 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 The matrix names the tracks; the briefs carry their designs. Pick up a
 track by checking what the code answers today — status lives in the code
 and the issues, not in this file.
-
-### R3 — Memory + exception fidelity as data
-
-`VirtualQuery`/`VirtualProtect` answering from `VIRTUAL_REGIONS` incl.
-host-allocated (non-module) regions and `PAGE_GUARD` reported without
-faulting; exact exception chain (SEH → `SetUnhandledExceptionFilter` →
-`TerminateProcess` exit-code path); privileged instructions (INT1/ICEBP)
-surfaced as named fault records, not crashes; the fallback stub's
-disposition is configurable per run in the config file's runtime section
-(`terminate`, `return-zero`, `raise` — issue #32 landed).
 
 ### R4 — API-call recording
 
