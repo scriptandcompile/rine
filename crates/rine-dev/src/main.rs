@@ -201,6 +201,11 @@ fn main() {
                 // Every load path — menu, drop, and CLI alike — relaunches
                 // this binary with --exe, so the remembered list grows here.
                 remember_recent_exe(app.handle(), std::path::Path::new(exe_path));
+                // Name the window as soon as we know the executable, so it
+                // doesn't flash its bare name before the run reports in.
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.set_title(&run_window_title(std::path::Path::new(exe_path)));
+                }
                 let exe_path = exe_path.clone();
                 let socket_str = socket.to_string_lossy().to_string();
 
@@ -234,6 +239,13 @@ fn main() {
                             if let Some(state) = handle.try_state::<AppState>() {
                                 let mut snap = state.0.lock().unwrap();
                                 apply_event(&mut snap, event);
+                            }
+                            // A run's PE arrived: the window names the run too.
+                            if let DevEvent::PeLoaded { exe_path, .. } = event {
+                                if let Some(window) = handle.get_webview_window("main") {
+                                    let _ = window
+                                        .set_title(&run_window_title(std::path::Path::new(exe_path)));
+                                }
                             }
                             let _ = handle.emit("dev-event", event);
                         }
@@ -357,6 +369,16 @@ fn remember_recent_exe(app: &AppHandle, exe: &std::path::Path) {
     if let Ok(json) = serde_json::to_string_pretty(&recents) {
         let _ = std::fs::write(&path, json);
     }
+}
+
+/// The window title of a running executable: the dashboard names itself
+/// until a run's PE loads, then it names the run beside itself.
+fn run_window_title(exe: &std::path::Path) -> String {
+    let name = exe
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| exe.to_string_lossy().into_owned());
+    format!("rine-dev - {name}")
 }
 
 /// Spawn a runtime child process, piping stdout/stderr.

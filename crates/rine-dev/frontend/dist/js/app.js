@@ -280,7 +280,7 @@ function renderAppTitle() {
     : '';
   title.textContent = name || 'rine-dev';
   title.title = title.textContent;
-  document.title = title.textContent;
+  document.title = name ? `rine-dev - ${name}` : 'rine-dev';
 }
 
 function updateStatusBadge() {
