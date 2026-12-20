@@ -2,7 +2,9 @@
 //! wrapper and lands exactly one `ApiCall` event on the dev socket; a run
 //! with no dev socket stays byte-for-byte identical to before. Issue #35:
 //! the wrapper covers the `partials()` and `stubs()` registrations too, so
-//! the event carries the `partial` and `stubbed` maturity tags.
+//! the event carries the `partial` and `stubbed` maturity tags. Issue #36:
+//! an ordinal-keyed registration cites the named export's wrapper, so a
+//! call resolved by ordinal records the same event, naming the export.
 
 use std::time::Duration;
 
@@ -221,6 +223,65 @@ fn partial_and_stubbed_calls_record_their_maturity_tags() {
         "the SM_CXSCREEN index travels as-is"
     );
     assert!(retval.is_some(), "the scalar return widens into the event");
+}
+
+// Issue #36: the ordinal-keyed registry entry reuses the named export's
+// recording wrapper instead of registering a second function, so a call the
+// loader resolved by ordinal answers the same event a named call answers.
+#[test]
+fn a_call_resolved_by_ordinal_names_the_export() {
+    // The ordinal_imports fixture links an import library whose lookup
+    // table entry carries a number, not a name (kernel32!GetCurrentProcessId's
+    // ordinal 61), and asks `GetProcAddress` for that same number as a
+    // MAKEINTRESOURCE argument. Both ordinal paths hand out the wrapper
+    // behind the named entry, so each crossing names the export by name.
+    let capture = run_captured("ordinal_imports");
+    assert_eq!(
+        capture.exit_code,
+        Some(0),
+        "the ordinal legs keep the guest's exit path\nstdout:\n{}",
+        capture.stdout_text
+    );
+    assert!(
+        capture.stdout_text.contains("import_by_ordinal: ok")
+            && capture.stdout_text.contains("by_ordinal_plugin: ok")
+            && capture.stdout_text.contains("by_ordinal_mapped: ok"),
+        "the fixture ran through the wrapper: {}",
+        capture.stdout_text
+    );
+
+    // Every ordinal crossing of one wrapper: the import-table entry crosses
+    // it three times (the fixture's ordinal-import leg plus the named call
+    // inside its pointer comparison), and `GetProcAddress`' MAKEINTRESOURCE
+    // answer crosses it once more. If either ordinal answer kept its own
+    // bare function, the ordinal crossings would drop off and the count
+    // would not reach four.
+    let ordinal_leg_calls = api_calls(&capture.events, "kernel32.dll", "GetCurrentProcessId");
+    assert_eq!(
+        ordinal_leg_calls.len(),
+        4,
+        "one event per ordinal crossing of GetCurrentProcessId"
+    );
+    for &event in &ordinal_leg_calls {
+        let DevEvent::ApiCall {
+            maturity,
+            args,
+            retval,
+            ..
+        } = event
+        else {
+            unreachable!("api_calls filters ApiCall events")
+        };
+        assert_eq!(
+            maturity.as_str(),
+            "implemented",
+            "the ordinal entry carries the named export's maturity tag"
+        );
+        // Ordinal 61's only declared export today is arity zero: the args
+        // of an ordinal-keyed call ride the wrapper's empty slot list.
+        assert!(args.is_empty(), "arity zero lands as no slots");
+        assert!(retval.is_some(), "the pid return widens into the event");
+    }
 }
 
 #[test]
