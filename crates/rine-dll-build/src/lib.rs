@@ -174,6 +174,14 @@ struct ExportSignature {
     /// Set when the return is `!`: the wrapper records its event before the
     /// call-through, since that call never answers (issue #43).
     diverging: bool,
+    /// Set when a float-class slot or a by-value struct slot can cross the
+    /// wrapper's typed arm instead of its scalar slots: the lane spells each
+    /// parameter with the type the plugin wrote and records the event
+    /// through a bits identity (issue #44). A signature of plain spellings
+    /// names a lane that reports `needed` false, so its scalar
+    /// registration stands. `None` when a slot the lane cannot declare
+    /// appears, or when a diverging return meets a typed slot.
+    typed: Option<TypedSignature>,
     /// When `wrapable` is false, why: one reason per float-class slot,
     /// by-value struct parameter, unresolved seam spelling or other
     /// non-scalar shape, and per extra
@@ -249,6 +257,13 @@ const SEAM_VOCABULARY: &[&str] = &[
     "LCTYPE",
     "LPSYSTEMTIME",
 ];
+
+/// The `#[repr(C)]` structs from rine-types a plugin signature carries by
+/// value, named by the spelling the signature writes (issue #44). Every
+/// entry is `Copy` and fits one scalar slot; the typed arm forwards it
+/// without restating the struct's fields, so the list never carries a
+/// module path or a field list.
+const STRUCT_VOCABULARY: &[&str] = &["Point"];
 
 /// What one module's `use` tree binds once module links are resolved:
 /// exact imports map a bound name to the full outside path it names, and a
@@ -563,6 +578,26 @@ struct SeamSite {
     path: String,
 }
 
+/// One slot crossing the typed arm: the type spelling generated text
+/// declares for the wrapper parameter, and the expression the event records
+/// it through (issue #44).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TypedSlot {
+    decl: String,
+    bits: String,
+}
+
+/// The typed-slot lane of one signature: the parameter slots in the
+/// wrapper's order, the return slot the event widens, and whether any slot
+/// actually needs it — a signature of plain spellings alone keeps the
+/// scalar registration (issue #44).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TypedSignature {
+    params: Vec<TypedSlot>,
+    ret: Option<TypedSlot>,
+    needed: bool,
+}
+
 /// The vocabulary spelling for a bare type name, or `None` when the wrapper
 /// knows no seam for it.
 fn seam_vocab(spelling: &str) -> Option<&'static str> {
@@ -586,6 +621,18 @@ fn vocabulary_last(spelling: &str) -> &str {
 /// as-is, answer `None`, as does a vocabulary spelling the file imports
 /// nowhere: the export stays bare and the report names that reason.
 fn seam_for_type(ty: &Type, imports: &FileImports) -> Option<SeamSite> {
+    seam_site_for_vocab(ty, imports, SEAM_VOCABULARY)
+}
+
+/// The vocabulary site behind a type spelling, resolved through whichever
+/// vocabulary list names the spelling: an exact import names the path, a
+/// single whole-module glob borrows the spelling from the glob module, and
+/// a module-qualified signature spells the path itself (issue #42).
+fn seam_site_for_vocab(
+    ty: &Type,
+    imports: &FileImports,
+    vocab: &[&'static str],
+) -> Option<SeamSite> {
     let use_path = match ty {
         Type::Path(ty_path)
             if ty_path.path.leading_colon.is_none()
@@ -601,7 +648,7 @@ fn seam_for_type(ty: &Type, imports: &FileImports) -> Option<SeamSite> {
     };
     let last = use_path.segments.last()?;
     let last_ident = last.ident.to_string();
-    let spelling = seam_vocab(&last_ident)?;
+    let spelling = vocab.iter().copied().find(|known| *known == last_ident)?;
     let segments: Vec<String> = use_path
         .segments
         .iter()
@@ -620,15 +667,15 @@ fn seam_for_type(ty: &Type, imports: &FileImports) -> Option<SeamSite> {
                 (imports.globs.len() == 1).then(|| format!("{}::{spelling}", imports.globs[0]))
             })?
     } else {
-        // The signature itself module-qualifies the seam: the spelling
+        // The signature itself module-qualifies the spelling: the spelling
         // writes the construction path generated text at the crate root
         // can name. A spelling that leads `self` or `super` resolves
         // beside the plugin file's module, which the same text cannot
-        // reach: the seam goes unresolved and the export stays bare. A
+        // reach: the site goes unresolved and the export stays bare. A
         // qualified plugin-relative spelling, like `global::HLOCAL` in a
         // submodule file, resolves to another module at the crate root
-        // and compiles no better; no plugin signature spells a seam that
-        // way today, and it stays unresolvable text.
+        // and compiles no better; no plugin signature spells it that way
+        // today, and it stays unresolvable text.
         if matches!(segments[0].as_str(), "self" | "super") {
             return None;
         }
@@ -729,6 +776,103 @@ fn slot_reason(slot: NonScalarSlot, position: &str, spelling: &str) -> String {
         NonScalarSlot::Diverging => "diverging",
     };
     format!("{shape} {position} `{spelling}`")
+}
+
+/// The typed arm's slot for one parameter or return (issue #44): the
+/// declaration generated text writes for the wrapper, the expression the
+/// event records the slot through, and whether the slot needs the typed
+/// arm at all. Plain spellings and named seams ride today's scalar and
+/// seam arms, so they answer `false`; a float register and a by-value
+/// struct answer `true`, declaring their real type and putting their bits
+/// in the event. A spelling the typed arm cannot name answers `None`.
+fn typed_slot(ty: &Type, imports: &FileImports, binding: &str) -> Option<(TypedSlot, bool)> {
+    let spelling = scalar_type_name(ty)?;
+    if FLOAT_CLASS_SPELLINGS.contains(&spelling.as_str()) {
+        return Some((
+            TypedSlot {
+                decl: spelling.clone(),
+                bits: format!("{binding}.to_bits()"),
+            },
+            true,
+        ));
+    }
+    if STRUCT_VOCABULARY.contains(&vocabulary_last(&spelling)) {
+        let site = seam_site_for_vocab(ty, imports, STRUCT_VOCABULARY)?;
+        return Some((
+            TypedSlot {
+                decl: site.path,
+                bits: format!("::rine_dlls::struct_slot(&{binding})"),
+            },
+            true,
+        ));
+    }
+    if let Some(site) = seam_for_type(ty, imports) {
+        return Some((
+            TypedSlot {
+                decl: site.path,
+                bits: format!("{binding}.as_raw() as u64"),
+            },
+            false,
+        ));
+    }
+    if WRAPABLE_SPELLINGS.contains(&spelling.as_str()) || spelling.starts_with('*') {
+        return Some((
+            TypedSlot {
+                decl: spelling,
+                bits: format!("{binding} as u64"),
+            },
+            false,
+        ));
+    }
+    None
+}
+
+/// The typed-slot lane one signature crosses (issue #44): each parameter
+/// slot with the binding name generated text writes, and the return slot
+/// the event widens. A variadic signature, a receiver parameter or a slot
+/// the lane cannot name leaves the lane `None`, as does a diverging return
+/// over a slot the diverging arm cannot carry.
+fn typed_lane(sig: &Signature, imports: &FileImports) -> Option<TypedSignature> {
+    if sig.variadic.is_some() {
+        return None;
+    }
+    let mut params = Vec::new();
+    let mut needed = false;
+    for (index, input) in sig.inputs.iter().enumerate() {
+        let binding = format!("arg{index}");
+        let FnArg::Typed(typed) = input else {
+            // A receiver names no slot generated text can declare.
+            return None;
+        };
+        let (slot, slot_needed) = typed_slot(&typed.ty, imports, &binding)?;
+        needed |= slot_needed;
+        params.push(slot);
+    }
+    let ret = match &sig.output {
+        ReturnType::Default => None,
+        ReturnType::Type(_, ty) if matches!(**ty, Type::Never(_)) => {
+            // The diverging arm (issue #43) carries plain slots only, so a
+            // typed slot under a diverging return leaves the refusal to the
+            // lane that can honour it.
+            if needed {
+                return None;
+            }
+            None
+        }
+        ReturnType::Type(_, ty) if matches!(**ty, Type::Tuple(ref tuple) if tuple.elems.is_empty()) => {
+            None
+        }
+        ReturnType::Type(_, ty) => {
+            let (slot, slot_needed) = typed_slot(ty, imports, "retval")?;
+            needed |= slot_needed;
+            Some(slot)
+        }
+    };
+    Some(TypedSignature {
+        params,
+        ret,
+        needed,
+    })
 }
 
 fn type_spelling(ty: &Type) -> String {
@@ -838,6 +982,12 @@ fn export_signature(sig: &Signature, imports: &FileImports) -> ExportSignature {
         bare_reasons.push("missing extern ABI".to_string());
     }
 
+    // The typed-slot lane (issue #44): what the wrapper would declare and
+    // record for this signature. The classifier still refuses the float
+    // and by-value struct slots that need the lane, so no export crosses
+    // it yet; the lane lands ready for issues #45 and #46.
+    let typed = typed_lane(sig, imports);
+
     let wrapable = bare_reasons.is_empty();
     ExportSignature {
         bare_reasons,
@@ -848,6 +998,7 @@ fn export_signature(sig: &Signature, imports: &FileImports) -> ExportSignature {
         abi,
         diverging,
         wrapable,
+        typed,
     }
 }
 
@@ -1669,6 +1820,26 @@ fn recorded_registration(export: &AttributeExport, signature: &ExportSignature) 
         // slots; the seam sites are refused for this arm above.
         let params: Vec<String> = args.iter().map(|arg| format!("{arg} as _")).collect();
         format!("diverging({})", params.join(", "))
+    } else if let Some(typed) = signature
+        .typed
+        .as_ref()
+        .filter(|typed| typed.needed && typed.ret.is_some())
+    {
+        // The typed lane (issue #44): the wrapper declares the real types
+        // the plugin spelled, and the event records each slot's bits.
+        let params: Vec<String> = typed
+            .params
+            .iter()
+            .enumerate()
+            .map(|(index, slot)| format!("(arg{index}: {}) bits({})", slot.decl, slot.bits))
+            .collect();
+        let ret = typed.ret.as_ref().expect("the filter names it");
+        format!(
+            "typed({} -> ({}) bits({}))",
+            params.join(", "),
+            ret.decl,
+            ret.bits
+        )
     } else if crosses_named_seam {
         let params: Vec<String> = args
             .iter()
@@ -1695,7 +1866,11 @@ fn recorded_registration(export: &AttributeExport, signature: &ExportSignature) 
     } else {
         "void".to_string()
     };
-    let tail = if args.is_empty() {
+    let tail = if shape.starts_with("typed(") {
+        // The typed arm names its own slots inside the shape, so the tail
+        // only carries the binding its bits expressions widen through.
+        ", retval".to_string()
+    } else if args.is_empty() {
         String::new()
     } else {
         format!(", {}", args.join(", "))
@@ -1912,9 +2087,9 @@ fn generate_trait_methods(exports: &[AttributeExport]) -> (String, String, Strin
 mod tests {
     use super::{
         AttributeExport, AttributeExportKind, ExportStatus, FileImports, RawImports, SeamSite,
-        collect_module_imports, duplicate_ordinal_failures, generate_trait_methods,
-        parse_attributed_fn, parse_export_attributes, record_use_tree, seam_vocab,
-        unwrapped_reports,
+        TypedSlot, collect_module_imports, duplicate_ordinal_failures, generate_trait_methods,
+        parse_attributed_fn, parse_export_attributes, record_use_tree, recorded_registration,
+        seam_vocab, unwrapped_reports,
     };
 
     #[test]
@@ -2388,6 +2563,202 @@ mod tests {
                  rine_types::locale::LCTYPE::from_raw(arg1 as _)), widened_ret(),"
             ),
             "the wrapper builds the locale seams from the group import: {stubs_expr}"
+        );
+    }
+
+    #[test]
+    fn a_float_export_names_its_typed_lane() {
+        // Issue #44: the classifier still refuses a float-class slot, but
+        // the build records the typed lane that slot crosses. The wrapper
+        // declares the spelling the plugin wrote and puts the float's bits
+        // in the event, so the guest's XMM register survives the call.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn sqrt(x: f64) -> f64 {
+                x
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert_eq!(
+            signature.bare_reasons,
+            ["float-class parameter `f64`", "float-class return `f64`"],
+            "the float refusal still reports until the lane consumes it"
+        );
+        let typed = signature.typed.as_ref().expect("the float lane");
+        assert!(typed.needed, "a float crosses no integer slot");
+        assert_eq!(
+            typed.params,
+            [TypedSlot {
+                decl: "f64".into(),
+                bits: "arg0.to_bits()".into()
+            }],
+            "the wrapper declares the plugin's spelling"
+        );
+        assert_eq!(
+            typed.ret,
+            Some(TypedSlot {
+                decl: "f64".into(),
+                bits: "retval.to_bits()".into()
+            }),
+            "the answer returns through the same register class"
+        );
+    }
+
+    #[test]
+    fn a_by_value_struct_resolves_its_declaration_from_the_file_imports() {
+        // Issue #44: a `Point` declaration generated at the crate root must
+        // resolve through the plugin file's own imports, the way the seam
+        // construction paths do (issue #42).
+        let item_fn = syn::parse_quote! {
+            #[partial]
+            pub unsafe extern "win64" fn ChildWindowFromPoint(
+                parent: HWND,
+                pt: Point,
+            ) -> HWND {
+                parent
+            }
+        };
+        let (exports, failures) = parse_fn_with_imports(
+            &item_fn,
+            &[
+                "use rine_types::handles::HWND;",
+                "use rine_types::windows::*;",
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert_eq!(
+            signature.bare_reasons,
+            ["by-value struct parameter `Point`"],
+            "the struct refusal still reports until the lane consumes it"
+        );
+        let typed = signature.typed.as_ref().expect("the struct lane");
+        assert!(typed.needed, "a struct crosses no integer slot");
+        assert_eq!(
+            typed.params,
+            [
+                TypedSlot {
+                    decl: "rine_types::handles::HWND".into(),
+                    bits: "arg0.as_raw() as u64".into()
+                },
+                TypedSlot {
+                    decl: "rine_types::windows::Point".into(),
+                    bits: "::rine_dlls::struct_slot(&arg1)".into()
+                },
+            ],
+            "the seam keeps its path and the glob resolves the struct"
+        );
+        assert_eq!(
+            typed.ret,
+            Some(TypedSlot {
+                decl: "rine_types::handles::HWND".into(),
+                bits: "retval.as_raw() as u64".into()
+            }),
+            "the seam answer widens as issue #39 built it"
+        );
+    }
+
+    #[test]
+    fn an_unimported_struct_spelling_names_no_typed_lane() {
+        // Issue #44: a struct spelling the plugin file never imports leaves
+        // generated text with no way to declare the parameter, so the lane
+        // stays away and the refusal stands.
+        let item_fn = syn::parse_quote! {
+            #[partial]
+            pub unsafe extern "win64" fn ChildWindowFromPoint(
+                parent: HWND,
+                pt: Point,
+            ) -> HWND {
+                parent
+            }
+        };
+        let (exports, failures) =
+            parse_fn_with_imports(&item_fn, &["use rine_types::handles::HWND;"]);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert_eq!(
+            signature.bare_reasons,
+            ["by-value struct parameter `Point`"],
+            "the unimported spelling keeps its refusal"
+        );
+        assert!(
+            signature.typed.is_none(),
+            "no path resolves the struct, so no lane carries it: {signature:?}"
+        );
+    }
+
+    #[test]
+    fn plain_slots_take_no_typed_lane() {
+        // Issue #44: a signature the scalar arm already carries keeps that
+        // registration; naming the lane is not enough to cross it.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn GetCurrentProcessId() -> u32 {
+                0
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert!(!signature.typed.as_ref().expect("lane").needed);
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr.contains("\"implemented\", scalar, \"win64\", GetCurrentProcessId)"),
+            "the scalar registration stands: {exports_expr}"
+        );
+    }
+
+    #[test]
+    fn a_diverging_export_on_a_typed_slot_names_no_lane() {
+        // Issue #44: the diverging arm records before its call and carries
+        // plain slots, so a diverging export built on a float keeps the
+        // refusal it can honour.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn abort_now(flag: f64) -> ! {
+                loop {}
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert!(
+            signature.typed.is_none(),
+            "no lane for a diverging float: {signature:?}"
+        );
+        assert_eq!(
+            signature.bare_reasons,
+            ["float-class parameter `f64`"],
+            "the float refusal stays on the lane that can record it"
+        );
+    }
+
+    #[test]
+    fn a_typed_registration_shows_the_lane_text() {
+        // Issue #44: once the classifier clears the slot, the shape reaches
+        // the wrapper call in the typed arm's spelling.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn sqrt(x: f64) -> f64 {
+                x
+            }
+        };
+        let (mut exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let export = exports.first_mut().expect("one export");
+        if let Some(signature) = export.signature.as_mut() {
+            assert!(signature.typed.as_ref().expect("lane").needed);
+            signature.bare_reasons.clear();
+        }
+        let registration =
+            recorded_registration(export, export.signature.as_ref().expect("signature"));
+        assert!(
+            registration.contains(
+                "typed((arg0: f64) bits(arg0.to_bits()) -> (f64) bits(retval.to_bits()))"
+            ),
+            "the typed arm names every slot's type and bits: {registration}"
         );
     }
 

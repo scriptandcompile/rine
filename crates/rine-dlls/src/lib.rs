@@ -164,6 +164,21 @@ macro_rules! as_win_api {
     };
 }
 
+/// Widen a by-value struct parameter's bytes into the event's scalar slot
+/// (issue #44): the guest hands the struct to the typed wrapper, and the
+/// event records the slot the struct fills without restating the struct's
+/// fields. The slot is little-endian, so a struct larger than eight bytes
+/// contributes its low eight to the event.
+pub fn struct_slot<T: Copy>(value: &T) -> u64 {
+    let bytes = core::mem::size_of::<T>().min(8);
+    let mut buf = [0_u8; 8];
+    // SAFETY: this reads the struct's own bytes. Every arch rine runs on
+    // reads unaligned, and the read stays inside `value`.
+    let source = unsafe { core::slice::from_raw_parts(value as *const T as *const u8, bytes) };
+    buf[..bytes].copy_from_slice(source);
+    u64::from_le_bytes(buf)
+}
+
 /// Register a recording wrapper in place of a bare export: the implemented
 /// lane registers one under the `implemented` tag (issue #34), and the
 /// generated `partials()` and `stubs()` lists register one under their
@@ -368,6 +383,32 @@ macro_rules! recorded_export {
 
         $crate::as_win_api!(recorded_export_wrapper)
     }};
+    // The typed arm (issue #44): the wrapper spells the real parameter and
+    // return types the plugin wrote, because a float register or a
+    // by-value struct arrives nowhere near an integer slot. The bindings
+    // forward unchanged to the tail call, and the event widens each slot
+    // through the bits expression the generated text carries.
+    ($dll:literal, $export:literal, $maturity:literal,
+     typed($(($name:ident : $t:ty) bits($bits:expr)),* -> ($ret:ty) bits($ret_bits:expr)),
+     $abi:literal, $symbol:path, $retval:ident) => {{
+        /// # Safety
+        /// The guest calls through the wrapper with the signature the
+        /// plugin spelled: the typed wrapper declares the real types, so
+        /// the guest's float registers and by-value structs arrive whole.
+        unsafe extern $abi fn recorded_export_wrapper($($name : $t),*) -> $ret {
+            let $retval = unsafe { $symbol($($name),*) };
+            $crate::dev_notify!(on_api_call($crate::dev_hooks::ApiCallTelemetry {
+                dll: $dll,
+                name: $export,
+                maturity: $maturity,
+                args: &[$($bits),*],
+                retval: Some($ret_bits),
+            }));
+            $retval
+        }
+
+        $crate::as_win_api!(recorded_export_wrapper)
+    }};
     // The diverging arm (issue #43): the event lands before the call
     // through, because the export never answers and the record would never
     // reach the socket after it. The wrapper's tail is that call: its `!`
@@ -426,4 +467,90 @@ macro_rules! export_dynamic_provider {
                 .as_ptr()
         }
     };
+}
+
+/// The typed-slot lane compiles and forwards on both arches (issue #44).
+/// These pins instantiate the `typed(...)` arm against fake exports: the
+/// table entry is a slot-shaped pointer, and the guest would call the
+/// wrapper through the signature the plugin spelled. The win64 pins sit on
+/// x86_64 only, the way 32-bit plugin sources spell `extern "C"`.
+#[cfg(test)]
+mod typed_lane_tests {
+    use super::*;
+
+    // The wrapper fns spell `win64`, an ABI only x86_64 targets accept,
+    // mirroring how the plugin sources pick `C` on 32-bit arches.
+    #[cfg(target_arch = "x86_64")]
+    unsafe extern "win64" fn fake_sqrt(x: f64) -> f64 {
+        x + 1.0
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe extern "win64" fn fake_child(parent: u64, pt: FakePoint) -> u64 {
+        parent + (pt.x as u64) + (pt.y as u64)
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FakePoint {
+        x: i32,
+        y: i32,
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn a_float_wrapper_forwards_the_register() {
+        let wrapper = recorded_export!(
+            "test.dll",
+            "sqrt",
+            "implemented",
+            typed((arg0: f64) bits(arg0.to_bits()) -> (f64) bits(retval.to_bits())),
+            "win64",
+            fake_sqrt,
+            retval
+        );
+        let called: unsafe extern "win64" fn(f64) -> f64 = unsafe {
+            core::mem::transmute::<*const (), unsafe extern "win64" fn(f64) -> f64>(
+                wrapper as *const (),
+            )
+        };
+        assert_eq!(unsafe { called(1.0) }.to_bits(), 2.0_f64.to_bits());
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn a_struct_wrapper_forwards_the_value() {
+        let wrapper = recorded_export!(
+            "test.dll",
+            "ChildWindowFromPoint",
+            "partial",
+            typed(
+                (arg0: u64) bits(arg0 as u64),
+                (arg1: FakePoint) bits(crate::struct_slot(&arg1))
+                    -> (u64) bits(retval as u64)
+            ),
+            "win64",
+            fake_child,
+            retval
+        );
+        let called: unsafe extern "win64" fn(u64, FakePoint) -> u64 = unsafe {
+            core::mem::transmute::<*const (), unsafe extern "win64" fn(u64, FakePoint) -> u64>(
+                wrapper as *const (),
+            )
+        };
+        assert_eq!(unsafe { called(3, FakePoint { x: 1, y: 2 }) }, unsafe {
+            fake_child(3, FakePoint { x: 1, y: 2 })
+        });
+    }
+
+    #[test]
+    fn struct_slots_widen_the_low_bytes() {
+        assert_eq!(struct_slot(&FakePoint { x: 1, y: 2 }), 0x0002_0000_0001);
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Low {
+            v: u16,
+        }
+        assert_eq!(struct_slot(&Low { v: 7 }), 7);
+    }
 }
