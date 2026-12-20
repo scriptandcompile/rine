@@ -32,6 +32,7 @@
 #mutex-table,
 #gdi-table,
 #dialog-table,
+#fault-table,
 #memory-table {
   width: 100%;
   border-collapse: collapse;
@@ -42,6 +43,7 @@
 #mutex-table th,
 #gdi-table th,
 #dialog-table th,
+#fault-table th,
 #memory-table th {
   position: sticky;
   top: 0;
@@ -57,6 +59,7 @@
 #mutex-table td,
 #gdi-table td,
 #dialog-table td,
+#fault-table td,
 #memory-table td {
   padding: 4px 10px;
   border-bottom: 1px solid var(--border);
