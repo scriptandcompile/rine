@@ -270,6 +270,19 @@ function renderOutput(stream, text) {
   el.scrollTop = el.scrollHeight;
 }
 
+// Once an executable has loaded, the header names it instead of the
+// dashboard: the run is about that file, not about the tool. The status
+// badge next to it keeps telling the run's state.
+function renderAppTitle() {
+  const title = document.getElementById('app-title');
+  const name = state.pe && state.pe.exe_path
+    ? state.pe.exe_path.split(/[\\/]/).pop()
+    : '';
+  title.textContent = name || 'rine-dev';
+  title.title = title.textContent;
+  document.title = title.textContent;
+}
+
 function updateStatusBadge() {
   const badge = document.getElementById('status-badge');
   if (state.exited != null) {
@@ -433,6 +446,7 @@ function handleEvent(event) {
 
   updateStatusBar();
   updateStatusBadge();
+  renderAppTitle();
   renderFinalMemoryMapping();
 }
 
@@ -519,6 +533,7 @@ invoke('get_state').then(snap => {
   renderMemoryTable();
   updateStatusBar();
   updateStatusBadge();
+  renderAppTitle();
   renderFinalMemoryMapping();
 }).catch(() => {});
 
