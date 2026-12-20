@@ -802,40 +802,61 @@ fn a_call_resolved_by_ordinal_names_the_export() {
     }
 }
 
-// Issue #37: a float-class export keeps its bare registration, so the
-// guest's call crosses no wrapper: the square root still comes back
-// through the f64 return, and the socket sees no ApiCall event for it.
+// Issue #45: a float-class export crosses the typed-slot lane: the wrapper
+// declares the f64 signature the plugin wrote, forwards the guest's own
+// float registers whole, and the socket records the argument and answer as
+// their bit patterns.
 #[test]
-fn a_float_export_uses_no_wrapper_and_records_nothing() {
+fn a_float_export_crosses_the_typed_wrapper_and_records_bits() {
     // The float_exports fixture asks rine's msvcrt plugin for `sqrt` by
-    // name and takes its answer back over the float registers the wrapper
-    // never mirrors.
+    // name and takes its answer back over the float registers the typed
+    // wrapper declares.
     let capture = run_captured("float_exports");
     assert_eq!(
         capture.exit_code,
         Some(0),
-        "the bare export keeps the guest's exit path\nstdout:\n{}",
+        "the typed wrapper keeps the guest's exit path\nstdout:\n{}",
         capture.stdout_text
     );
     assert!(
         capture.stdout_text.contains("float_sqrt: ok"),
-        "the square root crosses the bare registration intact: {}",
+        "the square root crosses the typed wrapper intact: {}",
         capture.stdout_text
     );
 
-    // Filter on the export name alone: had a wrapper ever wrapped `sqrt`,
-    // its event would carry the registered DLL name (issue #34 kept the
-    // first `dll_names` entry), which for msvcrt exports is one of the
-    // api-ms-win-crt forwarder names, not `msvcrt.dll`.
-    let sqrt_events: Vec<_> = capture
-        .events
-        .iter()
-        .filter(|event| matches!(event, DevEvent::ApiCall { name, .. } if name == "sqrt"))
-        .collect();
-    assert!(
-        sqrt_events.is_empty(),
-        "no wrapper, no ApiCall event: {:?}",
-        capture.events
+    // The event names the DLL the wrapper registered under: for the msvcrt
+    // sqrt that is the first `dll_names` entry, one of the api-ms-win-crt
+    // forwarder names (issue #34).
+    let sqrt_events = api_calls(&capture.events, "api-ms-win-crt-convert-l1-1-0.dll", "sqrt");
+    assert_eq!(
+        sqrt_events.len(),
+        1,
+        "one event per call to the wrapped sqrt"
+    );
+    let DevEvent::ApiCall {
+        maturity,
+        args,
+        retval,
+        ..
+    } = sqrt_events[0]
+    else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    assert_eq!(maturity.as_str(), "implemented");
+    assert_eq!(
+        args.len(),
+        1,
+        "the double argument lands as the export's one slot"
+    );
+    assert_eq!(
+        args[0],
+        2.0_f64.to_bits(),
+        "the guest's f64 register arrives in the event as bits"
+    );
+    assert_eq!(
+        retval,
+        &Some(2.0_f64.sqrt().to_bits()),
+        "the answer returns through the same register class as bits"
     );
 }
 

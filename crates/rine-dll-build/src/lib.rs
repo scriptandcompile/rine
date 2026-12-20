@@ -983,10 +983,18 @@ fn export_signature(sig: &Signature, imports: &FileImports) -> ExportSignature {
     }
 
     // The typed-slot lane (issue #44): what the wrapper would declare and
-    // record for this signature. The classifier still refuses the float
-    // and by-value struct slots that need the lane, so no export crosses
-    // it yet; the lane lands ready for issues #45 and #46.
+    // record for this signature. A float-class slot is refused only until
+    // the lane can carry it (issue #45): when every slot rides the typed
+    // arm, including a return to widen, the float reasons disappear and the
+    // export wraps. A slot the lane cannot name keeps the refusal, and so
+    // does a diverging return, whose arm carries plain slots only.
     let typed = typed_lane(sig, imports);
+    if typed
+        .as_ref()
+        .is_some_and(|lane| lane.needed && lane.ret.is_some())
+    {
+        bare_reasons.retain(|reason| !reason.starts_with("float-class"));
+    }
 
     let wrapable = bare_reasons.is_empty();
     ExportSignature {
@@ -2361,10 +2369,11 @@ mod tests {
     // signatures — keep their bare registration and never get recorded,
     // and codegen reports the full list it left unwrapped.
     #[test]
-    fn float_class_exports_stay_bare_and_reported() {
-        // msvcrt's `sqrt(f64) -> f64` is the real example: a wrapper
-        // guessing an integer ABI for the float register would corrupt the
-        // call, so the classifier flags both the parameter and the return.
+    fn float_class_exports_cross_the_typed_wrapper() {
+        // msvcrt's `sqrt(f64) -> f64` is the real example (issue #45): a
+        // wrapper guessing an integer ABI for the float register would
+        // corrupt the call, so the typed arm declares the f64 the plugin
+        // spelled and the event records the register's bits.
         let item_fn = syn::parse_quote! {
             #[implemented]
             pub unsafe extern "win64" fn sqrt(x: f64) -> f64 {
@@ -2378,31 +2387,27 @@ mod tests {
             .as_ref()
             .expect("a function export keeps its signature");
         assert!(
-            !signature.wrapable,
-            "a float export stays bare: {signature:?}"
+            signature.wrapable,
+            "the float-class slots ride the typed lane: {signature:?}"
         );
-        assert_eq!(
-            signature.bare_reasons,
-            vec![
-                "float-class parameter `f64`".to_string(),
-                "float-class return `f64`".to_string(),
-            ]
+        assert!(
+            signature.bare_reasons.is_empty(),
+            "{:?}",
+            signature.bare_reasons
         );
 
         let (exports_expr, _, _) = generate_trait_methods(&exports);
         assert!(
-            exports_expr.contains("as_win_api!(sqrt)"),
-            "the bare registration stands: {exports_expr}"
+            exports_expr.contains(
+                "typed((arg0: f64) bits(arg0.to_bits()) -> (f64) bits(retval.to_bits()))"
+            ),
+            "the typed registration stands: {exports_expr}"
         );
 
         let reports = unwrapped_reports(&exports);
-        assert_eq!(
-            reports,
-            vec![
-                "test.dll sqrt (implemented): \
-                  float-class parameter `f64`, float-class return `f64`"
-                    .to_string()
-            ]
+        assert!(
+            reports.is_empty(),
+            "the float export left the bare report: {reports:?}"
         );
     }
 
@@ -2512,11 +2517,9 @@ mod tests {
             reports,
             vec![
                 "kernel32.dll printf (stubbed): variadic signature".to_string(),
-                "msvcrt.dll sqrt (implemented): \
-                 float-class parameter `f64`, float-class return `f64`"
-                    .to_string(),
                 "user32.dll Poly (implemented): by-value struct parameter `POINT`".to_string(),
-            ]
+            ],
+            "the float-class sqrt crossed the typed lane and left the list"
         );
     }
 
@@ -2568,10 +2571,10 @@ mod tests {
 
     #[test]
     fn a_float_export_names_its_typed_lane() {
-        // Issue #44: the classifier still refuses a float-class slot, but
-        // the build records the typed lane that slot crosses. The wrapper
-        // declares the spelling the plugin wrote and puts the float's bits
-        // in the event, so the guest's XMM register survives the call.
+        // Issue #44: the classifier names the typed lane a float-class slot
+        // crosses. The wrapper declares the spelling the plugin wrote and
+        // puts the float's bits in the event, so the guest's XMM register
+        // survives the call.
         let item_fn = syn::parse_quote! {
             #[implemented]
             pub unsafe extern "win64" fn sqrt(x: f64) -> f64 {
@@ -2581,10 +2584,9 @@ mod tests {
         let (exports, failures) = parse_fn(&item_fn);
         assert!(failures.is_empty(), "{failures:?}");
         let signature = exports[0].signature.as_ref().expect("signature");
-        assert_eq!(
-            signature.bare_reasons,
-            ["float-class parameter `f64`", "float-class return `f64`"],
-            "the float refusal still reports until the lane consumes it"
+        assert!(
+            signature.wrapable,
+            "the float-class slots cross the typed lane"
         );
         let typed = signature.typed.as_ref().expect("the float lane");
         assert!(typed.needed, "a float crosses no integer slot");

@@ -9,7 +9,7 @@
 //! - `string`: string and memory operations
 //! - `stdio`: formatted I/O
 
-use rine_dlls::{DllPlugin, as_win_api};
+use rine_dlls::DllPlugin;
 
 #[cfg(not(target_pointer_width = "32"))]
 compile_error!(

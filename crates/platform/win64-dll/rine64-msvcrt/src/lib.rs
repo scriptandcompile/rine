@@ -7,7 +7,7 @@ pub mod stdio;
 pub mod stdlib;
 pub mod string;
 
-use rine_dlls::{DllPlugin, as_win_api};
+use rine_dlls::DllPlugin;
 
 /// Primary msvcrt.dll plugin.
 pub struct MsvcrtPlugin;
