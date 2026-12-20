@@ -39,7 +39,7 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
-| R5 | **Hermetic runs + determinism knobs** — no `$HOME` writes, virtual clock, seeded RNG | `rine-types`, `rine-config`, `rine-common-*` (time/env) | R1 | rebase or cherry-pick `golden-harness` |
+| R5 | **Hermetic runs + determinism knobs** — no `$HOME` writes, virtual clock, seeded RNG | `rine-types`, `rine-config`, `rine-common-*` (time/env) | R1 | design landed as #48; cherry-pick `golden-harness`'s canonical-env piece only |
 | R6 | **Provider ABI as hook/mock framework** — per-export overrides and call-through spies | `rine-dlls`, `rine-runtime-core`, `rine-types` | R2 | ABI v2 sketch: override + call-through descriptors |
 | R7 | **Embedding API** — a typed session builder for driving rine from Rust | `rine` (lib target) | R4, R5 | API sketch mirroring `run.rs:347-546` as a struct |
 | R8 | **State snapshots + queries** — handles, regions and registries become answers on the dev socket | `rine-runtime-core`, `rine-types`, `rine-channel` | R4 | define the query schema; region-map dump first |
@@ -115,8 +115,9 @@ number.
 
 ### R5 — Hermetic runs + determinism knobs
 
-In-memory config/registry option (no `$HOME` writes; today state is keyed
-by the guest's absolute path, `config.rs:240-277`); scratch-root override;
+Picked up as #48. In-memory config/registry option (no `$HOME` writes;
+today state is keyed by the guest's absolute path, `config.rs:240-277`);
+scratch-root override;
 wire the dead `PathTranslator`
 (`crates/rine/src/subsys/filesystem.rs:51`) so `[filesystem.drives]` and
 non-ASCII host paths work; virtual clock + seeded RNG behind config;
