@@ -154,12 +154,22 @@ struct ExportSignature {
     returns: Option<String>,
     /// The `extern` ABI as spelled in the source, e.g. `win64` or `stdcall`.
     abi: String,
-    /// True when every parameter and the return are plain scalars: any
-    /// pointer, or a fixed-width integer as spelled or through a real type
-    /// alias like `ATOM` or `LPARAM`. Newtypes like `BOOL` are not
-    /// aliases and stay out, so codegen can register a recording wrapper
-    /// instead of the bare function only for the plain spellings.
+    /// True when every parameter and the return are plain scalars or
+    /// named seams: any pointer, a fixed-width integer as spelled or
+    /// through a real type alias like `ATOM` or `LPARAM`, or a handle
+    /// spelling the vocabulary carries through its raw seam (issue #39).
+    /// A spelling the vocabulary does not know keeps the bare entry, so
+    /// codegen registers a recording wrapper instead of the bare function
+    /// only for the plain and known-shape spellings.
     wrapable: bool,
+    /// The seam-vocabulary parameters, aligned with the wrapper's slot
+    /// list: each `Some` entry builds its seam type from the slot through
+    /// the `from_raw` seam (or the `pub` field), and each `None` parameter
+    /// travels as-is through an `as _` cast (issue #39).
+    param_seams: Vec<Option<&'static NamedSeam>>,
+    /// Set when the return names a seam whose `as_raw` answer the wrapper
+    /// widens into the slot type (issue #39).
+    return_seam: Option<&'static NamedSeam>,
     /// When `wrapable` is false, why: one reason per float-class slot,
     /// by-value struct parameter or other non-scalar shape, and per extra
     /// fact (variadic signature, missing extern ABI) that keeps the export
@@ -170,9 +180,9 @@ struct ExportSignature {
 
 /// The type spellings codegen can carry through a scalar slot: fixed-width
 /// integers, and real aliases that keep the spelling, pointer aliases like
-/// `LPCriticalSection` included. Newtypes like `BOOL` and `HANDLE` stay out
-/// of this list: a wrapper cannot `as _` its way in or out of those, so
-/// exports spelled with them keep the bare entry.
+/// `LPCriticalSection` included. Handle spellings like `BOOL` and `HANDLE`
+/// sit in the vocabulary table below instead, because a wrapper cannot
+/// `as _` its way in or out of those: they cross through their raw seams.
 const WRAPABLE_SPELLINGS: &[&str] = &[
     "u8",
     "u16",
@@ -202,6 +212,117 @@ const WRAPABLE_SPELLINGS: &[&str] = &[
     "LPCriticalSection",
     "LPCCriticalSection",
 ];
+
+/// An entry in the seam vocabulary: one of the named seams the recording
+/// wrapper carries, by its `#[repr(transparent)] pattern name. `raw` names
+/// the backing type, `path` spells the type for the generated conversion,
+/// and `pub_field` marks the entry the wrapper builds through the `pub`
+/// field — `BOOL`, today — since the rest share a `from_raw`/`as_raw` seam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NamedSeam {
+    spelling: &'static str,
+    path: &'static str,
+    raw: &'static str,
+    pub_field: bool,
+}
+
+/// The named seams whose exports cross the recording wrapper (issue #39):
+/// the wrapper builds each such parameter from its scalar slot through
+/// `from_raw` (or the `pub` field) and widens a return through `as_raw`
+/// before the slot type carries it. Anything this table does not name
+/// stays bare, so the issue #37 report keeps naming it and the wrapper
+/// never guesses a guest layout.
+const SEAM_VOCABULARY: &[NamedSeam] = &[
+    NamedSeam {
+        spelling: "BOOL",
+        path: "rine_types::errors::BOOL",
+        raw: "i32",
+        pub_field: true,
+    },
+    NamedSeam {
+        spelling: "HACCEL",
+        path: "rine_types::handles::HACCEL",
+        raw: "usize",
+        pub_field: false,
+    },
+    NamedSeam {
+        spelling: "HDC",
+        path: "rine_types::windows::HDC",
+        raw: "usize",
+        pub_field: false,
+    },
+    NamedSeam {
+        spelling: "HDROP",
+        path: "rine_types::windows::HDROP",
+        raw: "usize",
+        pub_field: false,
+    },
+    NamedSeam {
+        spelling: "HFILE",
+        path: "rine_types::handles::HFILE",
+        raw: "i32",
+        pub_field: false,
+    },
+    NamedSeam {
+        spelling: "HGLOBAL",
+        path: "rine_types::handles::HGLOBAL",
+        raw: "isize",
+        pub_field: false,
+    },
+    NamedSeam {
+        spelling: "HANDLE",
+        path: "rine_types::handles::HANDLE",
+        raw: "isize",
+        pub_field: false,
+    },
+    NamedSeam {
+        spelling: "HINSTANCE",
+        path: "rine_types::handles::HINSTANCE",
+        raw: "usize",
+        pub_field: false,
+    },
+    NamedSeam {
+        spelling: "HLOCAL",
+        path: "rine_types::handles::HLOCAL",
+        raw: "isize",
+        pub_field: false,
+    },
+    NamedSeam {
+        spelling: "HMENU",
+        path: "rine_types::handles::HMENU",
+        raw: "isize",
+        pub_field: false,
+    },
+    NamedSeam {
+        spelling: "HMODULE",
+        path: "rine_types::handles::HMODULE",
+        raw: "usize",
+        pub_field: false,
+    },
+    NamedSeam {
+        spelling: "HWND",
+        path: "rine_types::windows::HWND",
+        raw: "usize",
+        pub_field: false,
+    },
+];
+
+/// The vocabulary entry for a bare spelling, or `None` when the wrapper
+/// knows no seam for it.
+fn seam_vocab(spelling: &str) -> Option<&'static NamedSeam> {
+    SEAM_VOCABULARY
+        .iter()
+        .find(|entry| entry.spelling == spelling)
+}
+
+/// The named seam behind a parameter or return type, if the type spells
+/// one bare: pointer types, whose element may be a seam type but travels
+/// as-is, answer `None`.
+fn seam_for_type(ty: &Type) -> Option<&'static NamedSeam> {
+    scalar_type_name(ty)
+        .filter(|spelling| !spelling.starts_with('*'))
+        .and_then(|spelling| seam_vocab(&spelling))
+}
 
 fn scalar_type_name(ty: &Type) -> Option<String> {
     match ty {
@@ -254,6 +375,9 @@ fn non_scalar_slot(ty: &Type) -> Option<(NonScalarSlot, String)> {
         Some(spelling) if FLOAT_CLASS_SPELLINGS.contains(&spelling.as_str()) => {
             Some((NonScalarSlot::FloatClass, spelling))
         }
+        // A named seam in the vocabulary crosses the scalar slot through
+        // the wrapper's construction, not a bare registration (issue #39).
+        Some(spelling) if seam_vocab(&spelling).is_some() => None,
         Some(spelling) => Some((NonScalarSlot::ByValueStruct, spelling)),
         None => Some((NonScalarSlot::Opaque, type_spelling(ty))),
     }
@@ -310,6 +434,7 @@ fn type_spelling(ty: &Type) -> String {
 fn export_signature(sig: &Signature) -> ExportSignature {
     let mut arity = 0;
     let mut bare_reasons = Vec::new();
+    let mut param_seams = Vec::new();
 
     // A variadic signature has no fixed parameter list for a wrapper to
     // mirror, so it keeps its bare registration (issue #37).
@@ -323,6 +448,7 @@ fn export_signature(sig: &Signature) -> ExportSignature {
                 // Parameter spellings only feed the classification: the
                 // wrapper's slot list lands in the emitted shape instead.
                 arity += 1;
+                param_seams.push(seam_for_type(&typed.ty));
                 if let Some((slot, spelling)) = non_scalar_slot(&typed.ty) {
                     bare_reasons.push(slot_reason(slot, "parameter", &spelling));
                 }
@@ -331,6 +457,7 @@ fn export_signature(sig: &Signature) -> ExportSignature {
         }
     }
 
+    let mut return_seam = None;
     let returns = match &sig.output {
         ReturnType::Default => None,
         ReturnType::Type(_, ty) => {
@@ -341,6 +468,7 @@ fn export_signature(sig: &Signature) -> ExportSignature {
                 if let Some((slot, slot_spelling)) = non_scalar_slot(ty) {
                     bare_reasons.push(slot_reason(slot, "return", &slot_spelling));
                 }
+                return_seam = seam_for_type(ty);
                 Some(spelling)
             }
         }
@@ -363,6 +491,8 @@ fn export_signature(sig: &Signature) -> ExportSignature {
     let wrapable = bare_reasons.is_empty();
     ExportSignature {
         bare_reasons,
+        param_seams,
+        return_seam,
         arity,
         returns,
         abi,
@@ -1150,16 +1280,52 @@ fn parse_string_literal(expr: &Expr) -> Result<String, String> {
 /// guest called: `implemented`, `partial`, or `stubbed`.
 fn recorded_registration(export: &AttributeExport, signature: &ExportSignature) -> String {
     let dll = export.dll_names.first().cloned().unwrap_or_default();
-    // The wrapper widens the return to a u64 slot, or reports void when the
-    // export has no return.
-    let shape = if signature.returns.is_some() {
-        "scalar"
-    } else {
-        "void"
-    };
     let args: Vec<String> = (0..signature.arity)
         .map(|index| format!("arg{index}"))
         .collect();
+    // A signature with a named seam crosses the recording wrapper (issue
+    // #39): the parameter expressions carry each slot into the real
+    // parameter — a vocabulary entry builds through its `from_raw` seam (or
+    // the `pub` field), spelled through the vocabulary path so the
+    // generated file resolves it — and the return marker tells the wrapper
+    // how to widen the answer before the slot type carries it. The marker
+    // is a literal token, not an expression: only the wrapper body names
+    // `retval`, so the generated text stays hygienic. The guest's calling
+    // convention rides the same arity-sized slot list, so one slot per
+    // parameter either way.
+    let crosses_named_seam =
+        signature.return_seam.is_some() || signature.param_seams.iter().any(Option::is_some);
+    let shape = if crosses_named_seam {
+        let params: Vec<String> = args
+            .iter()
+            .enumerate()
+            .map(|(index, arg)| match signature.param_seams[index] {
+                Some(entry) if entry.pub_field => {
+                    format!("{}({arg} as _)", entry.path)
+                }
+                Some(entry) => {
+                    format!("{}::from_raw({arg} as _)", entry.path)
+                }
+                None => format!("{arg} as _"),
+            })
+            .collect();
+        if signature.returns.is_some() {
+            let marker = if signature.return_seam.is_some() {
+                "as_raw_ret()"
+            } else {
+                "widened_ret()"
+            };
+            format!("seam({}), {marker}", params.join(", "))
+        } else {
+            format!("seam_void({})", params.join(", "))
+        }
+    } else if signature.returns.is_some() {
+        // The wrapper widens the return to a u64 slot, or reports void when
+        // the export has no return.
+        "scalar".to_string()
+    } else {
+        "void".to_string()
+    };
     let tail = if args.is_empty() {
         String::new()
     } else {
@@ -1377,7 +1543,8 @@ fn generate_trait_methods(exports: &[AttributeExport]) -> (String, String, Strin
 mod tests {
     use super::{
         AttributeExport, AttributeExportKind, ExportStatus, duplicate_ordinal_failures,
-        generate_trait_methods, parse_attributed_fn, parse_export_attributes, unwrapped_reports,
+        generate_trait_methods, parse_attributed_fn, parse_export_attributes, seam_vocab,
+        unwrapped_reports,
     };
 
     #[test]
@@ -1776,9 +1943,29 @@ mod tests {
     }
 
     #[test]
-    fn newtype_and_struct_params_stay_bare() {
-        // BOOL and HANDLE are newtypes in rine's vocabulary: a u64 slot
-        // can't cast into them, so the bare registration stands.
+    fn vocabulary_entries_carry_their_raw_seam() {
+        // Each vocabulary entry knows its raw slot type and its rine-types
+        // path, and `BOOL` builds through its `pub` field rather than a
+        // `from_raw` seam.
+        let entry = seam_vocab("BOOL").expect("BOOL sits in the vocabulary");
+        assert_eq!(entry.raw, "i32");
+        assert_eq!(entry.path, "rine_types::errors::BOOL");
+        assert!(entry.pub_field, "BOOL crosses through its `pub` field");
+        let entry = seam_vocab("HANDLE").expect("HANDLE sits in the vocabulary");
+        assert_eq!(entry.raw, "isize");
+        assert_eq!(entry.path, "rine_types::handles::HANDLE");
+        assert_eq!(seam_vocab("HWND").expect("HWND").raw, "usize");
+        assert!(
+            seam_vocab("POINT").is_none(),
+            "a spelling the vocabulary does not know stays bare"
+        );
+    }
+
+    #[test]
+    fn seam_params_cross_and_struct_params_stay_bare() {
+        // The #34 pin flipped by issue #39: HANDLE sits in the seam
+        // vocabulary now, so WaitForSingleObject crosses the recording
+        // registration with its parameter built from the slot.
         let item_fn = syn::parse_quote! {
             #[implemented]
             pub unsafe extern "win64" fn WaitForSingleObject(
@@ -1793,14 +1980,113 @@ mod tests {
         let signature = exports[0].signature.as_ref().expect("signature");
         assert_eq!(signature.arity, 2);
         assert!(
-            !signature.wrapable,
-            "a newtype parameter keeps the bare entry: {signature:?}"
+            signature.wrapable,
+            "a vocabulary seam crosses the wrapper: {signature:?}"
         );
+        assert_eq!(signature.param_seams, vec![seam_vocab("HANDLE"), None]);
+        assert_eq!(signature.return_seam, None);
 
         let (exports_expr, _, _) = generate_trait_methods(&exports);
         assert!(
-            exports_expr.contains("as_win_api!(WaitForSingleObject)"),
+            exports_expr.contains(
+                "rine_dlls::recorded_export!(\"test.dll\", \"WaitForSingleObject\", \
+                 \"implemented\", seam(rine_types::handles::HANDLE::from_raw(arg0 as _), \
+                 arg1 as _), widened_ret(), \"win64\", WaitForSingleObject, arg0, arg1)"
+            ),
+            "the wrapper carries the vocabulary conversion: {exports_expr}"
+        );
+
+        // A struct spelling the vocabulary does not know still keeps the
+        // bare registration.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn poly(point: POINT) -> u32 {
+                0
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(
+            !exports[0].signature.as_ref().expect("signature").wrapable,
+            "an unknown spelling keeps the bare entry"
+        );
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr.contains("as_win_api!(poly)"),
             "bare entry kept: {exports_expr}"
+        );
+    }
+
+    #[test]
+    fn seam_returns_widen_through_the_as_raw_marker() {
+        // The wrapper widens a seam-typed return through `as_raw` before
+        // the slot type carries it: one slot in, built by `from_raw`,
+        // and the widened answer out. The marker is a literal token, so
+        // the generated text never names the wrapper's own bindings.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn _lclose(hfile: HFILE) -> HFILE {
+                HFILE::NULL
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert_eq!(signature.return_seam, seam_vocab("HFILE"));
+
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr.contains(
+                "rine_dlls::recorded_export!(\"test.dll\", \"_lclose\", \
+                 \"implemented\", seam(rine_types::handles::HFILE::from_raw(arg0 as _)), \
+                 as_raw_ret(), \"win64\", _lclose, arg0)"
+            ),
+            "the as_raw marker lands in the shape: {exports_expr}"
+        );
+    }
+
+    #[test]
+    fn bool_crosses_through_its_pub_field() {
+        // The vocabulary entry for BOOL builds from the slot through the
+        // `pub` field, and widens a BOOL return through the `as_raw` seam
+        // the rine-types BOOL carries beside the handle seams.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn keep(flag: BOOL) -> BOOL {
+                BOOL::FALSE
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr.contains(
+                "rine_dlls::recorded_export!(\"test.dll\", \"keep\", \
+                 \"implemented\", seam(rine_types::errors::BOOL(arg0 as _)), \
+                 as_raw_ret(), \"win64\", keep, arg0)"
+            ),
+            "the pub field crosses without a method: {exports_expr}"
+        );
+    }
+
+    #[test]
+    fn seam_params_with_void_return_land_the_void_shape() {
+        // CloseHandle(HANDLE) takes a built slot and reports void,
+        // with no widened return to carry.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn close(handle: HANDLE) {}
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr.contains(
+                "rine_dlls::recorded_export!(\"test.dll\", \"close\", \
+                 \"implemented\", seam_void(rine_types::handles::HANDLE::from_raw(arg0 as _)), \
+                 \"win64\", close, arg0)"
+            ),
+            "the void seam shape lands: {exports_expr}"
         );
     }
 
@@ -1848,13 +2134,15 @@ mod tests {
     }
 
     #[test]
-    fn newtype_shaped_stubs_and_partials_stay_bare() {
-        // A newtype-shaped signature can't cross a scalar slot: the stub
-        // and partial lanes keep the bare registration beside the wrapped
-        // ones, exactly like the implemented lane.
+    fn unknown_spellings_stay_bare_in_the_stub_and_partial_lanes() {
+        // A seam the vocabulary knows now crosses the wrapper beside the
+        // stub and partial lanes (issue #39), exactly like the implemented
+        // lane — so this pin holds for spellings the vocabulary does not
+        // know: the alias `LPCSTR` and the handle-shaped `HGADGET` the
+        // #37 report keeps naming.
         let stub = syn::parse_quote! {
             #[stubbed]
-            pub unsafe extern "win64" fn _lclose(hfile: HFILE) -> HFILE {
+            pub unsafe extern "win64" fn _lclose(hfile: HGADGET) -> HGADGET {
                 0
             }
         };
@@ -1879,6 +2167,32 @@ mod tests {
         assert!(
             partials_expr.contains("as_win_api!(LoadLibraryA)"),
             "the bare partial entry stays: {partials_expr}"
+        );
+    }
+
+    #[test]
+    fn seam_shaped_stubs_and_partials_cross_the_wrapper() {
+        // The `HFILE` stub that #35 pinned bare is in the vocabulary now
+        // (issue #39): the stub lane registers the recording wrapper and
+        // its `stubbed` maturity tag beside the built slots.
+        let stub = syn::parse_quote! {
+            #[stubbed]
+            pub unsafe extern "win64" fn _lclose(hfile: HFILE) -> HFILE {
+                0
+            }
+        };
+        let (exports, failures) = parse_fn(&stub);
+        assert!(failures.is_empty(), "{failures:?}");
+
+        let (_, stubs_expr, _) = generate_trait_methods(&exports);
+        assert!(
+            stubs_expr.contains(
+                "rine_dlls::StubExport { name: \"_lclose\", func: \
+                 rine_dlls::recorded_export!(\"test.dll\", \"_lclose\", \"stubbed\", \
+                 seam(rine_types::handles::HFILE::from_raw(arg0 as _)), as_raw_ret(), \
+                 \"win64\", _lclose, arg0) }"
+            ),
+            "the vocabulary seam wraps and tags: {stubs_expr}"
         );
     }
 

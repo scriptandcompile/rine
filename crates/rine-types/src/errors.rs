@@ -58,6 +58,14 @@ impl BOOL {
     pub const fn as_i32(self) -> i32 {
         self.0
     }
+
+    /// The raw i32 behind this BOOL, spelled like the `as_raw` seam of the
+    /// handle newtypes, so a recording wrapper widens a BOOL return the
+    /// same way it widens any other named seam.
+    #[inline]
+    pub const fn as_raw(self) -> i32 {
+        self.0
+    }
 }
 
 impl From<bool> for BOOL {

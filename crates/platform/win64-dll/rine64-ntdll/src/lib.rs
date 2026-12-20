@@ -3,7 +3,7 @@ pub mod memory;
 pub mod process;
 pub mod rtl;
 
-use rine_dlls::{DllPlugin, as_win_api};
+use rine_dlls::DllPlugin;
 
 pub struct NtdllPlugin;
 

@@ -174,9 +174,13 @@ macro_rules! as_win_api {
 /// guest's stack words. A 32-bit guest signature with a 64-bit scalar
 /// parameter would push 8 bytes beside a pointer-sized slot and misalign
 /// the rest: none exists today, and adding one means widening the wrapper's
-/// slot list first. Telemetry travels through `dev_notify!` after the real
-/// call, so a run with no dev hook installed records with a single
-/// branch-not-taken.
+/// slot list first. A signature built on a named seam (issue #39) hands
+/// the conversion expressions instead: the `seam(...)` list builds each
+/// vocabulary seam from its slot through `from_raw` (or the `pub` field),
+/// and the return marker widens the seam's `as_raw` answer before the
+/// slot type carries it. Telemetry travels through `dev_notify!` after
+/// the real call, so a run with no dev hook installed records with a
+/// single branch-not-taken.
 #[macro_export]
 macro_rules! recorded_export {
     ($dll:literal, $export:literal, $maturity:literal, void, $abi:literal, $symbol:path $(, $arg:ident)*) => {{
@@ -245,6 +249,121 @@ macro_rules! recorded_export {
                 retval: Some(widened),
             }));
             widened
+        }
+
+        $crate::as_win_api!(recorded_export_wrapper)
+    }};
+    // The seam arms (issue #39): each conversion in `seam(...)` builds a
+    // real parameter, a vocabulary seam through its `from_raw` seam (or
+    // the `pub` field) and a plain slot through an `as _` cast. The
+    // return marker names how the wrapper widens its answer. A marker is
+    // a literal token, not an expression: only the wrapper body sees
+    // `retval`, so generated code never names the wrapper's bindings. The
+    // wrapper still declares one scalar slot per parameter, so the
+    // guest's calling convention is untouched.
+    ($dll:literal, $export:literal, $maturity:literal, seam($($param:expr),*), widened_ret(), $abi:literal, $symbol:path $(, $arg:ident)*) => {{
+        /// # Safety
+        /// The guest calls through the wrapper with the plugin's own calling
+        /// convention, so each scalar slot matches one real parameter.
+        #[cfg(target_pointer_width = "32")]
+        unsafe extern $abi fn recorded_export_wrapper($($arg: *mut ::core::ffi::c_void),*) -> u64 {
+            let retval = unsafe { $symbol($($param),*) };
+            let widened = retval as u64;
+            $crate::dev_notify!(on_api_call($crate::dev_hooks::ApiCallTelemetry {
+                dll: $dll,
+                name: $export,
+                maturity: $maturity,
+                args: &[$($arg as u64),*],
+                retval: Some(widened),
+            }));
+            widened
+        }
+
+        /// # Safety
+        /// The guest calls through the wrapper with the plugin's own calling
+        /// convention, so each scalar slot matches one real parameter.
+        #[cfg(not(target_pointer_width = "32"))]
+        unsafe extern $abi fn recorded_export_wrapper($($arg: u64),*) -> u64 {
+            let retval = unsafe { $symbol($($param),*) };
+            let widened = retval as u64;
+            $crate::dev_notify!(on_api_call($crate::dev_hooks::ApiCallTelemetry {
+                dll: $dll,
+                name: $export,
+                maturity: $maturity,
+                args: &[$($arg as u64),*],
+                retval: Some(widened),
+            }));
+            widened
+        }
+
+        $crate::as_win_api!(recorded_export_wrapper)
+    }};
+    ($dll:literal, $export:literal, $maturity:literal, seam($($param:expr),*), as_raw_ret(), $abi:literal, $symbol:path $(, $arg:ident)*) => {{
+        /// # Safety
+        /// The guest calls through the wrapper with the plugin's own calling
+        /// convention, so each scalar slot matches one real parameter.
+        #[cfg(target_pointer_width = "32")]
+        unsafe extern $abi fn recorded_export_wrapper($($arg: *mut ::core::ffi::c_void),*) -> u64 {
+            let retval = unsafe { $symbol($($param),*) };
+            let widened = retval.as_raw() as u64;
+            $crate::dev_notify!(on_api_call($crate::dev_hooks::ApiCallTelemetry {
+                dll: $dll,
+                name: $export,
+                maturity: $maturity,
+                args: &[$($arg as u64),*],
+                retval: Some(widened),
+            }));
+            widened
+        }
+
+        /// # Safety
+        /// The guest calls through the wrapper with the plugin's own calling
+        /// convention, so each scalar slot matches one real parameter.
+        #[cfg(not(target_pointer_width = "32"))]
+        unsafe extern $abi fn recorded_export_wrapper($($arg: u64),*) -> u64 {
+            let retval = unsafe { $symbol($($param),*) };
+            let widened = retval.as_raw() as u64;
+            $crate::dev_notify!(on_api_call($crate::dev_hooks::ApiCallTelemetry {
+                dll: $dll,
+                name: $export,
+                maturity: $maturity,
+                args: &[$($arg as u64),*],
+                retval: Some(widened),
+            }));
+            widened
+        }
+
+        $crate::as_win_api!(recorded_export_wrapper)
+    }};
+    ($dll:literal, $export:literal, $maturity:literal, seam_void($($param:expr),*), $abi:literal, $symbol:path $(, $arg:ident)*) => {{
+        /// # Safety
+        /// The guest calls through the wrapper with the plugin's own calling
+        /// convention, so each scalar slot matches one real parameter.
+        #[cfg(target_pointer_width = "32")]
+        unsafe extern $abi fn recorded_export_wrapper($($arg: *mut ::core::ffi::c_void),*) {
+            unsafe { $symbol($($param),*) };
+            $crate::dev_notify!(on_api_call($crate::dev_hooks::ApiCallTelemetry {
+                dll: $dll,
+                name: $export,
+                maturity: $maturity,
+                args: &[$($arg as u64),*],
+                retval: None,
+            }));
+        }
+
+        /// # Safety
+        /// The guest calls through the wrapper with the plugin's own calling
+        /// convention, so each scalar slot matches one real parameter.
+        #[cfg(not(target_pointer_width = "32"))]
+        unsafe extern $abi fn recorded_export_wrapper($($arg: u64),*) {
+            unsafe { $symbol($($param),*) };
+            $crate::dev_notify!(on_api_call($crate::dev_hooks::ApiCallTelemetry {
+                dll: $dll,
+                name: $export,
+                maturity: $maturity,
+                args: &[$($arg as u64),*],
+                retval: None,
+            }));
         }
 
         $crate::as_win_api!(recorded_export_wrapper)

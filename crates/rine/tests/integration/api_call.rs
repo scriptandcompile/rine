@@ -7,7 +7,10 @@
 //! call resolved by ordinal records the same event, naming the export.
 //! Issue #38: the x86 lane records too — an i686 guest's call through an
 //! implemented export lands the same events, streamed by the i686 helper
-//! over the receiver's follow-up stream.
+//! over the receiver's follow-up stream. Issue #39: exports spelled on a
+//! named seam (HANDLE, HWND, BOOL, …) cross the wrapper as well — slots
+//! in, `from_raw` construction, and the seam's `as_raw` answer widened
+//! out — on both arches.
 
 use std::time::Duration;
 
@@ -244,6 +247,187 @@ fn an_x86_guest_lands_the_api_call_events_the_x64_lane_records() {
         retvals.contains(&Some(12345)),
         "the widened return reaches the event: {retvals:?}"
     );
+}
+
+// Issue #39: an export spelled on a named seam crosses the recording
+// wrapper too. The wrapper declares the same scalar slots, builds the
+// seam parameter from its slot through `from_raw`, and widens the seam
+// return through `as_raw`, so the guest sees its own calling convention
+// while the event carries slot values in and the widened answer out.
+#[test]
+fn seam_shaped_calls_land_slot_arguments_and_widened_answers() {
+    // The seam_shapes fixture drives WaitForSingleObject(HANDLE, DWORD)
+    // and GetStdHandle(DWORD) through the IAT: the HANDLE parameter rides
+    // a slot the wrapper builds through `from_raw`, and the HANDLE return
+    // lands in the event widened from the plugin's `as_raw` answer.
+    if fixture_arch() != "x64" {
+        return;
+    }
+    let capture = run_captured("seam_shapes");
+    assert_eq!(
+        capture.exit_code,
+        Some(0),
+        "the recorded call keeps the guest's exit path\nstdout:\n{}",
+        capture.stdout_text
+    );
+    assert!(
+        capture.stdout_text.contains("seam_wait: ok")
+            && capture.stdout_text.contains("seam_std_handle: ok"),
+        "the fixture ran through the seam wrappers: {}",
+        capture.stdout_text
+    );
+
+    // WaitForSingleObject: two slots, the second a plain u32, and the
+    // answer the guest read equals the event's widened retval.
+    let wait = api_calls(&capture.events, "kernel32.dll", "WaitForSingleObject");
+    let [event] = wait.as_slice() else {
+        panic!("one event for the one call: {wait:?}");
+    };
+    let DevEvent::ApiCall {
+        maturity,
+        args,
+        retval,
+        ..
+    } = event
+    else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    assert_eq!(maturity.as_str(), "implemented");
+    assert_eq!(args.len(), 2, "the arity lands as two slots");
+    assert_eq!(
+        *args.first().expect("a handle slot"),
+        u64::MAX,
+        "the pseudo handle travels the slot's full width"
+    );
+    assert_eq!(args[1], 0, "the plain u32 slot rides as-is");
+    let guest_wait = parse_marker(&capture.stdout_text, "seam_wait_ret=");
+    assert_eq!(
+        *retval,
+        Some(guest_wait),
+        "the widened answer names what the guest read"
+    );
+
+    // GetStdHandle: the u32 slot rides in, and the HANDLE return widens
+    // through `as_raw` into the event.
+    let std_handle = api_calls(&capture.events, "kernel32.dll", "GetStdHandle");
+    let [event] = std_handle.as_slice() else {
+        panic!("one event for the one call: {std_handle:?}");
+    };
+    let DevEvent::ApiCall {
+        maturity,
+        args,
+        retval,
+        ..
+    } = event
+    else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    assert_eq!(maturity.as_str(), "implemented");
+    assert_eq!(args.len(), 1, "arity one lands as one slot");
+    assert_eq!(
+        args[0] as u32, 0xFFFF_FFF5,
+        "the STD_OUTPUT_HANDLE pseudo-value rides the slot"
+    );
+    let guest_handle = parse_marker(&capture.stdout_text, "seam_std_ret=");
+    assert_eq!(
+        *retval,
+        Some(guest_handle),
+        "the as_raw widening lands the handle the guest read"
+    );
+}
+
+// Issue #38 held the x86 lane open beside the x64 lane; the seam arms
+// mirror that: the i686 helper's 32-bit wrapper declares pointer-sized
+// slots for the same seam spellings.
+#[test]
+fn an_x86_guest_lands_the_seam_shaped_events() {
+    if fixture_arch() != "x86" {
+        return;
+    }
+    let Some(_helper) = x86_helper() else {
+        panic!(
+            "the x86 api-call lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    };
+
+    let capture = run_captured("seam_shapes");
+    assert_eq!(
+        capture.exit_code,
+        Some(0),
+        "the recorded call keeps the guest's exit path\nstdout:\n{}",
+        capture.stdout_text
+    );
+    assert!(
+        capture.stdout_text.contains("seam_wait: ok")
+            && capture.stdout_text.contains("seam_std_handle: ok"),
+        "the helper ran the fixture through the seam wrappers: {}",
+        capture.stdout_text
+    );
+
+    let wait = api_calls(&capture.events, "kernel32.dll", "WaitForSingleObject");
+    let [event] = wait.as_slice() else {
+        panic!("one event for the one call: {wait:?}");
+    };
+    let DevEvent::ApiCall {
+        maturity,
+        args,
+        retval,
+        ..
+    } = event
+    else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    assert_eq!(
+        maturity.as_str(),
+        "implemented",
+        "the helper's wrapper carries the implemented lane"
+    );
+    assert_eq!(args.len(), 2, "the arity lands as two slots");
+    assert_eq!(
+        args[0],
+        u32::MAX as u64,
+        "the pseudo handle lands as a zero-extended pointer-sized slot"
+    );
+    assert_eq!(args[1], 0, "the plain u32 slot rides as-is");
+    let guest_wait = parse_marker(&capture.stdout_text, "seam_wait_ret=");
+    assert_eq!(
+        *retval,
+        Some(guest_wait),
+        "the widened answer names what the guest read"
+    );
+
+    let std_handle = api_calls(&capture.events, "kernel32.dll", "GetStdHandle");
+    let [event] = std_handle.as_slice() else {
+        panic!("one event for the one call: {std_handle:?}");
+    };
+    let DevEvent::ApiCall { args, retval, .. } = event else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    assert_eq!(args.len(), 1, "arity one lands as one slot");
+    assert_eq!(
+        args[0], 0xFFFF_FFF5,
+        "the pushed pseudo-value rides the pointer-sized slot exactly"
+    );
+    let guest_handle = parse_marker(&capture.stdout_text, "seam_std_ret=");
+    assert_eq!(
+        *retval,
+        Some(guest_handle),
+        "the as_raw widening lands the handle the guest read"
+    );
+}
+
+/// Reads one decimal answer of the shape `markerNNN` from fixture stdout.
+/// A signed parse lets a handle printed negative widen back out with the
+/// same bits the event carries.
+fn parse_marker(stdout: &str, marker: &str) -> u64 {
+    stdout
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix(marker))
+        .unwrap_or_else(|| panic!("no {marker} value in:\n{stdout}"))
+        .parse::<i64>()
+        .map(|value| value as u64)
+        .unwrap_or_else(|_| panic!("{marker} lands decimal"))
 }
 
 // Issue #35: the generated `partials()` and `stubs()` registrations use the

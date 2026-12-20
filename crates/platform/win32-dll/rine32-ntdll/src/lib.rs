@@ -2,7 +2,7 @@ pub mod file;
 pub mod process;
 pub mod rtl;
 
-use rine_dlls::{DllPlugin, as_win_api};
+use rine_dlls::DllPlugin;
 
 #[cfg(not(target_pointer_width = "32"))]
 compile_error!(

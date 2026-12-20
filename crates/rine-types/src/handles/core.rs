@@ -206,6 +206,10 @@ pub struct HMENU(HANDLE);
 impl HMENU {
     pub const NULL: Self = Self(HANDLE::NULL);
 
+    pub const fn from_raw(value: isize) -> Self {
+        Self(HANDLE::from_raw(value))
+    }
+
     pub const fn as_raw(self) -> isize {
         self.0.as_raw()
     }
