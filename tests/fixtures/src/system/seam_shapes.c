@@ -4,7 +4,9 @@
 // out. The fixture prints each observed answer so the api-call lane can
 // compare the guest's value with the event's widened one. Plain puts
 // keeps the fixture inside implemented imports only: no printf, whose
-// imports rine leaves unimplemented.
+// imports rine leaves unimplemented. Issue #41 rides the same fixture:
+// the `LCID` and `LCTYPE` slots of a locale call ride through their
+// pub-field seam, and `GetLocalTime` builds through `LPSYSTEMTIME`.
 #include <windows.h>
 #include <stdio.h>
 
@@ -55,9 +57,44 @@ static int std_handle_roundtrip(void) {
     return 0;
 }
 
+// Issue #41: the stubbed GetDateFormatA crosses the `LCID` pub-field
+// seam, and `GetLocalTime` builds its parameter through `LPSYSTEMTIME`.
+// The fixture does not inspect the date: the lane inspects the slots the
+// event carries. The stub answers zero, and the u32 answer rides back
+// out widened.
+static int locale_date_format(void) {
+    SYSTEMTIME stamp;
+    char buffer[24];
+    GetLocalTime(&stamp);
+    int formatted = GetDateFormatA(0x00000409, 0, &stamp, NULL, buffer,
+                                   sizeof(buffer));
+    char message[64] = "seam_fmt_ret=";
+    char *out = message + sizeof("seam_fmt_ret=") - 1;
+    append_decimal(out, message + sizeof(message) - 1, "",
+                   (unsigned long long)formatted);
+    puts(message);
+    return 0;
+}
+
+// The partial GetLocaleInfoA crosses the `LCTYPE` pub-field seam beside
+// the `LPSTR` string seam: the guest's buffer rides the slot, and the
+// i32 answer the guest read rides back out widened.
+static int locale_info_measure(void) {
+    char buffer[8];
+    int written = GetLocaleInfoA(0x00000409, 0, buffer, sizeof(buffer));
+    char message[64] = "seam_lci_ret=";
+    char *out = message + sizeof("seam_lci_ret=") - 1;
+    append_decimal(out, message + sizeof(message) - 1, "",
+                   (unsigned long long)written);
+    puts(message);
+    return 0;
+}
+
 int main(void) {
     puts(wait_pseudo_handle() == 0 ? "seam_wait: ok" : "FAIL: seam_wait");
     puts(std_handle_roundtrip() == 0 ? "seam_std_handle: ok"
                                      : "FAIL: seam_std_handle");
+    puts(locale_date_format() == 0 ? "seam_date: ok" : "FAIL: seam_date");
+    puts(locale_info_measure() == 0 ? "seam_lci: ok" : "FAIL: seam_lci");
     return 0;
 }

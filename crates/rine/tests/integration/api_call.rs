@@ -11,7 +11,9 @@
 //! named seam (HANDLE, HWND, BOOL, …) cross the wrapper as well — slots
 //! in, `from_raw` construction, and the seam's `as_raw` answer widened
 //! out — on both arches. Issue #40: so do the string-pointer spellings —
-//! `LPCSTR`, `LPSTR`, `LPCWSTR`, `LPWSTR`.
+//! `LPCSTR`, `LPSTR`, `LPCWSTR`, `LPWSTR`. Issue #41: so do the locale and
+//! time spellings `LCID`, `LCTYPE` and `LPSYSTEMTIME`, and module-path
+//! scalars like `core::ffi::c_int` and `common::DLGPROC` travel slots.
 
 use std::time::Duration;
 
@@ -273,7 +275,9 @@ fn seam_shaped_calls_land_slot_arguments_and_widened_answers() {
     );
     assert!(
         capture.stdout_text.contains("seam_wait: ok")
-            && capture.stdout_text.contains("seam_std_handle: ok"),
+            && capture.stdout_text.contains("seam_std_handle: ok")
+            && capture.stdout_text.contains("seam_date: ok")
+            && capture.stdout_text.contains("seam_lci: ok"),
         "the fixture ran through the seam wrappers: {}",
         capture.stdout_text
     );
@@ -335,6 +339,81 @@ fn seam_shaped_calls_land_slot_arguments_and_widened_answers() {
         Some(guest_handle),
         "the as_raw widening lands the handle the guest read"
     );
+
+    // Issue #41: `GetLocalTime` builds its parameter through the
+    // `LPSYSTEMTIME` newtype's `from_raw`, so the guest's stack buffer
+    // address rides the slot, and a void export answers nothing to
+    // widen back out.
+    let stamp = api_calls(&capture.events, "kernel32.dll", "GetLocalTime");
+    let [event] = stamp.as_slice() else {
+        panic!("one event for the one call: {stamp:?}");
+    };
+    let DevEvent::ApiCall {
+        maturity,
+        args,
+        retval,
+        ..
+    } = event
+    else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    assert_eq!(maturity.as_str(), "implemented");
+    assert_eq!(args.len(), 1, "the LPSYSTEMTIME slot rides alone");
+    assert_ne!(args[0], 0, "the guest's buffer address rides the slot");
+    assert!(retval.is_none(), "a void export answers nothing");
+
+    // `GetDateFormatA` carries the `LCID` pub-field seam, and the
+    // partial `GetLocaleInfoA` carries `LCTYPE` beside the string
+    // seams: the answers ride back out widened beside the slots.
+    let date = api_calls(&capture.events, "kernel32.dll", "GetDateFormatA");
+    let [event] = date.as_slice() else {
+        panic!("one event for the one call: {date:?}");
+    };
+    let DevEvent::ApiCall {
+        maturity,
+        args,
+        retval,
+        ..
+    } = event
+    else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    assert_eq!(maturity.as_str(), "stubbed");
+    assert_eq!(args.len(), 6, "arity six lands as six slots");
+    assert_eq!(args[0], 0x409, "the en-US LCID crosses its pub-field seam");
+    assert_eq!(args[3], 0, "the NULL format rides the string seam as zero");
+    let guest_formatted = parse_marker(&capture.stdout_text, "seam_fmt_ret=");
+    assert_eq!(
+        *retval,
+        Some(guest_formatted),
+        "the widened answer names what the guest read"
+    );
+
+    let locale = api_calls(&capture.events, "kernel32.dll", "GetLocaleInfoA");
+    let [event] = locale.as_slice() else {
+        panic!("one event for the one call: {locale:?}");
+    };
+    let DevEvent::ApiCall {
+        maturity,
+        args,
+        retval,
+        ..
+    } = event
+    else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    assert_eq!(maturity.as_str(), "partial");
+    assert_eq!(args.len(), 4, "arity four lands as four slots");
+    assert_eq!(args[0], 0x409, "the LCID slot rides the guest's value");
+    assert_eq!(args[1], 0, "the LCTYPE slot rides zero");
+    assert_ne!(args[2], 0, "the LPSTR buffer rides the string seam");
+    assert_eq!(args[3], 8, "the count rides its plain slot");
+    let guest_locale = parse_marker(&capture.stdout_text, "seam_lci_ret=");
+    assert_eq!(
+        *retval,
+        Some(guest_locale),
+        "the widened answer names what the guest read"
+    );
 }
 
 // Issue #38 held the x86 lane open beside the x64 lane; the seam arms
@@ -361,7 +440,9 @@ fn an_x86_guest_lands_the_seam_shaped_events() {
     );
     assert!(
         capture.stdout_text.contains("seam_wait: ok")
-            && capture.stdout_text.contains("seam_std_handle: ok"),
+            && capture.stdout_text.contains("seam_std_handle: ok")
+            && capture.stdout_text.contains("seam_date: ok")
+            && capture.stdout_text.contains("seam_lci: ok"),
         "the helper ran the fixture through the seam wrappers: {}",
         capture.stdout_text
     );
@@ -416,6 +497,53 @@ fn an_x86_guest_lands_the_seam_shaped_events() {
         Some(guest_handle),
         "the as_raw widening lands the handle the guest read"
     );
+
+    // Issue #41 beside #38: the 32-bit wrapper builds the same
+    // `LPSYSTEMTIME`, `LCID` and `LCTYPE` seams from pointer-sized slots.
+    let stamp = api_calls(&capture.events, "kernel32.dll", "GetLocalTime");
+    let [event] = stamp.as_slice() else {
+        panic!("one event for the one call: {stamp:?}");
+    };
+    let DevEvent::ApiCall { args, retval, .. } = event else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    assert_eq!(args.len(), 1, "the LPSYSTEMTIME slot rides alone");
+    assert_ne!(args[0], 0, "the guest's buffer address rides the slot");
+    assert!(retval.is_none(), "a void export answers nothing");
+
+    let date = api_calls(&capture.events, "kernel32.dll", "GetDateFormatA");
+    let [event] = date.as_slice() else {
+        panic!("one event for the one call: {date:?}");
+    };
+    let DevEvent::ApiCall {
+        maturity,
+        args,
+        retval,
+        ..
+    } = event
+    else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    assert_eq!(maturity.as_str(), "stubbed");
+    assert_eq!(args.len(), 6, "arity six lands as six slots");
+    assert_eq!(args[0], 0x409, "the en-US LCID crosses its pub-field seam");
+    let guest_formatted = parse_marker(&capture.stdout_text, "seam_fmt_ret=");
+    assert_eq!(
+        *retval,
+        Some(guest_formatted),
+        "the widened answer names what the guest read"
+    );
+
+    let locale = api_calls(&capture.events, "kernel32.dll", "GetLocaleInfoA");
+    let [event] = locale.as_slice() else {
+        panic!("one event for the one call: {locale:?}");
+    };
+    let DevEvent::ApiCall { maturity, args, .. } = event else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    assert_eq!(maturity.as_str(), "partial");
+    assert_eq!(args.len(), 4, "arity four lands as four slots");
+    assert_eq!(args[1], 0, "the LCTYPE slot rides zero");
 }
 
 // Issue #40: the string-pointer spellings sit in the seam vocabulary too.

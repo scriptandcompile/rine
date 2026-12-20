@@ -41,6 +41,18 @@ impl AsMut<SYSTEMTIME> for PSYSTEMTIME {
 pub struct LPSYSTEMTIME(*mut SYSTEMTIME);
 
 impl LPSYSTEMTIME {
+    /// The named seam: build the pointer from the raw pointer a wrapper slot carries.
+    #[inline]
+    pub const fn from_raw(pointer: *mut SYSTEMTIME) -> Self {
+        Self(pointer)
+    }
+
+    /// The named seam: widen the pointer back out of the newtype.
+    #[inline]
+    pub const fn as_raw(self) -> *mut SYSTEMTIME {
+        self.0
+    }
+
     pub fn is_null(&self) -> bool {
         self.0.is_null()
     }

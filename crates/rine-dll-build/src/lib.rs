@@ -171,7 +171,8 @@ struct ExportSignature {
     /// widens into the slot type (issue #39).
     return_seam: Option<&'static NamedSeam>,
     /// When `wrapable` is false, why: one reason per float-class slot,
-    /// by-value struct parameter or other non-scalar shape, and per extra
+    /// by-value struct parameter, diverging return or other non-scalar
+    /// shape, and per extra
     /// fact (variadic signature, missing extern ABI) that keeps the export
     /// out of a wrapper (issue #37). Codegen reports these reasons in the
     /// build warning naming the exports it left unwrapped.
@@ -179,10 +180,12 @@ struct ExportSignature {
 }
 
 /// The type spellings codegen can carry through a scalar slot: fixed-width
-/// integers, and real aliases that keep the spelling, pointer aliases like
-/// `LPCriticalSection` included. Handle spellings like `BOOL` and `HANDLE`
-/// sit in the vocabulary table below instead, because a wrapper cannot
-/// `as _` its way in or out of those: they cross through their raw seams.
+/// integers, real aliases that keep the spelling, pointer aliases like
+/// `LPCriticalSection`, and module paths by their full spelling — the
+/// callback pointer `common::DLGPROC` and `core::ffi::c_int` included.
+/// Handle spellings like `BOOL` and `HANDLE` sit in the vocabulary table
+/// below instead: a wrapper cannot `as _` its way in or out of those, so
+/// they cross through their raw seams.
 const WRAPABLE_SPELLINGS: &[&str] = &[
     "u8",
     "u16",
@@ -211,13 +214,16 @@ const WRAPABLE_SPELLINGS: &[&str] = &[
     "WPARAM",
     "LPCriticalSection",
     "LPCCriticalSection",
+    "core::ffi::c_int",
+    "common::DLGPROC",
 ];
 
 /// An entry in the seam vocabulary: one of the named seams the recording
 /// wrapper carries, by its `#[repr(transparent)] pattern name. `raw` names
-/// the backing type, `path` spells the type for the generated conversion,
-/// and `pub_field` marks the entry the wrapper builds through the `pub`
-/// field — `BOOL`, today — since the rest share a `from_raw`/`as_raw` seam.
+/// the backing type and `path` spells the type for the generated
+/// conversion. `pub_field` marks the entries the wrapper builds through
+/// their `pub` field — `BOOL`, `LCID` and `LCTYPE`. The rest of the
+/// entries share a `from_raw`/`as_raw` seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NamedSeam {
     spelling: &'static str,
@@ -329,6 +335,24 @@ const SEAM_VOCABULARY: &[NamedSeam] = &[
         raw: "*mut u16",
         pub_field: false,
     },
+    NamedSeam {
+        spelling: "LCID",
+        path: "rine_types::locale::LCID",
+        raw: "u32",
+        pub_field: true,
+    },
+    NamedSeam {
+        spelling: "LCTYPE",
+        path: "rine_types::locale::LCTYPE",
+        raw: "u32",
+        pub_field: true,
+    },
+    NamedSeam {
+        spelling: "LPSYSTEMTIME",
+        path: "rine_types::date_time::LPSYSTEMTIME",
+        raw: "*mut SYSTEMTIME",
+        pub_field: false,
+    },
 ];
 
 /// The vocabulary entry for a bare spelling, or `None` when the wrapper
@@ -364,9 +388,15 @@ fn scalar_type_name(ty: &Type) -> Option<String> {
             if !last.arguments.is_empty() || path.path.leading_colon.is_some() {
                 return None;
             }
-            // Accept a bare spelling like `u32` or `HWND`, but not a module
-            // path like `mod::BOOL`.
-            (path.path.segments.len() == 1).then(|| last.ident.to_string())
+            // Accept a bare spelling like `u32` or `HWND`, and a module
+            // path like `common::DLGPROC` by its full spelling: the scalar
+            // and vocabulary names never spell module paths, so a path's
+            // last segment alone never matches one by accident.
+            if path.path.segments.len() == 1 {
+                Some(last.ident.to_string())
+            } else {
+                Some(type_spelling(ty))
+            }
         }
         _ => None,
     }
@@ -385,6 +415,7 @@ enum NonScalarSlot {
     FloatClass,
     ByValueStruct,
     Opaque,
+    Diverging,
 }
 
 /// Classifies a parameter or return for the wrapper decision: `None` when
@@ -392,6 +423,11 @@ enum NonScalarSlot {
 /// through — and otherwise the shape that keeps the export bare with the
 /// spelling the classification report names.
 fn non_scalar_slot(ty: &Type) -> Option<(NonScalarSlot, String)> {
+    // A diverging return has no slot to carry an answer, and its shape
+    // reads nothing like the scalar families.
+    if matches!(ty, Type::Never(_)) {
+        return Some((NonScalarSlot::Diverging, "!".to_string()));
+    }
     match scalar_type_name(ty) {
         // Any pointer, element of any shape, travels as a scalar slot.
         Some(spelling) if spelling.starts_with('*') => None,
@@ -415,6 +451,7 @@ fn slot_reason(slot: NonScalarSlot, position: &str, spelling: &str) -> String {
         NonScalarSlot::FloatClass => "float-class",
         NonScalarSlot::ByValueStruct => "by-value struct",
         NonScalarSlot::Opaque => "non-scalar",
+        NonScalarSlot::Diverging => "diverging",
     };
     format!("{shape} {position} `{spelling}`")
 }
@@ -446,6 +483,9 @@ fn type_spelling(ty: &Type) -> String {
             .map(|segment| segment.ident.to_string())
             .collect::<Vec<_>>()
             .join("::"),
+        // A diverging return names its shape in the report rather than
+        // leaving it blank.
+        Type::Never(_) => "!".to_string(),
         other => {
             // A type we cannot spell is opaque to the classifier: an
             // empty spelling is never a scalar one.
@@ -1982,6 +2022,116 @@ mod tests {
         assert!(
             seam_vocab("POINT").is_none(),
             "a spelling the vocabulary does not know stays bare"
+        );
+    }
+
+    #[test]
+    fn locale_and_time_spellings_cross_their_seams() {
+        // Issue #41: the locale spellings are `pub`-field newtypes the
+        // wrapper builds like `BOOL`, and `LPSYSTEMTIME` carries the
+        // `from_raw` seam the string pointers carry.
+        let entry = seam_vocab("LCID").expect("LCID sits in the vocabulary");
+        assert_eq!(entry.raw, "u32");
+        assert_eq!(entry.path, "rine_types::locale::LCID");
+        assert!(entry.pub_field, "LCID crosses through its `pub` field");
+        let entry = seam_vocab("LCTYPE").expect("LCTYPE sits in the vocabulary");
+        assert_eq!(entry.raw, "u32");
+        assert_eq!(entry.path, "rine_types::locale::LCTYPE");
+        assert!(entry.pub_field, "LCTYPE crosses through its `pub` field");
+        let entry = seam_vocab("LPSYSTEMTIME").expect("LPSYSTEMTIME sits in the vocabulary");
+        assert_eq!(entry.raw, "*mut SYSTEMTIME");
+        assert_eq!(entry.path, "rine_types::date_time::LPSYSTEMTIME");
+        assert!(
+            !entry.pub_field,
+            "LPSYSTEMTIME crosses through its `from_raw` seam"
+        );
+
+        let item_fn = syn::parse_quote! {
+            #[stubbed]
+            pub unsafe extern "win64" fn GetDateFormatA(
+                lcid: LCID,
+                date_type: LCTYPE,
+            ) -> i32 {
+                0
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert!(signature.wrapable, "locale seams cross the wrapper");
+        let (_, stubs_expr, _) = generate_trait_methods(&exports);
+        assert!(
+            stubs_expr.contains(
+                "recorded_export!(\"test.dll\", \"GetDateFormatA\", \"stubbed\", \
+                 seam(rine_types::locale::LCID(arg0 as _), \
+                 rine_types::locale::LCTYPE(arg1 as _)), widened_ret(),"
+            ),
+            "the wrapper carries the pub-field constructions: {stubs_expr}"
+        );
+    }
+
+    #[test]
+    fn module_path_spellings_travel_scalar_slots() {
+        // Issue #41: `scalar_type_name` answers a module path with its full
+        // spelling, so `exit(core::ffi::c_int)` and the callback-pointer
+        // `common::DLGPROC` travel a scalar slot as their aliases are.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn exit(code: core::ffi::c_int) {}
+        };
+        let partial = syn::parse_quote! {
+            #[partial]
+            pub unsafe extern "win64" fn CreateDialogParamA(
+                parent: HWND,
+                template: LPCSTR,
+                dialog_proc: common::DLGPROC,
+                init_arg: LPARAM,
+            ) -> HWND {
+                parent
+            }
+        };
+        let (mut exports, mut failures) = parse_fn(&item_fn);
+        let (mut partial_exports, partial_failures) = parse_fn(&partial);
+        failures.extend(partial_failures);
+        exports.append(&mut partial_exports);
+        assert!(failures.is_empty(), "{failures:?}");
+        for export in &exports {
+            let signature = export.signature.as_ref().expect("signature");
+            assert!(
+                signature.wrapable,
+                "{:?} crosses the wrapper",
+                export.export_name
+            );
+        }
+        let (exports_expr, _, partials_expr) = generate_trait_methods(&exports);
+        assert!(
+            !exports_expr.contains("as_win_api!(exit)"),
+            "the scalar slot leaves no bare exit registration: {exports_expr}"
+        );
+        assert!(
+            partials_expr.contains("CreateDialogParamA")
+                && !partials_expr.contains("as_win_api!(CreateDialogParamA)"),
+            "the callback pointer crosses without a seam: {partials_expr}"
+        );
+    }
+
+    #[test]
+    fn a_never_returning_export_names_its_diverging_return() {
+        // Issue #41: a wrapper cannot build an answer for `-> !`, and the
+        // report used to spell that return nothing at all.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn ExitProcess(exit_code: u32) -> ! {
+                loop {}
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert!(!signature.wrapable, "a diverging return stays bare");
+        assert_eq!(
+            signature.bare_reasons,
+            vec!["diverging return `!`".to_string()]
         );
     }
 
