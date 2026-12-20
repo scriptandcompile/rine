@@ -12,7 +12,7 @@ rine-dlls = { workspace = true }
 text = { workspace = true }
 environment-runtime = { workspace = true }
 threading-runtime = { workspace = true }
-rine-types = { workspace = true }
+rine-types = { workspace = true, features = ["config"] }
 rine-runtime-core = { workspace = true }
 libc = { workspace = true }
 tracing = { workspace = true }

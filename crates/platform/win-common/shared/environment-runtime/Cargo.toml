@@ -6,3 +6,4 @@ license.workspace = true
 description = "Shared process environment runtime for rine"
 
 [dependencies]
+rine-types = { workspace = true, features = ["config"] }

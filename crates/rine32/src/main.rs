@@ -239,13 +239,33 @@ struct Cli {
     /// Path to the Windows .exe to run.
     exe_path: Option<PathBuf>,
 
-    /// Show or create the per-app config file instead of running the exe.
-    #[arg(long = "config")]
-    show_config: bool,
+    /// Show or create the per-app config file instead of running the exe,
+    /// when `--config` carries no path. When it carries one, the run's whole
+    /// AppConfig comes from that file: the run never consults the per-app
+    /// `config.toml` (issue #49). The launcher forwards the path it named.
+    #[arg(long = "config", num_args = 0..=1, value_name = "PATH")]
+    config: Option<Option<PathBuf>>,
 
     /// Arguments to pass to the Windows executable.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     exe_args: Vec<String>,
+}
+
+impl Cli {
+    /// The config file `--config <path>` names, when the launcher forwarded
+    /// one. That file is the whole run's AppConfig (issue #49).
+    fn named_config(&self) -> Option<&Path> {
+        match &self.config {
+            Some(Some(path)) => Some(path.as_path()),
+            _ => None,
+        }
+    }
+
+    /// Whether `--config` arrived with no path: the mode that shows or
+    /// creates the per-app config file instead of running the exe.
+    fn shows_config(&self) -> bool {
+        matches!(self.config, Some(None))
+    }
 }
 
 #[derive(Debug, Error)]
@@ -315,16 +335,23 @@ fn main() -> ExitCode {
         Err(e) => e.exit(),
     };
 
+    // `--config` with no path prints/creates the per-app config and exits.
+    // With a path it falls through to the run: that file is the whole
+    // AppConfig, and the run never consults the per-app file (issue #49).
+    // Both read the flag before `exe_path` moves out of `cli`.
+    let shows_config = cli.shows_config();
+    let named_config = cli.named_config().map(|path| path.to_path_buf());
+
     let Some(exe_path) = cli.exe_path else {
         let _ = Cli::command().print_help();
         return ExitCode::FAILURE;
     };
 
-    if cli.show_config {
+    if shows_config {
         return show_config(&exe_path);
     }
 
-    match run(&exe_path, &cli.exe_args) {
+    match run(&exe_path, &cli.exe_args, named_config.as_deref()) {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => {
             // The failed run answers with a user-facing report, not a log
@@ -335,7 +362,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(exe_path: &Path, exe_args: &[String]) -> Result<i32, Run32Error> {
+fn run(
+    exe_path: &Path,
+    exe_args: &[String],
+    named_config: Option<&Path>,
+) -> Result<i32, Run32Error> {
     let dev_bridge = DevBridge::init_from_env("rine32");
 
     // Hand every DLL plugin the launcher's exit-code stage, so a plugin's
@@ -347,7 +378,17 @@ fn run(exe_path: &Path, exe_args: &[String]) -> Result<i32, Run32Error> {
 
     let resolved = resolve_exe_path(exe_path);
     ensure_pe32(&resolved)?;
-    let app_config = rine_types::config::load_config(exe_path)?;
+    // A `--config <path>` the launcher forwarded supplies the whole
+    // AppConfig for the run; otherwise the per-app config.toml does
+    // (issue #49).
+    let config_file = match named_config {
+        Some(path) => path.to_path_buf(),
+        None => rine_types::config::config_path(exe_path),
+    };
+    let app_config = match named_config {
+        Some(path) => rine_types::config::load_config_file(path)?,
+        None => rine_types::config::load_config(exe_path)?,
+    };
 
     // Publish the runtime section's disposition before any slot is served:
     // a call into the registry's fallback stub obeys it, and the
@@ -360,16 +401,14 @@ fn run(exe_path: &Path, exe_args: &[String]) -> Result<i32, Run32Error> {
 
     info!(
         version = %app_config.windows_version,
-        config = %rine_types::config::config_path(exe_path).display(),
+        config = %config_file.display(),
         "app config loaded"
     );
 
     dev_emit!(
         dev_bridge,
         DevEvent::ConfigLoaded {
-            config_path: rine_types::config::config_path(exe_path)
-                .display()
-                .to_string(),
+            config_path: config_file.display().to_string(),
             windows_version: app_config.windows_version.to_string(),
             environment_overrides: app_config
                 .environment
@@ -418,7 +457,7 @@ fn run(exe_path: &Path, exe_args: &[String]) -> Result<i32, Run32Error> {
     // loaded its config and registry state under `exe_path`, and `resolved`
     // only appends a missing `.exe` suffix. Naming `exe_path` keeps the
     // record's app state directory and config digest the ones this run used.
-    stage_run_provenance(exe_path, &parsed, &app_config);
+    stage_run_provenance(exe_path, &parsed, &app_config, &config_file);
 
     let mut registry = DllRegistry::new_lazy();
     register_required_dynamic_providers(&mut registry, &parsed)?;
@@ -517,7 +556,12 @@ fn run(exe_path: &Path, exe_args: &[String]) -> Result<i32, Run32Error> {
 /// Owner: the x86 helper runtime, in the process that loaded the guest image.
 /// The record writes once, at the exit call that ends the run, under the same
 /// schema the launcher stages (issue #13).
-fn stage_run_provenance(exe_path: &Path, parsed: &ParsedPe, app_config: &AppConfig) {
+fn stage_run_provenance(
+    exe_path: &Path,
+    parsed: &ParsedPe,
+    app_config: &AppConfig,
+    config_file: &Path,
+) {
     // The destination the launcher hands on `RINE_RUN_RECORD` routes where the
     // record goes; unset, the record still lands beside this app's config
     // state, the directory the launcher would have used.
@@ -541,10 +585,10 @@ fn stage_run_provenance(exe_path: &Path, parsed: &ParsedPe, app_config: &AppConf
                 // machine it cannot load — and COFF names 0x014c `i386`.
                 machine: "i386".to_owned(),
             },
-            config: run_record::config_identity(
-                &rine_types::config::config_path(exe_path),
-                app_config,
-            ),
+            // The identity names the file the run actually read: the
+            // forwarded `--config` file when the launcher named one
+            // (issue #49).
+            config: run_record::config_identity(config_file, app_config),
             loaded: None,
         },
         destination,

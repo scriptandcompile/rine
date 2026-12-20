@@ -68,10 +68,11 @@ pub struct PathTranslator {
 impl PathTranslator {
     // -- constructors -------------------------------------------------------
 
-    /// Create a translator with the default drive root (`~/.rine/drives`).
+    /// Create a translator with the default drive root (`~/.rine/drives`,
+    /// or the drive root under the scratch root when `RINE_STATE_DIR` names
+    /// one).
     pub fn new() -> Self {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        let default_root = PathBuf::from(home).join(".rine/drives");
+        let default_root = rine_types::config::drives_root();
 
         Self {
             drives: HashMap::new(),

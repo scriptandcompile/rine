@@ -145,7 +145,8 @@ fn is_win_ini(file_name: &str) -> bool {
 /// Translate a Windows file path to the corresponding Linux path.
 ///
 /// * Absolute Linux paths pass through unchanged.
-/// * Drive-letter paths (`X:\...`) are mapped to `~/.rine/drives/x/...`.
+/// * Drive-letter paths (`X:\...`) map under rine's state root, at
+///   `{state root}/drives/x/...` (issue #49).
 /// * Extended-length (`\\?\`) and device (`\\.\`) prefixes are stripped first.
 fn translate_ini_path(win_path: &str) -> std::path::PathBuf {
     if win_path.starts_with('/') {
@@ -161,9 +162,7 @@ fn translate_ini_path(win_path: &str) -> std::path::PathBuf {
         let drive = (bytes[0] as char).to_ascii_lowercase();
         let rest = &stripped[2..];
         let rest = rest.strip_prefix('/').unwrap_or(rest);
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        let mut path = std::path::PathBuf::from(home);
-        path.push(".rine/drives");
+        let mut path = rine_types::config::drives_root();
         path.push(drive.to_string());
         if !rest.is_empty() {
             path.push(rest);

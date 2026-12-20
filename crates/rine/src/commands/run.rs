@@ -358,6 +358,7 @@ fn stage_run_provenance(
     parsed: &ParsedPe,
     mgr: &ConfigManager,
     app_config: &AppConfig,
+    config_file: &Path,
 ) {
     // `RINE_RUN_RECORD` routes the record's destination; unset, the record
     // still lands beside this app's config state, so a plain run stamps one.
@@ -376,7 +377,9 @@ fn stage_run_provenance(
                 sha256: run_record::sha256_hex(parsed.file_bytes()),
                 machine: arch.machine_id().to_owned(),
             },
-            config: run_record::config_identity(&mgr.config_path(exe_path), app_config),
+            // The identity names the file the run actually read: the
+            // `--config` file when the flag named one (issue #49).
+            config: run_record::config_identity(config_file, app_config),
             loaded: None,
         },
         // Staging arms the exit seam, before import resolution can sink the
@@ -385,10 +388,7 @@ fn stage_run_provenance(
     );
 }
 
-pub fn run(
-    exe_path: &Path,
-    #[allow(unused)] cli: &Cli,
-) -> Result<std::convert::Infallible, RunError> {
+pub fn run(exe_path: &Path, cli: &Cli) -> Result<std::convert::Infallible, RunError> {
     info!(exe = %exe_path.display(), "loading PE");
 
     // Hand every DLL plugin the launcher's exit-code stage, so a plugin's
@@ -438,12 +438,22 @@ pub fn run(
         return Err(RunError::UnsupportedMachine(machine));
     }
 
-    // 0. Load per-app configuration.
+    // 0. Load the run's configuration. `--config <path>` supplies the whole
+    // AppConfig from the named file, and the run never consults the per-app
+    // config.toml (issue #49).
     let mgr = ConfigManager::new();
-    let app_config = mgr.load(exe_path).map_err(RunError::Config)?;
+    let named_config = cli.named_config();
+    let app_config = match named_config {
+        Some(path) => rine_types::config::load_config_file(path).map_err(RunError::Config)?,
+        None => mgr.load(exe_path).map_err(RunError::Config)?,
+    };
+    let config_file = match named_config {
+        Some(path) => path.to_path_buf(),
+        None => mgr.config_path(exe_path),
+    };
     info!(
         version = %app_config.windows_version,
-        config = %mgr.config_path(exe_path).display(),
+        config = %config_file.display(),
         "app config loaded"
     );
 
@@ -459,7 +469,7 @@ pub fn run(
     dev_emit!(
         _dev_channel,
         rine_channel::DevEvent::ConfigLoaded {
-            config_path: mgr.config_path(exe_path).display().to_string(),
+            config_path: config_file.display().to_string(),
             windows_version: app_config.windows_version.to_string(),
             environment_overrides: app_config
                 .environment
@@ -503,7 +513,7 @@ pub fn run(
     // the run: glibc's `on_exit` sees the exit code every path ends in, the
     // launcher's failure exit included. A guest that faults leaves by a
     // signal handler, which stamps the record before its `libc::_exit`.
-    stage_run_provenance(exe_path, arch, &parsed, &mgr, &app_config);
+    stage_run_provenance(exe_path, arch, &parsed, &mgr, &app_config, &config_file);
 
     // 2. Load PE into memory (mmap sections, apply relocations).
     let image = LoadedImage::load(&parsed)?;
@@ -724,6 +734,7 @@ fn dispatch_to_rine32(
         &helper_path,
         exe_path,
         &cli.exe_args,
+        cli.named_config(),
         window_host
             .as_ref()
             .map(|session| (WINDOW_HOST_SOCKET_ENV, session.socket_path())),
@@ -785,9 +796,15 @@ fn spawn_rine32(
     helper_path: &Path,
     exe_path: &Path,
     exe_args: &[String],
+    config_file: Option<&Path>,
     window_host_socket: Option<(&str, &Path)>,
 ) -> Result<std::process::Child, std::io::Error> {
     let mut command = Command::new(helper_path);
+    // The helper's `exe_args` is a trailing catch-all, so its own options
+    // must precede the guest path (issue #49).
+    if let Some(path) = config_file {
+        command.arg(format!("--config={}", path.display()));
+    }
     command.arg(exe_path).args(exe_args);
     if let Some(socket_path) = std::env::var_os("RINE_DEV_SOCKET") {
         command.env("RINE_DEV_SOCKET", socket_path);
@@ -847,7 +864,7 @@ mod tests {
         let exe = Path::new("/tmp/fake-x86.exe");
         let args: Vec<String> = vec!["arg1".to_string()];
 
-        let result = spawn_rine32(helper, exe, &args, None);
+        let result = spawn_rine32(helper, exe, &args, None, None);
         assert!(result.is_err(), "missing helper should fail to spawn");
     }
 }

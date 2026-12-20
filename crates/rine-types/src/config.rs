@@ -281,9 +281,41 @@ impl Default for FilesystemConfig {
 // Directory helpers
 // ---------------------------------------------------------------------------
 
-/// `~/.rine`
+/// The environment variable that relocates rine's whole state tree.
+///
+/// The variable names a scratch root: the directory rine's state root is for
+/// that run. Everything hangs off it — the per-app state directory, the
+/// per-app/per-version registry JSON paths, the filesystem `default_root`
+/// fallback, and the run record's default destination. Unset, rine's state
+/// root is today's `~/.rine`, byte for byte.
+pub const STATE_DIR_ENV: &str = "RINE_STATE_DIR";
+
+/// rine's state root: `~/.rine`, or the scratch root `RINE_STATE_DIR` names.
 pub fn rine_root() -> PathBuf {
-    home().join(".rine")
+    let home = home();
+    resolve_state_root(std::env::var_os(STATE_DIR_ENV).as_deref(), &home)
+}
+
+/// The drive root the filesystem layer maps Windows drive letters onto:
+/// `{state root}/drives`, so `C:` lives inside the state tree wherever the
+/// state root resolves to (issue #49).
+pub fn drives_root() -> PathBuf {
+    drives_root_at(&rine_root())
+}
+
+fn drives_root_at(state_root: &Path) -> PathBuf {
+    state_root.join("drives")
+}
+
+/// The rule for one value, so a unit test can name each state root without a
+/// process to set the environment for. When the variable carries a non-empty
+/// value, that value IS the state root, verbatim. When it is unset or empty,
+/// the home directory's `.rine` is.
+fn resolve_state_root(state_dir: Option<&std::ffi::OsStr>, home: &Path) -> PathBuf {
+    match state_dir {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => home.join(".rine"),
+    }
 }
 
 fn home() -> PathBuf {
@@ -355,9 +387,19 @@ pub fn load_config(exe_path: &Path) -> Result<AppConfig, ConfigError> {
     if !path.exists() {
         return Ok(AppConfig::default());
     }
-    let contents = std::fs::read_to_string(&path).map_err(|e| ConfigError::Io(path.clone(), e))?;
+    load_config_file(&path)
+}
+
+/// Load the whole [`AppConfig`] from one named file — the `--config <path>`
+/// seam for a run. Unlike [`load_config`], this consults nothing keyed to
+/// the app's identity: the run's config is the named file's whole self, and
+/// a missing file answers with an error rather than the default config,
+/// because a named file the run cannot read is never an unconfigured run.
+pub fn load_config_file(path: &Path) -> Result<AppConfig, ConfigError> {
+    let contents =
+        std::fs::read_to_string(path).map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
     let cfg: AppConfig =
-        toml::from_str(&contents).map_err(|e| ConfigError::Parse(path.clone(), e))?;
+        toml::from_str(&contents).map_err(|e| ConfigError::Parse(path.to_path_buf(), e))?;
     Ok(cfg)
 }
 
@@ -379,6 +421,104 @@ pub fn save_config(exe_path: &Path, cfg: &AppConfig) -> Result<PathBuf, ConfigEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn a_scratch_root_becomes_rines_state_root() {
+        // A named scratch root IS the state root verbatim: app state,
+        // registry JSON, and the run record's default destination all hang
+        // off it instead of `~/.rine`.
+        assert_eq!(
+            resolve_state_root(
+                Some(OsStr::new("/scratch/rine-state")),
+                Path::new("/home/user")
+            ),
+            PathBuf::from("/scratch/rine-state")
+        );
+    }
+
+    #[test]
+    fn an_unset_or_empty_scratch_root_keeps_the_default_state_root() {
+        // Unset or empty, resolution is byte-for-byte today's `~/.rine`.
+        for unset in [None, Some(OsStr::new(""))] {
+            assert_eq!(
+                resolve_state_root(unset, Path::new("/home/user")),
+                PathBuf::from("/home/user/.rine"),
+                "state dir {unset:?} falls back to the home tree"
+            );
+        }
+    }
+
+    #[test]
+    fn the_state_dir_env_names_the_scratch_root() {
+        // Reading the variable is the launcher-facing half; the pure
+        // resolution above owns the rules.
+        assert_eq!(STATE_DIR_ENV, "RINE_STATE_DIR");
+    }
+
+    #[test]
+    fn the_drive_root_hangs_off_whichever_state_root_resolves() {
+        // Drive letters map under the state tree, so a scratch-root run keeps
+        // its drive state inside the scratch root too (issue #49).
+        let home = Path::new("/home/user");
+        assert_eq!(
+            drives_root_at(&resolve_state_root(None, home)),
+            PathBuf::from("/home/user/.rine/drives")
+        );
+        assert_eq!(
+            drives_root_at(&resolve_state_root(
+                Some(OsStr::new("/scratch/state")),
+                home
+            )),
+            PathBuf::from("/scratch/state/drives")
+        );
+    }
+
+    #[test]
+    fn a_whole_app_config_parses_from_one_named_file() {
+        // The `--config <path>` seam: the whole run config comes from the
+        // named file, exactly as a per-app file spells it.
+        let dir = unique_temp_dir("config-file");
+        let path = dir.join("lane.toml");
+        std::fs::write(
+            &path,
+            "windows_version = \"win7\"\n\n[dll]\nsearch_order = [\"mfc.dll\"]\n\n[environment]\nLANG = \"C\"\n",
+        )
+        .expect("the config file must be writable");
+
+        let cfg = load_config_file(&path).expect("the named file parses whole");
+        assert_eq!(cfg.windows_version, WindowsVersion::Win7);
+        assert_eq!(cfg.dll.search_order, vec!["mfc.dll"]);
+        assert_eq!(cfg.environment.get("LANG").unwrap(), "C");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_missing_named_config_file_names_itself_in_the_error() {
+        let path = unique_temp_dir("config-missing").join("absent.toml");
+        let error =
+            load_config_file(&path).expect_err("a missing file cannot supply a run's config");
+        assert!(matches!(error, ConfigError::Io(missing, _) if missing == path));
+    }
+
+    #[test]
+    fn an_unparsable_named_config_file_names_itself_in_the_error() {
+        let dir = unique_temp_dir("config-bad");
+        let path = dir.join("broken.toml");
+        std::fs::write(&path, "windows_version = \"win95\"\n").unwrap();
+
+        let error = load_config_file(&path).expect_err("an unknown version cannot parse");
+        assert!(matches!(error, ConfigError::Parse(file, _) if file == path));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rine-{prefix}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the temp dir must be creatable");
+        dir
+    }
 
     #[test]
     fn app_hash_deterministic() {

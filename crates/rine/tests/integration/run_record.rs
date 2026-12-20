@@ -678,6 +678,278 @@ fn an_x86_run_stamps_the_helpers_record_where_the_lane_asks() {
     );
 }
 
+// ── Issue #49: `--config <path>` supplies the whole run config, and   ──
+// ── `RINE_STATE_DIR` relocates rine's whole state tree                ──
+
+/// The scratch pair every relocated run names: a scratch HOME that must stay
+/// empty, and the scratch root that holds the state tree instead of `~/.rine`.
+fn scratch_envs<'a>(home: &'a Path, root: &'a Path) -> [(&'a str, &'a str); 2] {
+    [
+        (
+            "HOME",
+            home.to_str().expect("a temp path that is plain UTF-8"),
+        ),
+        (
+            "RINE_STATE_DIR",
+            root.to_str().expect("a temp path that is plain UTF-8"),
+        ),
+    ]
+}
+
+/// The one app state directory under a scratch root's `apps`, read rather
+/// than rederived: the x86 helper's 32-bit std hashes the guest path to
+/// different bytes than the harness's own build (see the test above).
+fn single_app_state_dir(root: &Path) -> std::path::PathBuf {
+    let apps = root.join("apps");
+    let mut dirs: Vec<_> = std::fs::read_dir(&apps)
+        .unwrap_or_else(|error| {
+            panic!(
+                "{} must hold the relocated app state: {error}",
+                apps.display()
+            )
+        })
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(
+        dirs.len(),
+        1,
+        "one guest run makes one app state directory under {apps:?}"
+    );
+    dirs.remove(0)
+}
+
+/// The registry JSON names inside one app state directory: the per-version
+/// state the config's spoofed Windows version keys.
+fn registry_json_files(app_state_dir: &Path) -> Vec<String> {
+    std::fs::read_dir(app_state_dir)
+        .unwrap_or_else(|error| panic!("{} must be listable: {error}", app_state_dir.display()))
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("registry-") && name.ends_with(".json"))
+        .collect()
+}
+
+#[test]
+fn a_scratch_root_holds_the_state_a_plain_run_creates() {
+    // The whole state tree — the app state directory, the per-version
+    // registry JSON, and the default run record destination — hangs off the
+    // scratch root `RINE_STATE_DIR` names, for both runtimes.
+    if fixture_arch() == "x86" && x86_helper().is_none() {
+        panic!(
+            "the x86 scratch lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    }
+
+    let guest = fixture("exit_code");
+    let home = unique_temp_dir("scratch-home");
+    let root = unique_temp_dir("scratch-root");
+    let output = run_rine_with_env(&guest, &[], &scratch_envs(&home, &root));
+
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "the guest's exit code must reach the harness, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The scratch HOME stays empty: no state tree hangs off it at all.
+    assert!(
+        !home.join(".rine").exists(),
+        "the scratch home must hold no state tree under {}",
+        home.display()
+    );
+
+    // The default record destination and the registry JSON both land under
+    // the scratch root.
+    let app_state_dir = single_app_state_dir(&root);
+    let record = record_in_file(&app_state_dir.join(RECORD_FILE_NAME));
+    assert_eq!(
+        record.get("schema").and_then(Value::as_str),
+        Some("rine-run-record/v1")
+    );
+    assert_eq!(
+        field(&record, "outcome", "exit_code").and_then(Value::as_i64),
+        Some(42)
+    );
+    assert_eq!(
+        registry_json_files(&app_state_dir),
+        vec!["registry-win11.json".to_owned()],
+        "the default config's registry JSON lands under the scratch root"
+    );
+}
+
+#[test]
+fn a_scratch_root_holds_the_drive_state_a_guest_writes() {
+    // The filesystem `default_root` fallback sits under the state root: a
+    // guest writing a `C:\` file lands inside the scratch root, and the
+    // scratch HOME never sees a drive tree (issue #49).
+    if fixture_arch() == "x86" && x86_helper().is_none() {
+        panic!(
+            "the x86 drive lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    }
+
+    let guest = fixture("drive_write");
+    let home = unique_temp_dir("drive-home");
+    let root = unique_temp_dir("drive-root");
+    // A migrated state tree already carries its drive roots; relocation does
+    // not invent them. Pre-seed `drives/c` under the scratch root and prove
+    // the guest's `C:\` open lands there.
+    std::fs::create_dir_all(root.join("drives").join("c"))
+        .expect("the scratch drive root must be creatable");
+    let output = run_rine_with_env(&guest, &[], &scratch_envs(&home, &root));
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "the guest must report its drive write, stderr: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("drive write ok"),
+        "the guest must read back its drive file, stdout: {stdout}"
+    );
+
+    let probe = root.join("drives").join("c").join("drive_probe.txt");
+    assert_eq!(
+        std::fs::read_to_string(&probe).unwrap_or_else(|error| panic!(
+            "{} must hold the guest's file: {error}",
+            probe.display()
+        )),
+        "drive probe",
+        "the drive file lives under the scratch root"
+    );
+    assert!(
+        !home.join(".rine").exists(),
+        "the scratch home must hold no drive state under {}",
+        home.display()
+    );
+}
+
+#[test]
+fn a_named_config_file_supplies_the_whole_run_config() {
+    // `--config <path>`: the named file IS the run's AppConfig, and the
+    // per-app config.toml path stays untouched for the run.
+    if fixture_arch() == "x86" && x86_helper().is_none() {
+        panic!(
+            "the x86 config lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    }
+
+    let guest = fixture("exit_code");
+    let home = unique_temp_dir("named-config-home");
+    let root = unique_temp_dir("named-config-root");
+    let lane = unique_temp_dir("named-config-lane").join("lane.toml");
+    let lane_bytes = "windows_version = \"win7\"\n";
+    std::fs::write(&lane, lane_bytes).expect("the named config file must be writable");
+
+    let record_path = unique_temp_dir("named-config-record").join("run.json");
+    let scratch = scratch_envs(&home, &root);
+    let mut envs: Vec<(&str, &str)> = scratch.to_vec();
+    envs.push((
+        "RINE_RUN_RECORD",
+        record_path
+            .to_str()
+            .expect("a temp path that is plain UTF-8"),
+    ));
+    let output = run_rine_with_env(
+        &guest,
+        &[
+            "--config",
+            lane.to_str().expect("a temp path that is plain UTF-8"),
+        ],
+        &envs,
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "the guest's exit code must reach the harness, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The record names the file the run read, and hashes that file's bytes.
+    let record = record_in_file(&record_path);
+    assert_eq!(
+        field(&record, "config", "path").and_then(Value::as_str),
+        Some(lane.to_str().expect("the named config path is plain ASCII")),
+    );
+    assert_eq!(
+        field(&record, "config", "sha256").and_then(Value::as_str),
+        Some(digest_of(lane_bytes.as_bytes()).as_str()),
+        "the digest covers the named file's bytes"
+    );
+
+    // The named file's spoofed version keys the registry state the run
+    // writes, and the per-app config.toml the run never consulted stays
+    // where the scratch root puts it: absent.
+    let app_state_dir = single_app_state_dir(&root);
+    assert_eq!(
+        registry_json_files(&app_state_dir),
+        vec!["registry-win7.json".to_owned()],
+        "the named config's version keys the registry state"
+    );
+    assert!(
+        !app_state_dir.join("config.toml").exists(),
+        "a `--config` run never consults the per-app config file"
+    );
+}
+
+#[test]
+fn a_named_config_file_outranks_the_per_app_config_file() {
+    // The per-app config.toml does exist here, spelling a different version:
+    // the named file still supplies the whole run config (issue #49).
+    if fixture_arch() != "x64" {
+        return;
+    }
+
+    let guest = fixture("exit_code");
+    let home = unique_temp_dir("outrank-home");
+    let root = unique_temp_dir("outrank-root");
+    let app_state_dir = root.join("apps").join(rine_types::config::app_hash(&guest));
+    std::fs::create_dir_all(&app_state_dir).expect("the seeded app state must be creatable");
+    let per_app = app_state_dir.join("config.toml");
+    std::fs::write(&per_app, "windows_version = \"win11\"\n")
+        .expect("the per-app config file must be writable");
+
+    let lane = unique_temp_dir("outrank-lane").join("lane.toml");
+    std::fs::write(&lane, "windows_version = \"win7\"\n")
+        .expect("the named config must be writable");
+
+    let output = run_rine_with_env(
+        &guest,
+        &[
+            "--config",
+            lane.to_str().expect("a temp path that is plain UTF-8"),
+        ],
+        &scratch_envs(&home, &root),
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "the guest's exit code must reach the harness, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Registry state under the version the named file names, not the
+    // per-app file's, and the per-app file's bytes never rewritten.
+    assert_eq!(
+        registry_json_files(&app_state_dir),
+        vec!["registry-win7.json".to_owned()],
+        "the per-app config.toml is not consulted for the run"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&per_app).expect("the per-app config file stays readable"),
+        "windows_version = \"win11\"\n",
+        "the run leaves the per-app config file's bytes alone"
+    );
+}
+
 #[test]
 fn an_x86_run_without_a_destination_keeps_the_record_in_the_app_state_directory() {
     // The launcher routes by value, and an unset destination means the run's

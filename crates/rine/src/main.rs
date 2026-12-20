@@ -95,8 +95,9 @@ fn main() -> ExitCode {
         return uninstall_context_menu_cmd();
     }
 
-    // --config without EXE: open the config editor in drag-and-drop mode.
-    if cli.show_config && cli.exe_path.is_none() {
+    // A `--config` that names no exe, with or without a path, opens the
+    // drag-and-drop config editor.
+    if cli.config.is_some() && cli.exe_path.is_none() {
         return show_config_dashboard();
     }
 
@@ -144,8 +145,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    // Handle `--config`: print/create the per-app config and exit.
-    if cli.show_config {
+    // `--config` with no path prints/creates the per-app config and exits.
+    // With a path it falls through to the run: that file is the whole
+    // AppConfig, and the run never consults the per-app file (issue #49).
+    if cli.shows_config() {
         return show_config(exe_path);
     }
 

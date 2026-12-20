@@ -627,7 +627,8 @@ pub fn translate_find_dir(dir_part: &str) -> std::path::PathBuf {
 ///
 /// If the path already looks like a Linux path (`/…`), it's returned as-is.
 /// Otherwise we apply a simple drive-letter mapping:
-///   `X:\rest` → `~/.rine/drives/x/rest`
+///   `X:\rest` → `{state root}/drives/x/rest`, hanging off rine's state
+/// tree; the scratch root `RINE_STATE_DIR` names moves it (issue #49).
 /// Backslashes are converted to forward slashes.
 fn translate_win_path(win_path: &str) -> std::path::PathBuf {
     // Already a Linux absolute path — pass through.
@@ -649,9 +650,7 @@ fn translate_win_path(win_path: &str) -> std::path::PathBuf {
         let drive = (bytes[0] as char).to_ascii_lowercase();
         let rest = &stripped[2..];
         let rest = rest.strip_prefix('/').unwrap_or(rest);
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        let mut path = std::path::PathBuf::from(home);
-        path.push(".rine/drives");
+        let mut path = rine_types::config::drives_root();
         path.push(drive.to_string());
         if !rest.is_empty() {
             path.push(rest);

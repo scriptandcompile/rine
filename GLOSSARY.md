@@ -61,6 +61,11 @@ repeated here.
 | handle space | One allocator's range of handles: kernel objects, HWNDs, GDI objects, device contexts. |
 | registry | A table mapping handles to records. Process-wide today; per-session per roadmap R10. |
 | session | The planned per-run bundle of registries (roadmap R10). Not implemented; the Device Context module takes received state as its first step. |
+| state tree | The whole state directory and everything under it: per-app state directories, the per-app and per-version registry JSON, the filesystem drive root, and each run's default record destination. |
+| state root | The directory that roots the state tree: `~/.rine` by default, or the scratch root when one names it. |
+| scratch root | The directory `RINE_STATE_DIR` names in place of `~/.rine`, holding the whole state tree. Unset, resolution is today's `~/.rine` byte for byte. |
+| per-app config file | The `config.toml` in an app's state directory that keys its state. A bare `--config` shows or creates it. |
+| named config file | The whole AppConfig that `--config <path>` reads for one run; the run consults no per-app config file, and its record names the file it read. |
 
 ## Windowing (user32)
 

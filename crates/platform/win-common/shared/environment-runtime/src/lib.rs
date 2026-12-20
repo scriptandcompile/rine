@@ -3,7 +3,9 @@
 //! Windows PE executables reference variables like `%USERPROFILE%`,
 //! `%TEMP%`, `%SYSTEMROOT%`, etc. This module maintains a global store
 //! seeded with sensible defaults that map well-known Windows variables
-//! to rine's Linux drive layout (`~/.rine/drives/c/...`).
+//! to rine's Linux drive layout, hung off rine's state root —
+//! `~/.rine/drives/c` by default, under the scratch root when one names it
+//! (issue #49).
 //!
 //! The store is case-insensitive on variable names, matching Windows
 //! behaviour. It is safe to call from any thread (protected by a mutex).
@@ -17,49 +19,53 @@ struct EnvStore {
 
 impl EnvStore {
     fn new() -> Self {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
         let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
-        let rine_root = format!("{home}/.rine/drives/c");
+        // The drive root hangs off rine's state root, wherever `RINE_STATE_DIR`
+        // moves it: the filesystem translator maps `C:` onto the same root, so
+        // a scratch-root run keeps its drive state under the scratch root too
+        // (issue #49).
+        let drive_dir = rine_types::config::drives_root().join("c");
+        let drive_root = drive_dir.display();
 
         let mut vars = HashMap::new();
 
-        vars.insert("SYSTEMROOT".into(), format!("{rine_root}/Windows"));
-        vars.insert("WINDIR".into(), format!("{rine_root}/Windows"));
+        vars.insert("SYSTEMROOT".into(), format!("{drive_root}/Windows"));
+        vars.insert("WINDIR".into(), format!("{drive_root}/Windows"));
         vars.insert("SYSTEMDRIVE".into(), "C:".into());
-        vars.insert("PROGRAMFILES".into(), format!("{rine_root}/Program Files"));
+        vars.insert("PROGRAMFILES".into(), format!("{drive_root}/Program Files"));
         vars.insert(
             "PROGRAMFILES(X86)".into(),
-            format!("{rine_root}/Program Files (x86)"),
+            format!("{drive_root}/Program Files (x86)"),
         );
         vars.insert(
             "COMMONPROGRAMFILES".into(),
-            format!("{rine_root}/Program Files/Common Files"),
+            format!("{drive_root}/Program Files/Common Files"),
         );
-        vars.insert("PROGRAMDATA".into(), format!("{rine_root}/ProgramData"));
-        vars.insert("USERPROFILE".into(), format!("{rine_root}/Users/{user}"));
+        vars.insert("PROGRAMDATA".into(), format!("{drive_root}/ProgramData"));
+        vars.insert("USERPROFILE".into(), format!("{drive_root}/Users/{user}"));
         vars.insert("HOMEDRIVE".into(), "C:".into());
         vars.insert("HOMEPATH".into(), format!("\\Users\\{user}"));
         vars.insert(
             "APPDATA".into(),
-            format!("{rine_root}/Users/{user}/AppData/Roaming"),
+            format!("{drive_root}/Users/{user}/AppData/Roaming"),
         );
         vars.insert(
             "LOCALAPPDATA".into(),
-            format!("{rine_root}/Users/{user}/AppData/Local"),
+            format!("{drive_root}/Users/{user}/AppData/Local"),
         );
         vars.insert(
             "TEMP".into(),
-            format!("{rine_root}/Users/{user}/AppData/Local/Temp"),
+            format!("{drive_root}/Users/{user}/AppData/Local/Temp"),
         );
         vars.insert(
             "TMP".into(),
-            format!("{rine_root}/Users/{user}/AppData/Local/Temp"),
+            format!("{drive_root}/Users/{user}/AppData/Local/Temp"),
         );
         vars.insert("USERNAME".into(), user);
         vars.insert("COMPUTERNAME".into(), "RINE".into());
         vars.insert(
             "COMSPEC".into(),
-            format!("{rine_root}/Windows/System32/cmd.exe"),
+            format!("{drive_root}/Windows/System32/cmd.exe"),
         );
         vars.insert("OS".into(), "Windows_NT".into());
         vars.insert("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into());
@@ -69,9 +75,9 @@ impl EnvStore {
         vars.insert(
             "PATH".into(),
             format!(
-                "{rine_root}/Windows/System32;\
-                 {rine_root}/Windows;\
-                 {rine_root}/Windows/System32/Wbem"
+                "{drive_root}/Windows/System32;\
+                 {drive_root}/Windows;\
+                 {drive_root}/Windows/System32/Wbem"
             ),
         );
 

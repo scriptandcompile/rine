@@ -118,8 +118,8 @@ This opens a Tauri 2 GUI:
 ### Per-app configuration
 
 ```bash
-# Show or create a config file
-rine --config ./myapp.exe
+# Show or create the per-app config file
+rine --config
 
 # Or use the GUI editor directly
 rine-config ./myapp.exe
@@ -144,6 +144,21 @@ force_stub = []
 
 [environment]
 RINE_LOG = "debug"
+```
+
+To run an app with settings from one file, pass the file and rine uses it
+instead of the config file stored for that app:
+
+```bash
+rine --config ./myapp-settings.toml ./myapp.exe
+```
+
+By default rine keeps its files — app settings, saved registry data, run
+records — in `~/.rine`. To keep them somewhere else for one run, name a
+directory. Nothing is written to `~/.rine` during that run:
+
+```bash
+RINE_STATE_DIR=/tmp/rine-scratch rine ./myapp.exe
 ```
 
 ### Desktop integration
