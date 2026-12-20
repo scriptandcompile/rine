@@ -19,6 +19,13 @@ pub use registry::{
     stub_disposition,
 };
 pub use rine_dll_attrs::{data_export, dll, implemented, ordinal, partial, stubbed};
+// The dev-hook vocabulary travels with `recorded_export!`, so the wrapper
+// the codegen registers never depends on the naming the plugin crate chose
+// for its `rine-types` imports.
+#[doc(hidden)]
+pub use rine_types::dev_hooks;
+#[doc(hidden)]
+pub use rine_types::dev_notify;
 
 /// A function pointer stored in the registry, castable to the appropriate
 /// signature. Uses `extern "win64"` because PE code calls through the IAT
@@ -155,6 +162,90 @@ macro_rules! as_win_api {
         // will invoke through the IAT with the matching argument layout.
         unsafe { core::mem::transmute::<*const (), $crate::WinApiFunc>($f as *const ()) }
     };
+}
+
+/// Register a recording wrapper in place of an implemented export (issue
+/// #34). The wrapper declares one scalar slot per parameter and calls the
+/// real export with `as _` casts so the compiler selects the signature the
+/// plugin spelled; on 64-bit targets each slot is a `u64`, and on 32-bit
+/// targets each slot is pointer-sized, matching the guest's stack words. A
+/// 32-bit guest signature with a 64-bit scalar parameter would push 8 bytes
+/// beside a pointer-sized slot and misalign the rest: none exists today,
+/// and adding one means widening the wrapper's slot list first.
+/// Telemetry travels through `dev_notify!` after the real call, so a run
+/// with no dev hook installed records with a single branch-not-taken.
+#[macro_export]
+macro_rules! recorded_export {
+    ($dll:literal, $export:literal, void, $abi:literal, $symbol:path $(, $arg:ident)*) => {{
+        /// # Safety
+        /// The guest calls through the wrapper with the plugin's own calling
+        /// convention, so each scalar slot matches one real parameter.
+        #[cfg(target_pointer_width = "32")]
+        unsafe extern $abi fn recorded_export_wrapper($($arg: *mut ::core::ffi::c_void),*) {
+            unsafe { $symbol($($arg as _),*) };
+            $crate::dev_notify!(on_api_call($crate::dev_hooks::ApiCallTelemetry {
+                dll: $dll,
+                name: $export,
+                maturity: "implemented",
+                args: &[$($arg as u64),*],
+                retval: None,
+            }));
+        }
+
+        /// # Safety
+        /// The guest calls through the wrapper with the plugin's own calling
+        /// convention, so each scalar slot matches one real parameter.
+        #[cfg(not(target_pointer_width = "32"))]
+        unsafe extern $abi fn recorded_export_wrapper($($arg: u64),*) {
+            unsafe { $symbol($($arg as _),*) };
+            $crate::dev_notify!(on_api_call($crate::dev_hooks::ApiCallTelemetry {
+                dll: $dll,
+                name: $export,
+                maturity: "implemented",
+                args: &[$($arg as u64),*],
+                retval: None,
+            }));
+        }
+
+        $crate::as_win_api!(recorded_export_wrapper)
+    }};
+    ($dll:literal, $export:literal, scalar, $abi:literal, $symbol:path $(, $arg:ident)*) => {{
+        /// # Safety
+        /// The guest calls through the wrapper with the plugin's own calling
+        /// convention, so each scalar slot matches one real parameter.
+        #[cfg(target_pointer_width = "32")]
+        unsafe extern $abi fn recorded_export_wrapper($($arg: *mut ::core::ffi::c_void),*) -> u64 {
+            let retval = unsafe { $symbol($($arg as _),*) };
+            let widened = retval as u64;
+            $crate::dev_notify!(on_api_call($crate::dev_hooks::ApiCallTelemetry {
+                dll: $dll,
+                name: $export,
+                maturity: "implemented",
+                args: &[$($arg as u64),*],
+                retval: Some(widened),
+            }));
+            widened
+        }
+
+        /// # Safety
+        /// The guest calls through the wrapper with the plugin's own calling
+        /// convention, so each scalar slot matches one real parameter.
+        #[cfg(not(target_pointer_width = "32"))]
+        unsafe extern $abi fn recorded_export_wrapper($($arg: u64),*) -> u64 {
+            let retval = unsafe { $symbol($($arg as _),*) };
+            let widened = retval as u64;
+            $crate::dev_notify!(on_api_call($crate::dev_hooks::ApiCallTelemetry {
+                dll: $dll,
+                name: $export,
+                maturity: "implemented",
+                args: &[$($arg as u64),*],
+                retval: Some(widened),
+            }));
+            widened
+        }
+
+        $crate::as_win_api!(recorded_export_wrapper)
+    }};
 }
 
 /// Export the standard dynamic provider entrypoint for a DLL plugin crate.

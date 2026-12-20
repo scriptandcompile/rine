@@ -1,5 +1,7 @@
 //! Integration tests for the rine PE loader.
 
+#[path = "integration/api_call.rs"]
+mod api_call;
 #[path = "integration/cli.rs"]
 mod cli;
 #[path = "integration/common.rs"]

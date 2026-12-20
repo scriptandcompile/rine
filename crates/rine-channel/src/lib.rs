@@ -98,6 +98,18 @@ pub enum DevEvent {
         error_code: u32,
         selected_path: Option<String>,
     },
+    // ── API call recording (issue #34) ──────────────────────────────
+    /// One recorded call through a DLL plugin export: the wrapper's scalar
+    /// arguments as `u64` slots, the return value (or `None` for a void
+    /// export), and the calling thread's id stamped by the bridge.
+    ApiCall {
+        dll: String,
+        name: String,
+        maturity: String,
+        args: Vec<u64>,
+        retval: Option<u64>,
+        thread_id: u32,
+    },
     // ── Faults ─────────────────────────────────────────────────────
     /// A fault reached rine's dispatcher and completed its fault record
     /// (issue #29): the named record streams once per fault, ahead of the

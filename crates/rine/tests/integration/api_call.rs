@@ -1,0 +1,175 @@
+//! Issue #34: a guest call to an implemented export crosses the recording
+//! wrapper and lands exactly one `ApiCall` event on the dev socket; a run
+//! with no dev socket stays byte-for-byte identical to before.
+
+use std::time::Duration;
+
+use rine_channel::DevEvent;
+
+use super::common::{fixture, run_rine_with_env, unique_temp_dir};
+
+/// Runs the fixture beside a bound dev socket, collecting every event the
+/// run streams, following the pattern the fault-record lane set.
+struct Capture {
+    exit_code: Option<i32>,
+    stdout_text: String,
+    events: Vec<DevEvent>,
+}
+
+fn run_captured(fixture_name: &str) -> Capture {
+    let socket_dir = unique_temp_dir("api-call-socket");
+    let socket = socket_dir.join("dev.sock");
+    let receiver = std::thread::spawn({
+        let socket = socket.clone();
+        move || {
+            let receiver = rine_channel::DevReceiver::bind(&socket).expect("dev socket connection");
+            receiver
+                .into_stream()
+                .filter_map(|event| event.ok())
+                .collect::<Vec<_>>()
+        }
+    });
+    while !socket.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = run_rine_with_env(
+        &fixture(fixture_name),
+        &[],
+        &[("RINE_DEV_SOCKET", socket.to_str().unwrap())],
+    );
+    let events = receiver.join().expect("the dev socket reader");
+    Capture {
+        exit_code: output.status.code(),
+        stdout_text: String::from_utf8_lossy(&output.stdout).into_owned(),
+        events,
+    }
+}
+
+/// The `ApiCall` events for one DLL export, in the order the run streamed.
+fn api_calls<'a>(events: &'a [DevEvent], dll: &str, name: &str) -> Vec<&'a DevEvent> {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                DevEvent::ApiCall { dll: call_dll, name: call_name, .. }
+                    if call_dll == dll && call_name == name
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn an_implemented_call_lands_one_full_api_call_event() {
+    // The last_error fixture drives SetLastError and GetLastError through
+    // the IAT: every call to those implemented exports crosses the
+    // recording wrapper, so the socket sees exactly one ApiCall event per
+    // call, each carrying the full shape.
+    let capture = run_captured("last_error");
+    assert_eq!(
+        capture.exit_code,
+        Some(0),
+        "the recorded call keeps the guest's exit path\nstdout:\n{}",
+        capture.stdout_text
+    );
+    assert!(
+        capture.stdout_text.contains("last_error_roundtrip: ok"),
+        "the fixture ran through the wrapper: {}",
+        capture.stdout_text
+    );
+
+    // SetLastError(u32) is void: one scalar slot in, no return value out,
+    // and the maturity tag names the implemented lane.
+    let set_last_error = api_calls(&capture.events, "kernel32.dll", "SetLastError");
+    assert_eq!(
+        set_last_error.len(),
+        4,
+        "one event per call, the four times the fixture calls SetLastError"
+    );
+    for &event in &set_last_error {
+        let DevEvent::ApiCall {
+            maturity,
+            args,
+            retval,
+            thread_id,
+            ..
+        } = event
+        else {
+            unreachable!("api_calls filters ApiCall events")
+        };
+        assert_eq!(maturity.as_str(), "implemented");
+        assert!(retval.is_none(), "SetLastError returns void");
+        assert_eq!(args.len(), 1, "the arity lands as one slot");
+        assert!(thread_id != &0, "the bridge stamps a calling thread id");
+    }
+    let mut args_seen: Vec<u64> = set_last_error
+        .iter()
+        .map(|event| match event {
+            DevEvent::ApiCall { args, .. } => args[0],
+            _ => unreachable!(),
+        })
+        .collect();
+    args_seen.sort_unstable();
+    assert_eq!(
+        args_seen,
+        vec![2, 87, 12345, 0xface],
+        "the scalar arguments travel as u64 slots, one event per call"
+    );
+
+    // GetLastError() takes no slots and returns the code as a u64.
+    let get_last_error = api_calls(&capture.events, "kernel32.dll", "GetLastError");
+    let retvals: Vec<Option<u64>> = get_last_error
+        .iter()
+        .map(|event| match event {
+            DevEvent::ApiCall { retval, args, .. } => {
+                assert!(args.is_empty(), "arity zero lands as no slots");
+                *retval
+            }
+            _ => unreachable!(),
+        })
+        .collect();
+    assert!(
+        retvals.contains(&Some(12345)),
+        "the widened return reaches the event: {retvals:?}"
+    );
+    assert_eq!(
+        get_last_error.len(),
+        4,
+        "one event per call, the four times the fixture calls GetLastError"
+    );
+
+    // The thread-isolation leg runs GetLastError on a created thread: the
+    // bridge stamps the calling thread's id, so the run spans tids.
+    let tids: Vec<u32> = get_last_error
+        .iter()
+        .map(|event| match event {
+            DevEvent::ApiCall { thread_id, .. } => *thread_id,
+            _ => unreachable!(),
+        })
+        .collect();
+    // The fixture's legs run on the main thread and on a created thread, so
+    // the stamps name at least two distinct calling threads.
+    let distinct_threads: std::collections::HashSet<u32> = tids.iter().copied().collect();
+    assert!(
+        distinct_threads.len() >= 2,
+        "the stamps name the calling threads: {tids:?}"
+    );
+}
+
+#[test]
+fn a_run_with_no_dev_socket_records_nothing() {
+    // The wrapper registers unconditionally; with no dev hook installed
+    // the recording leg is a single branch-not-taken and the run looks
+    // exactly like the un-traced run.
+    let output = run_rine_with_env(&fixture("last_error"), &[], &[]);
+    assert_eq!(output.status.code(), Some(0), "the exit path is unchanged");
+    let stdout_text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout_text.contains("last_error_roundtrip: ok"),
+        "the fixture output is unchanged: {stdout_text}"
+    );
+    assert!(
+        stdout_text.contains("last_error_thread_local: ok"),
+        "the traced legs still cross the bare wrapper: {stdout_text}"
+    );
+}

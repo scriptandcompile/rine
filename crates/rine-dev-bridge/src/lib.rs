@@ -217,6 +217,19 @@ impl DevHook for ChannelDevHook {
         });
     }
 
+    fn on_api_call(&self, call: rine_types::dev_hooks::ApiCallTelemetry<'_>) {
+        // The wrapper baked the scalar slots; the bridge stamps the calling
+        // thread's id host-side.
+        self.bridge.send_event(DevEvent::ApiCall {
+            dll: call.dll.to_owned(),
+            name: call.name.to_owned(),
+            maturity: call.maturity.to_owned(),
+            args: call.args.to_vec(),
+            retval: call.retval,
+            thread_id: calling_thread_id(),
+        });
+    }
+
     fn on_dll_registry_metrics(&self, metrics: DllRegistryMetricsTelemetry) {
         self.bridge.send_event(DevEvent::DllRegistryMetrics {
             registered_dlls: metrics.registered_dlls,
@@ -229,7 +242,7 @@ impl DevHook for ChannelDevHook {
     }
 
     fn on_process_exiting(&self, exit_code: i32) {
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) as u32 };
+        let tid = calling_thread_id();
         self.bridge.send_event(DevEvent::ThreadExited {
             thread_id: tid,
             exit_code: exit_code as u32,
@@ -239,6 +252,13 @@ impl DevHook for ChannelDevHook {
             .send_event(DevEvent::ProcessExited { exit_code });
         self.bridge.shutdown();
     }
+}
+
+/// The calling thread's id, straight from the kernel, that a few dev events
+/// stamp when the bridge itself names who called (issue #34).
+fn calling_thread_id() -> u32 {
+    // `SYS_gettid`, the syscall `on_process_exiting` already reaches for.
+    unsafe { libc::syscall(libc::SYS_gettid) as u32 }
 }
 
 pub fn pe_loaded_event(exe_path: &Path, parsed: &ParsedPe, image: &LoadedImage) -> DevEvent {

@@ -28,6 +28,23 @@ pub struct DialogResultTelemetry<'a> {
     pub selected_path: Option<&'a str>,
 }
 
+/// Telemetry payload for one recorded call through a DLL plugin export
+/// (issue #34). The wrapper fills this in; the bridge stamps the calling
+/// thread's id onto the event it sends to the dev socket.
+#[derive(Debug, Clone, Copy)]
+pub struct ApiCallTelemetry<'a> {
+    /// The DLL namespace the export answers through, e.g. `kernel32.dll`.
+    pub dll: &'a str,
+    /// The export name the guest resolved through the IAT.
+    pub name: &'a str,
+    /// The export's maturity tag: `implemented`, `partial`, or `stubbed`.
+    pub maturity: &'static str,
+    /// The call's scalar arguments, widened to `u64` slots.
+    pub args: &'a [u64],
+    /// The return value widened to `u64`, or `None` for a void export.
+    pub retval: Option<u64>,
+}
+
 /// Telemetry payload for DLL registry counters.
 #[derive(Debug, Clone, Copy)]
 pub struct DllRegistryMetricsTelemetry {
@@ -72,6 +89,10 @@ pub trait DevHook: Send + Sync {
     ///
     /// [`FaultRecord`]: crate::fault_record::FaultRecord
     fn on_fault_record(&self, _record: &crate::fault_record::FaultRecord) {}
+    /// A guest call crossed a recording export wrapper (issue #34). The
+    /// default no-op keeps a hook that does not trace API calls off the
+    /// IAT hot path.
+    fn on_api_call(&self, _call: ApiCallTelemetry<'_>) {}
     /// The process is about to exit.  Implementations should flush any
     /// buffered events and shut down the channel.
     fn on_process_exiting(&self, exit_code: i32);

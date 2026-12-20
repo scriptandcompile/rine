@@ -662,6 +662,11 @@ fn apply_event(snap: &mut StateSnapshot, event: &DevEvent) {
                 selected_path: selected_path.clone(),
             });
         }
+        DevEvent::ApiCall { .. } => {
+            // API-call traces stream on the socket so a harness can read
+            // them; the dashboard snapshot has no call lane to fold them
+            // into yet (issue #34).
+        }
         DevEvent::FaultRecord { record } => {
             // The dashboard keeps every fault the dispatcher named, in the
             // order the fault stage streamed them.

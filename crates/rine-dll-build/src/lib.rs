@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use syn::{
     Attribute, Expr, ExprArray, ExprCall, ExprLit, ExprMacro, ExprReference, ExprStruct, File,
-    ImplItem, ImplItemFn, Item, ItemImpl, Lit, Meta, Type, Visibility,
+    FnArg, ImplItem, ImplItemFn, Item, ItemImpl, Lit, Meta, ReturnType, Signature, Type,
+    Visibility,
 };
 
 pub fn validate_current_crate() {
@@ -121,7 +122,182 @@ struct AttributeExport {
     /// The ordinal a function export answers lookups by, when `#[ordinal]`
     /// declares one (issue #21).
     ordinal: Option<u16>,
+    /// The declared signature of a function export, when its status reaches
+    /// the registry as a function entry (issue #34).
+    signature: Option<ExportSignature>,
     source: String,
+}
+
+/// What a build script sees of an attributed function's signature: the
+/// parameter arity and type spellings, the return spelling, and whether the
+/// signature is plain enough for a recorded wrapper (issue #34).
+#[derive(Debug, Clone)]
+struct ExportSignature {
+    /// How many parameters the export takes; the wrapper mirrors each as a
+    /// scalar slot.
+    arity: usize,
+    /// The return type as spelled in the source; `None` for a void export.
+    returns: Option<String>,
+    /// The `extern` ABI as spelled in the source, e.g. `win64` or `stdcall`.
+    abi: String,
+    /// True when every parameter and the return are plain scalars: any
+    /// pointer, or a fixed-width integer as spelled or through a real type
+    /// alias like `ATOM` or `LPARAM`. Newtypes like `BOOL` are not
+    /// aliases and stay out, so codegen can register a recording wrapper
+    /// instead of the bare function only for the plain spellings.
+    wrapable: bool,
+}
+
+/// The type spellings codegen can carry through a scalar slot: fixed-width
+/// integers, and real aliases that keep the spelling, pointer aliases like
+/// `LPCriticalSection` included. Newtypes like `BOOL` and `HANDLE` stay out
+/// of this list: a wrapper cannot `as _` its way in or out of those, so
+/// exports spelled with them keep the bare entry.
+const WRAPABLE_SPELLINGS: &[&str] = &[
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "usize",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "isize",
+    "c_char",
+    "c_schar",
+    "c_uchar",
+    "c_short",
+    "c_ushort",
+    "c_int",
+    "c_uint",
+    "c_long",
+    "c_ulong",
+    "c_longlong",
+    "c_ulonglong",
+    "ATOM",
+    "LPARAM",
+    "LRESULT",
+    "WPARAM",
+    "LPCriticalSection",
+    "LPCCriticalSection",
+];
+
+fn scalar_type_name(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Ptr(pointer) => Some(format!(
+            "*{}{}",
+            if matches!(pointer.mutability, syn::PointerMutability::Mut(..)) {
+                "mut"
+            } else {
+                "const"
+            },
+            type_spelling(&pointer.elem)
+        )),
+        Type::Path(path) => {
+            let last = path.path.segments.last()?;
+            if !last.arguments.is_empty() || path.path.leading_colon.is_some() {
+                return None;
+            }
+            // Accept a bare spelling like `u32` or `HWND`, but not a module
+            // path like `mod::BOOL`.
+            (path.path.segments.len() == 1).then(|| last.ident.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn is_scalar_type(ty: &Type) -> bool {
+    match scalar_type_name(ty) {
+        // Any pointer, element of any shape, travels as a scalar slot.
+        Some(spelling) => {
+            spelling.starts_with('*') || WRAPABLE_SPELLINGS.contains(&spelling.as_str())
+        }
+        None => false,
+    }
+}
+
+fn type_spelling(ty: &Type) -> String {
+    match ty {
+        Type::Ptr(pointer) => format!(
+            "*{}{}",
+            if matches!(pointer.mutability, syn::PointerMutability::Mut(..)) {
+                "mut"
+            } else {
+                "const"
+            },
+            type_spelling(&pointer.elem)
+        ),
+        Type::Reference(reference) => format!(
+            "&{}{}",
+            reference
+                .lifetime
+                .as_ref()
+                .map(|lt| format!("{lt} "))
+                .unwrap_or_default(),
+            type_spelling(&reference.elem)
+        ),
+        Type::Path(path) => path
+            .path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect::<Vec<_>>()
+            .join("::"),
+        other => {
+            // A type we cannot spell is opaque to the classifier: an
+            // empty spelling is never a scalar one.
+            let _ = other;
+            String::new()
+        }
+    }
+}
+
+fn export_signature(sig: &Signature) -> ExportSignature {
+    let mut arity = 0;
+    let mut all_scalar = !matches!(sig.inputs.first(), Some(FnArg::Receiver(_)));
+    for input in &sig.inputs {
+        match input {
+            FnArg::Typed(typed) => {
+                // Parameter spellings only feed the scalar classification:
+                // the wrapper's slot list lands in the emitted shape instead.
+                arity += 1;
+                all_scalar &= is_scalar_type(&typed.ty);
+            }
+            FnArg::Receiver(_) => all_scalar = false,
+        }
+    }
+
+    let returns = match &sig.output {
+        ReturnType::Default => None,
+        ReturnType::Type(_, ty) => {
+            if matches!(**ty, Type::Tuple(ref tuple) if tuple.elems.is_empty()) {
+                None
+            } else {
+                let spelling = type_spelling(ty);
+                all_scalar &= is_scalar_type(ty);
+                Some(spelling)
+            }
+        }
+    };
+
+    let abi = match &sig.abi {
+        Some(abi) => abi
+            .name
+            .as_ref()
+            .map(|lit| lit.value())
+            .unwrap_or_else(|| "C".to_string()),
+        None => String::new(),
+    };
+
+    ExportSignature {
+        arity,
+        returns,
+        abi: abi.clone(),
+        // A Rust-ABI or variadic export can sit in the table, but never in
+        // a wrapper that promises the guest's calling convention.
+        wrapable: all_scalar && !abi.is_empty() && sig.variadic.is_none(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -517,6 +693,7 @@ fn parse_attributed_fn(
         dll_names,
         status: attrs.status.expect("checked above"),
         ordinal: attrs.ordinal,
+        signature: Some(export_signature(&item_fn.sig)),
         source,
     });
 }
@@ -591,6 +768,7 @@ fn parse_attributed_static(
         dll_names,
         ordinal: None,
         status: attrs.status.expect("checked above"),
+        signature: None,
         source,
     });
 }
@@ -895,8 +1073,62 @@ fn parse_string_literal(expr: &Expr) -> Result<String, String> {
     Ok(lit.value())
 }
 
+/// The `recorded_export!` call that registers the wrapper for a wrapable
+/// implemented export (issue #34). The wrapper declares one scalar slot per
+/// parameter, named `arg0..argN` here, so the arity lands in the shape.
+fn recorded_registration(export: &AttributeExport, signature: &ExportSignature) -> String {
+    let dll = export.dll_names.first().cloned().unwrap_or_default();
+    // The wrapper widens the return to a u64 slot, or reports void when the
+    // export has no return.
+    let shape = if signature.returns.is_some() {
+        "scalar"
+    } else {
+        "void"
+    };
+    let args: Vec<String> = (0..signature.arity)
+        .map(|index| format!("arg{index}"))
+        .collect();
+    let tail = if args.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", args.join(", "))
+    };
+    format!(
+        "rine_dlls::recorded_export!(\"{dll}\", \"{}\", {shape}, \"{}\", {}{tail})",
+        export.export_name, signature.abi, export.symbol_path
+    )
+}
+
+/// The snake-case binding that a shared wrapper gets ahead of the table, so
+/// the generated table passes clippy's name lints as it stands.
+fn wrapper_binding(export_name: &str) -> String {
+    let mut binding = String::from("__recorded_");
+    let mut previous_was_lowercase = false;
+    for ch in export_name.chars() {
+        if ch.is_ascii_uppercase() {
+            if previous_was_lowercase {
+                binding.push('_');
+            }
+            for lower in ch.to_lowercase() {
+                binding.push(lower);
+            }
+            previous_was_lowercase = false;
+        } else if ch.is_alphanumeric() {
+            binding.push(ch);
+            previous_was_lowercase = ch.is_lowercase();
+        } else {
+            binding.push('_');
+            previous_was_lowercase = false;
+        }
+    }
+    binding
+}
+
 /// Generate Rust expression snippets for trait method bodies from collected attributes.
 fn generate_trait_methods(exports: &[AttributeExport]) -> (String, String, String) {
+    // A recording wrapper shared by a named and an ordinal entry binds ahead
+    // of the table, so both entries cite one function pointer.
+    let mut wrapper_binds = String::new();
     let mut exports_expr = String::from("vec![\n");
     let mut stubs_expr = String::from("vec![\n");
     let mut partials_expr = String::from("vec![\n");
@@ -923,6 +1155,35 @@ fn generate_trait_methods(exports: &[AttributeExport]) -> (String, String, Strin
     for export in &implemented {
         match export.kind {
             AttributeExportKind::Func => {
+                // A wrapable implemented export registers a recording
+                // wrapper in place of the bare function (issue #34): the
+                // guest's call through the IAT crosses the wrapper and
+                // lands one ApiCall event on the dev socket.
+                if let Some(signature) = export.signature.as_ref().filter(|s| s.wrapable) {
+                    let registration = recorded_registration(export, signature);
+                    if let Some(ordinal) = export.ordinal {
+                        // A named lookup and an ordinal lookup answer the
+                        // same address, so a guest comparing the pointers
+                        // from `GetProcAddress` (issue #21) sees one
+                        // function: the wrapper is bound ahead of the
+                        // table and both entries cite the same pointer.
+                        let binding = wrapper_binding(&export.export_name);
+                        wrapper_binds.push_str(&format!("let {binding} = {registration};\n"));
+                        exports_expr.push_str(&format!(
+                            "    rine_dlls::Export::Func(\"{}\", {binding}),\n",
+                            export.export_name
+                        ));
+                        exports_expr.push_str(&format!(
+                            "    rine_dlls::Export::Ordinal({ordinal}, {binding}),\n"
+                        ));
+                    } else {
+                        exports_expr.push_str(&format!(
+                            "    rine_dlls::Export::Func(\"{}\", {registration}),\n",
+                            export.export_name
+                        ));
+                    }
+                    continue;
+                }
                 exports_expr.push_str(&format!(
                     "    rine_dlls::Export::Func(\"{}\", as_win_api!({})),\n",
                     export.export_name, export.symbol_path
@@ -969,7 +1230,17 @@ fn generate_trait_methods(exports: &[AttributeExport]) -> (String, String, Strin
     }
     partials_expr.push(']');
 
-    (exports_expr, stubs_expr, partials_expr)
+    (
+        // The plugin `include!`es this as one expression, so a bound wrapper
+        // turns the table into a block expression with the binding first.
+        if wrapper_binds.is_empty() {
+            exports_expr
+        } else {
+            format!("{{\n{wrapper_binds}{exports_expr}\n}}")
+        },
+        stubs_expr,
+        partials_expr,
+    )
 }
 
 #[cfg(test)]
@@ -1090,8 +1361,153 @@ mod tests {
             dll_names: vec!["kernel32.dll".to_string()],
             status: ExportStatus::Implemented,
             ordinal: Some(ordinal),
+            signature: None,
             source: source.to_string(),
         }
+    }
+
+    fn parse_fn(item_fn: &syn::ItemFn) -> (Vec<AttributeExport>, Vec<String>) {
+        let mut exports = Vec::new();
+        let mut failures = Vec::new();
+        parse_attributed_fn(
+            std::path::Path::new("src/lib.rs"),
+            "",
+            item_fn,
+            &["test.dll".to_string()],
+            &mut exports,
+            &mut failures,
+        );
+        (exports, failures)
+    }
+
+    #[test]
+    fn scalar_params_land_a_recording_registration() {
+        // Issue #34: an implemented export whose parameters and return are
+        // plain scalars registers a recording wrapper in place of the bare
+        // function, and the arity lands in the wrapper's slot list.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn GetSystemMetrics(n_index: i32) -> i32 {
+                0
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(
+            failures.is_empty(),
+            "attribute should validate: {failures:?}"
+        );
+        let signature = exports[0]
+            .signature
+            .as_ref()
+            .expect("a function export keeps its signature");
+        assert_eq!(signature.arity, 1);
+        assert_eq!(signature.returns.as_deref(), Some("i32"));
+        assert_eq!(signature.abi, "win64");
+        assert!(signature.wrapable, "plain scalars wrap: {signature:?}");
+
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr.contains(
+                "rine_dlls::Export::Func(\"GetSystemMetrics\", \
+                 rine_dlls::recorded_export!(\"test.dll\", \"GetSystemMetrics\", scalar, \
+                 \"win64\", GetSystemMetrics, arg0))"
+            ),
+            "recording registration emitted: {exports_expr}"
+        );
+    }
+
+    #[test]
+    fn void_and_pointer_slots_keep_the_arity_shape() {
+        // Void exports report void to the wrapper; pointer parameters count
+        // as scalar slots and the wrapper names one slot per parameter.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn str_args(a: *const u8, b: *mut u8) {}
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert_eq!(signature.arity, 2);
+        assert!(signature.wrapable, "pointers wrap: {signature:?}");
+
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr.contains(
+                "rine_dlls::recorded_export!(\"test.dll\", \"str_args\", void, \
+                 \"win64\", str_args, arg0, arg1)"
+            ),
+            "arity lands in the shape: {exports_expr}"
+        );
+    }
+
+    #[test]
+    fn wrapable_ordinal_exports_share_one_wrapper() {
+        // A guest that compares the pointers from a named `GetProcAddress`
+        // and an ordinal lookup (issue #21) must see one address, so the
+        // named and the ordinal entry both cite a single bound wrapper.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            #[ordinal(61)]
+            pub unsafe extern "win64" fn GetCurrentProcessId() -> u32 {
+                0
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(
+            exports[0].signature.as_ref().expect("signature").wrapable,
+            "a scalar return wraps"
+        );
+
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr.contains(
+                "let __recorded_get_current_process_id = \
+                 rine_dlls::recorded_export!(\"test.dll\", \"GetCurrentProcessId\", scalar, \
+                 \"win64\", GetCurrentProcessId);"
+            ),
+            "the wrapper binds ahead of the table: {exports_expr}"
+        );
+        assert!(
+            exports_expr.contains(
+                "rine_dlls::Export::Func(\"GetCurrentProcessId\", __recorded_get_current_process_id)"
+            ),
+            "the named entry cites the bound wrapper: {exports_expr}"
+        );
+        assert!(
+            exports_expr
+                .contains("rine_dlls::Export::Ordinal(61, __recorded_get_current_process_id)"),
+            "the ordinal entry cites the same pointer: {exports_expr}"
+        );
+    }
+
+    #[test]
+    fn newtype_and_struct_params_stay_bare() {
+        // BOOL and HANDLE are newtypes in rine's vocabulary: a u64 slot
+        // can't cast into them, so the bare registration stands.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn WaitForSingleObject(
+                handle: HANDLE,
+                timeout_ms: u32,
+            ) -> u32 {
+                0
+            }
+        };
+        let (exports, failures) = parse_fn(&item_fn);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert_eq!(signature.arity, 2);
+        assert!(
+            !signature.wrapable,
+            "a newtype parameter keeps the bare entry: {signature:?}"
+        );
+
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr.contains("as_win_api!(WaitForSingleObject)"),
+            "bare entry kept: {exports_expr}"
+        );
     }
 
     #[test]

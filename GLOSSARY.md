@@ -28,6 +28,8 @@ repeated here.
 | dispatcher | The fault-handler half of `rine-common-kernel32`'s process module once a host fatal signal reaches it: it names the fault record, runs the guest's filter, and drives the exit-code stage. ADR-0001 fixes what it owns. |
 | dev socket | The socket `rine-channel` streams its dev events to, opened by `RINE_DEV_SOCKET`; rine-dev and the integration tests read it. |
 | fault record | The named description of one fault: a Windows exception code, a fault address, and a disposition, plus the offending DLL and function when a stubbed export synthesized it. Streams on the dev socket as a `FaultRecord` event. |
+| recording wrapper | The function a generated export table registers in place of the bare export for a wrapable implemented function export (issue #34): it calls through to the real export and reports the call to the dev bridge, which streams one `ApiCall` event on the dev socket. |
+| scalar slot | One parameter of a recording wrapper, typed `u64` on 64-bit targets and pointer-sized on 32-bit ones, so the guest's own calling convention passes the value it carries. A plain-scalar export (fixed-width integer, alias, or pointer) has one slot per parameter. |
 | disposition | Two senses, kept apart by context: the `EXCEPTION_*` value a guest's top-level filter returns, and the configured outcome for a call into a stubbed or unimplemented export (`terminate`, `return-zero`, `raise`) that the config file's runtime section names. |
 
 ## DLL layer
