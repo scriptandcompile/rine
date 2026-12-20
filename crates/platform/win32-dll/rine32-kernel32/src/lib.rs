@@ -11,7 +11,10 @@ pub mod sync;
 pub mod thread;
 pub mod version;
 
-use rine_dlls::{DllPlugin, as_win_api};
+// A bare registration the codegen emits spells the function with
+// `as_win_api!`; kernel32 has none left since issue #43, so the macro name
+// is not imported here. Re-add it to this list if a bare export returns.
+use rine_dlls::DllPlugin;
 
 #[cfg(not(target_pointer_width = "32"))]
 compile_error!(

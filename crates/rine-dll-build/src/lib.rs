@@ -171,10 +171,12 @@ struct ExportSignature {
     /// Set when the return names a seam whose `as_raw` answer the wrapper
     /// widens into the slot type (issue #39).
     return_seam: Option<SeamSite>,
+    /// Set when the return is `!`: the wrapper records its event before the
+    /// call-through, since that call never answers (issue #43).
+    diverging: bool,
     /// When `wrapable` is false, why: one reason per float-class slot,
-    /// by-value struct parameter, unresolved seam spelling, diverging
-    /// return or other non-scalar
-    /// shape, and per extra
+    /// by-value struct parameter, unresolved seam spelling or other
+    /// non-scalar shape, and per extra
     /// fact (variadic signature, missing extern ABI) that keeps the export
     /// out of a wrapper (issue #37). Codegen reports these reasons in the
     /// build warning naming the exports it left unwrapped.
@@ -795,11 +797,22 @@ fn export_signature(sig: &Signature, imports: &FileImports) -> ExportSignature {
     }
 
     let mut return_seam = None;
+    let mut diverging = false;
     let returns = match &sig.output {
         ReturnType::Default => None,
         ReturnType::Type(_, ty) => {
             if matches!(**ty, Type::Tuple(ref tuple) if tuple.elems.is_empty()) {
                 None
+            } else if matches!(**ty, Type::Never(_)) {
+                diverging = true;
+                // A diverging return answers nothing, so the wrapper records
+                // its event before the call-through (issue #43). That arm
+                // carries plain slots only, so an export built on a seam
+                // keeps the refusal the diverging lane cannot honour.
+                if param_seams.iter().any(Option::is_some) {
+                    bare_reasons.push(slot_reason(NonScalarSlot::Diverging, "return", "!"));
+                }
+                Some(type_spelling(ty))
             } else {
                 let spelling = type_spelling(ty);
                 if let Some((slot, slot_spelling)) = non_scalar_slot(ty, imports) {
@@ -833,6 +846,7 @@ fn export_signature(sig: &Signature, imports: &FileImports) -> ExportSignature {
         arity,
         returns,
         abi,
+        diverging,
         wrapable,
     }
 }
@@ -1648,7 +1662,14 @@ fn recorded_registration(export: &AttributeExport, signature: &ExportSignature) 
     // slot list, so one slot per parameter either way.
     let crosses_named_seam =
         signature.return_seam.is_some() || signature.param_seams.iter().any(Option::is_some);
-    let shape = if crosses_named_seam {
+    let shape = if signature.diverging {
+        // The diverging lane (issue #43): the wrapper records its event and
+        // then calls through to an export that never answers, so the event
+        // lands while the run is still alive. The parameters ride plain
+        // slots; the seam sites are refused for this arm above.
+        let params: Vec<String> = args.iter().map(|arg| format!("{arg} as _")).collect();
+        format!("diverging({})", params.join(", "))
+    } else if crosses_named_seam {
         let params: Vec<String> = args
             .iter()
             .enumerate()
@@ -2422,9 +2443,9 @@ mod tests {
     }
 
     #[test]
-    fn a_never_returning_export_names_its_diverging_return() {
-        // Issue #41: a wrapper cannot build an answer for `-> !`, and the
-        // report used to spell that return nothing at all.
+    fn a_never_returning_export_crosses_the_diverging_lane() {
+        // Issue #43: a wrapper records before the call-through when the
+        // export never returns, so `-> !` crosses instead of staying bare.
         let item_fn = syn::parse_quote! {
             #[implemented]
             pub unsafe extern "win64" fn ExitProcess(exit_code: u32) -> ! {
@@ -2434,7 +2455,43 @@ mod tests {
         let (exports, failures) = parse_fn(&item_fn);
         assert!(failures.is_empty(), "{failures:?}");
         let signature = exports[0].signature.as_ref().expect("signature");
-        assert!(!signature.wrapable, "a diverging return stays bare");
+        assert!(
+            signature.wrapable,
+            "a diverging return records before its call: {signature:?}"
+        );
+        assert!(
+            signature.bare_reasons.is_empty(),
+            "the diverging return reports no refusal: {signature:?}"
+        );
+
+        let (exports_expr, _, _) = generate_trait_methods(&exports);
+        assert!(
+            exports_expr.contains(
+                "rine_dlls::recorded_export!(\"test.dll\", \"ExitProcess\", \
+                 \"implemented\", diverging(arg0 as _), \"win64\", ExitProcess, arg0)"
+            ),
+            "the event lands before the call that ends the run: {exports_expr}"
+        );
+    }
+
+    #[test]
+    fn a_diverging_return_on_a_named_seam_keeps_its_bare_registration() {
+        // Issue #43: the diverging arm carries plain slots only, so a
+        // diverging export built on a seam keeps the refusal it can honour.
+        let item_fn = syn::parse_quote! {
+            #[implemented]
+            pub unsafe extern "win64" fn terminate_self(handle: HANDLE) -> ! {
+                loop {}
+            }
+        };
+        let (exports, failures) =
+            parse_fn_with_imports(&item_fn, &["use rine_types::handles::HANDLE;"]);
+        assert!(failures.is_empty(), "{failures:?}");
+        let signature = exports[0].signature.as_ref().expect("signature");
+        assert!(
+            !signature.wrapable,
+            "no diverging arm carries a seam slot: {signature:?}"
+        );
         assert_eq!(
             signature.bare_reasons,
             vec!["diverging return `!`".to_string()]

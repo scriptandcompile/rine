@@ -14,6 +14,8 @@
 //! `LPCSTR`, `LPSTR`, `LPCWSTR`, `LPWSTR`. Issue #41: so do the locale and
 //! time spellings `LCID`, `LCTYPE` and `LPSYSTEMTIME`, and module-path
 //! scalars like `core::ffi::c_int` and `common::DLGPROC` travel slots.
+//! Issue #43: a diverging export (`ExitProcess`) records before its
+//! call-through, so the event lands on the same run that the export ends.
 
 use std::time::Duration;
 
@@ -834,6 +836,55 @@ fn a_float_export_uses_no_wrapper_and_records_nothing() {
         sqrt_events.is_empty(),
         "no wrapper, no ApiCall event: {:?}",
         capture.events
+    );
+}
+
+#[test]
+fn a_diverging_call_lands_its_event_before_the_run_ends() {
+    // Issue #43: the exit_process fixture calls ExitProcess itself. That
+    // export never answers, so its wrapper records the event before the
+    // call-through and the socket sees it while the run is still alive.
+    let capture = run_captured("exit_process");
+    assert_eq!(
+        capture.exit_code,
+        Some(7),
+        "the wrapper keeps the guest's own exit code\nstdout:\n{}",
+        capture.stdout_text
+    );
+    assert!(
+        capture.stdout_text.contains("before exit"),
+        "the guest reached its own exit call: {}",
+        capture.stdout_text
+    );
+
+    let exit_process = api_calls(&capture.events, "kernel32.dll", "ExitProcess");
+    assert_eq!(
+        exit_process.len(),
+        1,
+        "one event per call to the diverging export"
+    );
+    let DevEvent::ApiCall {
+        maturity,
+        args,
+        retval,
+        ..
+    } = exit_process[0]
+    else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    assert_eq!(maturity.as_str(), "implemented");
+    assert_eq!(
+        args.len(),
+        1,
+        "the exit code lands as the export's one slot"
+    );
+    assert_eq!(
+        args[0], 7,
+        "the exit code travels the way the guest passed it"
+    );
+    assert!(
+        retval.is_none(),
+        "a diverging export answers nothing to its own event"
     );
 }
 

@@ -98,10 +98,12 @@ i686 helper land the same events over the dev socket's follow-up stream,
 pinned by the x86 test lane.
 Issues #39, #40 and #41 carried it over the named seams. The handle
 spellings, the string pointers, the locale and time spellings and the
-module-path scalars now cross the wrapper on both arches.
-Open: the classifier's three honest refusals stay bare and report their
-reasons. `sqrt` moves its floats in registers, `ChildWindowFromPoint`
-carries a by-value `Point`, and `ExitProcess` never returns to record.
+module-path scalars now cross the wrapper on both arches. Issue #43 added
+the diverging lane: an export the guest never returns from records its
+event before the call-through, so `ExitProcess` crosses too.
+Open: the classifier's remaining two refusals stay bare and report their
+reasons. `sqrt` moves its floats in registers, and
+`ChildWindowFromPoint` carries a by-value `Point`.
 
 ### R5 — Hermetic runs + determinism knobs
 

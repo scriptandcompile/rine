@@ -368,6 +368,45 @@ macro_rules! recorded_export {
 
         $crate::as_win_api!(recorded_export_wrapper)
     }};
+    // The diverging arm (issue #43): the event lands before the call
+    // through, because the export never answers and the record would never
+    // reach the socket after it. The wrapper's tail is that call: its `!`
+    // coerces to the slot return, so the wrapper reports no answer.
+    ($dll:literal, $export:literal, $maturity:literal, diverging($($param:expr),*), $abi:literal, $symbol:path $(, $arg:ident)*) => {{
+        /// # Safety
+        /// The guest calls through the wrapper with the plugin's own calling
+        /// convention, so each scalar slot matches one real parameter. The
+        /// export diverges, so the wrapper's own answer never runs.
+        #[cfg(target_pointer_width = "32")]
+        unsafe extern $abi fn recorded_export_wrapper($($arg: *mut ::core::ffi::c_void),*) -> u64 {
+            $crate::dev_notify!(on_api_call($crate::dev_hooks::ApiCallTelemetry {
+                dll: $dll,
+                name: $export,
+                maturity: $maturity,
+                args: &[$($arg as u64),*],
+                retval: None,
+            }));
+            unsafe { $symbol($($param),*) }
+        }
+
+        /// # Safety
+        /// The guest calls through the wrapper with the plugin's own calling
+        /// convention, so each scalar slot matches one real parameter. The
+        /// export diverges, so the wrapper's own answer never runs.
+        #[cfg(not(target_pointer_width = "32"))]
+        unsafe extern $abi fn recorded_export_wrapper($($arg: u64),*) -> u64 {
+            $crate::dev_notify!(on_api_call($crate::dev_hooks::ApiCallTelemetry {
+                dll: $dll,
+                name: $export,
+                maturity: $maturity,
+                args: &[$($arg as u64),*],
+                retval: None,
+            }));
+            unsafe { $symbol($($param),*) }
+        }
+
+        $crate::as_win_api!(recorded_export_wrapper)
+    }};
 }
 
 /// Export the standard dynamic provider entrypoint for a DLL plugin crate.
