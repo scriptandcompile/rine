@@ -101,12 +101,11 @@ spellings, the string pointers, the locale and time spellings and the
 module-path scalars now cross the wrapper on both arches. Issue #43 added
 the diverging lane: an export the guest never returns from records its
 event before the call-through, so `ExitProcess` crosses too.
-Open: the classifier's remaining two refusals stay bare and report their
-reasons. `sqrt` moves its floats in registers, and
-`ChildWindowFromPoint` carries a by-value `Point`. Issues #44, #45 and
-#46 carry both over a typed-slot lane: the wrapper declares the real
-parameter types, forwards them to the tail call, and records float-class
-slots through their bits.
+Issues #44, #45 and #46 carried the classifier's last two refusals over a
+typed-slot lane: the wrapper declares the real parameter types the plugin
+wrote, forwards them whole to the tail call, and records float-class and
+by-value `Point` slots through their bits. The classification reports are
+empty now — every plugin export crosses a recording wrapper.
 
 ### R5 — Hermetic runs + determinism knobs
 

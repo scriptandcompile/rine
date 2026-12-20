@@ -983,17 +983,20 @@ fn export_signature(sig: &Signature, imports: &FileImports) -> ExportSignature {
     }
 
     // The typed-slot lane (issue #44): what the wrapper would declare and
-    // record for this signature. A float-class slot is refused only until
-    // the lane can carry it (issue #45): when every slot rides the typed
-    // arm, including a return to widen, the float reasons disappear and the
-    // export wraps. A slot the lane cannot name keeps the refusal, and so
-    // does a diverging return, whose arm carries plain slots only.
+    // record for this signature. A float-class slot (issue #45) or a
+    // resolvable by-value struct (issue #46) is refused only until the
+    // lane can carry it: when every slot rides the typed arm, including a
+    // return to widen, those reasons disappear and the export wraps. A
+    // slot the lane cannot name keeps the refusal, and so does a
+    // diverging return, whose arm carries plain slots only.
     let typed = typed_lane(sig, imports);
     if typed
         .as_ref()
         .is_some_and(|lane| lane.needed && lane.ret.is_some())
     {
-        bare_reasons.retain(|reason| !reason.starts_with("float-class"));
+        bare_reasons.retain(|reason| {
+            !reason.starts_with("float-class") && !reason.starts_with("by-value struct")
+        });
     }
 
     let wrapable = bare_reasons.is_empty();
@@ -2610,9 +2613,10 @@ mod tests {
 
     #[test]
     fn a_by_value_struct_resolves_its_declaration_from_the_file_imports() {
-        // Issue #44: a `Point` declaration generated at the crate root must
-        // resolve through the plugin file's own imports, the way the seam
-        // construction paths do (issue #42).
+        // Issue #44 named the resolution lane; issue #46 consumes it: a
+        // `Point` declaration generated at the crate root resolves through
+        // the plugin file's own imports, the way the seam construction
+        // paths do (issue #42), and the struct rides the typed lane.
         let item_fn = syn::parse_quote! {
             #[partial]
             pub unsafe extern "win64" fn ChildWindowFromPoint(
@@ -2631,10 +2635,14 @@ mod tests {
         );
         assert!(failures.is_empty(), "{failures:?}");
         let signature = exports[0].signature.as_ref().expect("signature");
-        assert_eq!(
-            signature.bare_reasons,
-            ["by-value struct parameter `Point`"],
-            "the struct refusal still reports until the lane consumes it"
+        assert!(
+            signature.wrapable,
+            "the resolvable struct spelling rides the typed lane"
+        );
+        assert!(
+            signature.bare_reasons.is_empty(),
+            "{:?}",
+            signature.bare_reasons
         );
         let typed = signature.typed.as_ref().expect("the struct lane");
         assert!(typed.needed, "a struct crosses no integer slot");
@@ -2659,6 +2667,18 @@ mod tests {
                 bits: "retval.as_raw() as u64".into()
             }),
             "the seam answer widens as issue #39 built it"
+        );
+        // A `#[partial]` export crosses the typed lane through the
+        // `partials()` registration, not only the implemented lane.
+        let (_, _, partials_expr) = generate_trait_methods(&exports);
+        assert!(
+            partials_expr.contains(
+                "typed((arg0: rine_types::handles::HWND) bits(arg0.as_raw() as u64), \
+                 (arg1: rine_types::windows::Point) bits(::rine_dlls::struct_slot(&arg1)) \
+                 -> (rine_types::handles::HWND) bits(retval.as_raw() as u64))"
+            ),
+            "the typed arm names the seam and the struct without its fields: \
+             {partials_expr}"
         );
     }
 

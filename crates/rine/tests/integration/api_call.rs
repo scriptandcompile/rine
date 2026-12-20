@@ -909,6 +909,56 @@ fn a_diverging_call_lands_its_event_before_the_run_ends() {
     );
 }
 
+// Issue #46: a partial's by-value struct crosses the typed-slot lane: the
+// wrapper declares the Point the plugin spelled by value, forwards the
+// guest's struct whole, and the event records the struct's widened slot
+// beside the HWND answer the seam widens.
+#[test]
+fn a_by_value_struct_call_lands_its_typed_slots() {
+    // The child_window_from_point fixture creates a window and asks
+    // rine's user32 plugin which child holds the point it hands over by
+    // value: the parent answers its own handle.
+    let capture = run_captured("child_window_from_point");
+    assert_eq!(
+        capture.exit_code,
+        Some(0),
+        "the typed wrapper keeps the guest's exit path\nstdout:\n{}",
+        capture.stdout_text
+    );
+    assert!(
+        capture.stdout_text.contains("child_window_from_point: ok"),
+        "the point and the handle cross the typed wrapper intact: {}",
+        capture.stdout_text
+    );
+
+    let calls = api_calls(&capture.events, "user32.dll", "ChildWindowFromPoint");
+    assert_eq!(calls.len(), 1, "one event per call to the wrapped partial");
+    let DevEvent::ApiCall {
+        maturity,
+        args,
+        retval,
+        ..
+    } = calls[0]
+    else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    assert_eq!(maturity.as_str(), "partial");
+    assert_eq!(
+        args.len(),
+        2,
+        "the handle and the by-value point ride separate slots"
+    );
+    assert_eq!(
+        args[1], 0x0000_0009_0000_0007,
+        "the point arrives as its own bytes, the low eight of the struct"
+    );
+    assert_eq!(
+        retval,
+        &Some(args[0]),
+        "the partial answers the parent handle, widened as its HWND seam"
+    );
+}
+
 #[test]
 fn a_run_with_no_dev_socket_records_nothing() {
     // The wrapper registers unconditionally; with no dev hook installed

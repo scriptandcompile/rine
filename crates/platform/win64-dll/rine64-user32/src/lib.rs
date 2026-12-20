@@ -1,6 +1,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use rine_dlls::{DllPlugin, as_win_api};
+use rine_dlls::DllPlugin;
 
 mod accelerator;
 mod char_navigation;

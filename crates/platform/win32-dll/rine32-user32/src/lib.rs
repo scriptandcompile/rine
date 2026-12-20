@@ -5,7 +5,7 @@ compile_error!(
     "crate `rine32-user32` must be built for a 32-bit target (for example: --target i686-unknown-linux-gnu)"
 );
 
-use rine_dlls::{DllPlugin, as_win_api};
+use rine_dlls::DllPlugin;
 
 mod accelerator;
 mod char_navigation;
