@@ -5,12 +5,15 @@
 //! the event carries the `partial` and `stubbed` maturity tags. Issue #36:
 //! an ordinal-keyed registration cites the named export's wrapper, so a
 //! call resolved by ordinal records the same event, naming the export.
+//! Issue #38: the x86 lane records too — an i686 guest's call through an
+//! implemented export lands the same events, streamed by the i686 helper
+//! over the receiver's follow-up stream.
 
 use std::time::Duration;
 
 use rine_channel::DevEvent;
 
-use super::common::{fixture, run_rine_with_env, unique_temp_dir};
+use super::common::{fixture, fixture_arch, run_rine_with_env, unique_temp_dir, x86_helper};
 
 /// Runs the fixture beside a bound dev socket, collecting every event the
 /// run streams, following the pattern the fault-record lane set.
@@ -157,6 +160,89 @@ fn an_implemented_call_lands_one_full_api_call_event() {
     assert!(
         distinct_threads.len() >= 2,
         "the stamps name the calling threads: {tids:?}"
+    );
+}
+
+// Issue #38: the x86 lane records too. An x86 run dispatches the guest to
+// the i686 helper, whose 32-bit plugin crates register the same recording
+// wrapper — declared with pointer-sized scalar slots — and the helper's
+// sender is accepted through the receiver's follow-up-stream window once
+// the parent's bridge closes. An `ApiCall` event can only come from the
+// process that crosses the wrapper, so events under this lane name the
+// helper's crossings of the guest's stdcall calls.
+#[test]
+fn an_x86_guest_lands_the_api_call_events_the_x64_lane_records() {
+    if fixture_arch() != "x86" {
+        return;
+    }
+    let Some(_helper) = x86_helper() else {
+        panic!(
+            "the x86 api-call lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    };
+
+    let capture = run_captured("last_error");
+    assert_eq!(
+        capture.exit_code,
+        Some(0),
+        "the recorded call keeps the guest's exit path\nstdout:\n{}",
+        capture.stdout_text
+    );
+    assert!(
+        capture.stdout_text.contains("last_error_roundtrip: ok"),
+        "the helper ran the fixture through the wrapper: {}",
+        capture.stdout_text
+    );
+
+    // The 32-bit wrapper mirrors the guest's stdcall arguments as
+    // pointer-sized slots, each landing in the event zero-extended to u64.
+    let set_last_error = api_calls(&capture.events, "kernel32.dll", "SetLastError");
+    assert_eq!(
+        set_last_error.len(),
+        4,
+        "one event per call, the four times the fixture calls SetLastError"
+    );
+    let mut args_seen: Vec<u64> = set_last_error
+        .iter()
+        .map(|event| match event {
+            DevEvent::ApiCall { maturity, args, .. } => {
+                assert_eq!(
+                    maturity.as_str(),
+                    "implemented",
+                    "the helper's wrapper carries the implemented lane"
+                );
+                assert_eq!(args.len(), 1, "the arity lands as one slot");
+                args[0]
+            }
+            _ => unreachable!(),
+        })
+        .collect();
+    args_seen.sort_unstable();
+    assert_eq!(
+        args_seen,
+        vec![2, 87, 12345, 0xface],
+        "the pointer-sized slots widen into the same scalars as the x64 lane"
+    );
+
+    // GetLastError's u32 return crosses a `stdcall` wrapper returning the
+    // widened u64: the guest still reads its own code from eax.
+    let get_last_error = api_calls(&capture.events, "kernel32.dll", "GetLastError");
+    let retvals: Vec<Option<u64>> = get_last_error
+        .iter()
+        .map(|event| match event {
+            DevEvent::ApiCall { retval, .. } => *retval,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(
+        get_last_error.len(),
+        4,
+        "one event per call, the four times the fixture calls GetLastError"
+    );
+    assert!(
+        retvals.contains(&Some(12345)),
+        "the widened return reaches the event: {retvals:?}"
     );
 }
 

@@ -83,7 +83,7 @@ every registered export: name, scalar args, return value, and the
 `DevEvent::ApiCall` on the existing socket (`rine-channel`) and/or write
 `trace.json` beside the run.
 
-Landed (#34, #35, #36): the wrapper is `rine_dlls::recorded_export!`, and
+Landed (#34, #35, #36, #38): the wrapper is `rine_dlls::recorded_export!`, and
 codegen registers it in place of the bare function for implemented exports
 and inside the `stubs()` and `partials()` lists for exports whose
 signatures are plain scalars or pointers; the wrapper carries its lane's
@@ -91,7 +91,11 @@ maturity tag (`implemented`, `partial`, `stubbed`) and the event streams on
 the socket as `DevEvent::ApiCall`. A wrapable export's ordinal-keyed entry
 cites one shared wrapper beside its named entry, so a call resolved by
 ordinal — through an import-table number or `GetProcAddress`'s
-MAKEINTRESOURCE argument — records the same event, naming the export.
+MAKEINTRESOURCE argument — records the same event, naming the export. The
+wrapper follows the existing bitness split too: 32-bit targets compile it
+with pointer-sized scalar slots, so an x86 guest's calls recorded by the
+i686 helper land the same events over the dev socket's follow-up stream,
+pinned by the x86 test lane.
 Open: exports with newtype-shaped signatures.
 
 ### R5 — Hermetic runs + determinism knobs

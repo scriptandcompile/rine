@@ -82,7 +82,7 @@ jobs:
           RINE_FIXTURE_ARCH: x86
         run: |
           xvfb-run -a env WINIT_UNIX_BACKEND=x11 cargo test -p rine --test integration -- \
-            dispatch::x86_ run_record::an_x86_
+            dispatch::x86_ run_record::an_x86_ api_call::an_x86_
 
   test-rine32:
     runs-on: ubuntu-latest
