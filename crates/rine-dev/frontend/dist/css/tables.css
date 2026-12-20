@@ -26,13 +26,14 @@
 .status-unimplemented { color: var(--danger); }
 .status-unknown { color: var(--text-muted); }
 
-/* Files, Threads, Mutexes, GDI & Memory tables */
+/* Files, Threads, Mutexes, GDI, Dialogs, Calls & Memory tables */
 #file-table,
 #thread-table,
 #mutex-table,
 #gdi-table,
 #dialog-table,
 #fault-table,
+#call-table,
 #memory-table {
   width: 100%;
   border-collapse: collapse;
@@ -44,6 +45,7 @@
 #gdi-table th,
 #dialog-table th,
 #fault-table th,
+#call-table th,
 #memory-table th {
   position: sticky;
   top: 0;
@@ -60,6 +62,7 @@
 #gdi-table td,
 #dialog-table td,
 #fault-table td,
+#call-table td,
 #memory-table td {
   padding: 4px 10px;
   border-bottom: 1px solid var(--border);

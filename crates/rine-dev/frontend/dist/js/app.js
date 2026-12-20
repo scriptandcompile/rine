@@ -22,6 +22,7 @@ let state = {
   stderr: '',
   handles: [],
   threads: [],
+  calls: [],
   tls_slots: [],
   windows: [],
   dialog_calls: [],
@@ -35,6 +36,10 @@ let state = {
   memory_snapshot_meta: null,
 };
 let events = [];
+
+// Mirror the snapshot's cap on the call lane so a long run cannot grow the
+// live list without bound either (issue #47).
+const MAX_RECORDED_CALLS = 1000;
 let startTime = Date.now();
 let expandedWindows = new Set(); // Track expanded window nodes
 let awaitingExecutableDrop = false;
@@ -207,6 +212,9 @@ function addEventEntry(event) {
       break;
     case 'DialogResult':
       detail = `api=${event.api}  theme=${event.theme}  backend=${event.native_backend}  windows_style=${event.windows_theme}  success=${event.success}  error=0x${Number(event.error_code).toString(16).toUpperCase()}${event.selected_path ? `  path=${event.selected_path}` : ''}`;
+      break;
+    case 'ApiCall':
+      detail = `${event.dll}!${event.name}  maturity=${event.maturity}  thread=${event.thread_id}  args=[${event.args.map(a => hex(a)).join(', ')}]  retval=${event.retval == null ? 'void' : hex(event.retval)}`;
       break;
     case 'FaultRecord':
       detail = faultDetailLine(event.record);
@@ -429,6 +437,13 @@ function handleEvent(event) {
       });
       renderDialogTable();
       break;
+    case 'ApiCall':
+      state.calls.push(event);
+      if (state.calls.length > MAX_RECORDED_CALLS) {
+        state.calls.splice(0, state.calls.length - MAX_RECORDED_CALLS);
+      }
+      renderCallsTable();
+      break;
     case 'FaultRecord':
       state.fault_records.push(event.record);
       renderFaultTable();
@@ -483,6 +498,7 @@ bindMutexesUi();
 bindWindowsUi();
 bindGdiUi();
 bindDialogUi();
+bindCallsUi();
 bindFaultUi();
 document.getElementById('event-filter').addEventListener('input', () => {
   const filterText = document.getElementById('event-filter').value.toLowerCase();
@@ -519,6 +535,10 @@ invoke('get_state').then(snap => {
     renderWindowTree();
   }
   if (snap.threads && snap.threads.length) { state.threads = snap.threads; renderThreadsTable(); }
+  if (snap.calls && snap.calls.length) {
+    state.calls = snap.calls;
+    renderCallsTable();
+  }
   if (snap.tls_slots && snap.tls_slots.length) { state.tls_slots = snap.tls_slots; }
   if (snap.dialog_calls && snap.dialog_calls.length) {
     state.dialog_calls = snap.dialog_calls;

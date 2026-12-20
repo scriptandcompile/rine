@@ -76,22 +76,28 @@ where
         "Thread",
         &format!("tid={tid}")
     ));
-    rine_types::dev_notify!(on_thread_created(
-        h.as_raw() as i64,
-        tid,
-        start_address as u64
-    ));
 
     if let Some(thread_id_out) = thread_id_out {
         *thread_id_out = tid;
     }
 
     let result = std::thread::Builder::new().spawn(move || {
+        // The dev socket joins its threads by the OS number that
+        // `current_thread_id` answers and that `ApiCall` events stamp, so
+        // the child names itself with it before its entry point runs — the
+        // logical counter stays in the handle table's bookkeeping (issue #47).
+        let os_tid = current_thread_id();
+        rine_types::dev_notify!(on_thread_created(
+            h.as_raw() as i64,
+            os_tid,
+            start_address as u64
+        ));
+
         let code = run_start(start_address, parameter);
         exit_code.store(code, Ordering::Release);
 
         // Notify before waking waiters so the event is not lost on process exit.
-        rine_types::dev_notify!(on_thread_exited(tid, code));
+        rine_types::dev_notify!(on_thread_exited(os_tid, code));
 
         let (lock, cvar) = &*completed;
         *lock.lock().unwrap() = true;
@@ -240,11 +246,13 @@ pub fn current_thread() -> HANDLE {
 /// # Safety
 /// This is a unique identifier for the thread that can be used with certain APIs and for debugging purposes.
 /// It is not a handle and cannot be used with handle-based APIs.
-/// The thread ID is assigned by our implementation and is not guaranteed to match any OS-level thread ID,
-/// but it is unique within the process and can be used to identify threads in logs and debugging tools.
+/// The ID is unique within the process and names the OS thread the caller's
+/// code runs on.
 ///
 /// # Returns
-/// The current thread's ID as a `u32`.
+/// The current thread's ID as a `u32`. The returned number is the OS thread
+/// id, the number the dev socket's `ApiCall` and `ThreadCreated` events also
+/// stamp.
 pub fn current_thread_id() -> u32 {
     // Linux tid mapped to DWORD.
     unsafe { libc::syscall(libc::SYS_gettid) as u32 }

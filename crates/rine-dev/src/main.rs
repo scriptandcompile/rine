@@ -12,6 +12,11 @@ use tauri::{AppHandle, DragDropEvent, Emitter, Manager, State, WindowEvent};
 
 struct AppState(Mutex<StateSnapshot>);
 
+/// How many recorded calls a snapshot keeps. A long run grows the call lane
+/// without bound, so the list is capped to the most recent rows the way the
+/// roadmap's bounded probes bound memory (issue #47).
+const MAX_RECORDED_CALLS: usize = 1_000;
+
 #[tauri::command]
 fn get_state(state: State<'_, AppState>) -> StateSnapshot {
     state.0.lock().unwrap().clone()
@@ -662,10 +667,29 @@ fn apply_event(snap: &mut StateSnapshot, event: &DevEvent) {
                 selected_path: selected_path.clone(),
             });
         }
-        DevEvent::ApiCall { .. } => {
-            // API-call traces stream on the socket so a harness can read
-            // them; the dashboard snapshot has no call lane to fold them
-            // into yet (issue #34).
+        DevEvent::ApiCall {
+            dll,
+            name,
+            maturity,
+            args,
+            retval,
+            thread_id,
+        } => {
+            // The wrapper streamed this call through a plugin export: fold
+            // it into the call lane the Calls tab renders, in socket order.
+            // A long run grows the lane without bound, so the oldest rows
+            // fall off the front (issue #47).
+            snap.calls.push(ApiCallInfo {
+                dll: dll.clone(),
+                name: name.clone(),
+                maturity: maturity.clone(),
+                args: args.clone(),
+                retval: *retval,
+                thread_id: *thread_id,
+            });
+            if snap.calls.len() > MAX_RECORDED_CALLS {
+                snap.calls.drain(..snap.calls.len() - MAX_RECORDED_CALLS);
+            }
         }
         DevEvent::FaultRecord { record } => {
             // The dashboard keeps every fault the dispatcher named, in the

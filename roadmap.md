@@ -106,11 +106,13 @@ typed-slot lane: the wrapper declares the real parameter types the plugin
 wrote, forwards them whole to the tail call, and records float-class and
 by-value `Point` slots through their bits. The classification reports are
 empty now — every plugin export crosses a recording wrapper. The dashboard
-lane is open: `apply_event` drops `ApiCall` events
-(`crates/rine-dev/src/main.rs:665`), so the snapshot has no call lane and no
-tab renders the events streaming to the webview. Issue #47 gives the
-dashboard a Calls tab and unifies `ThreadCreated`'s thread number with the
-`ApiCall` thread stamp.
+lane landed with #47: `apply_event` folds every `ApiCall` into a capped call
+lane the snapshot serves, and a Calls tab renders DLL, export, maturity tag,
+hex slots, return value, and thread id — live and from a reloaded snapshot.
+`CreateThread` answers its `ThreadCreated` event with the OS thread id read
+from inside the child, the same number the `ApiCall` stamp and
+`GetCurrentThreadId` answer. Calls rows then join Threads rows on one
+number.
 
 ### R5 — Hermetic runs + determinism knobs
 

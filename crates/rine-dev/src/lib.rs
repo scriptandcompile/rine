@@ -10,6 +10,9 @@ pub struct StateSnapshot {
     pub dll_registry_metrics: Option<DllRegistryMetricsInfo>,
     pub handles: Vec<HandleInfo>,
     pub threads: Vec<ThreadInfo>,
+    /// Every call the recording wrapper streamed, in socket order and
+    /// capped to the most recent rows (issue #47).
+    pub calls: Vec<ApiCallInfo>,
     pub tls_slots: Vec<u32>,
     pub memory_regions: Vec<MemoryRegionInfo>,
     pub memory_current_usage: u64,
@@ -78,6 +81,19 @@ pub struct ThreadInfo {
     pub thread_id: u32,
     pub entry_point: u64,
     pub exit_code: Option<u32>,
+}
+
+/// One call the recording wrapper streamed through a DLL plugin export
+/// (issue #47): the widened argument slots, the widened return, and the
+/// thread id that joins the row to the `ThreadInfo` it ran on.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiCallInfo {
+    pub dll: String,
+    pub name: String,
+    pub maturity: String,
+    pub args: Vec<u64>,
+    pub retval: Option<u64>,
+    pub thread_id: u32,
 }
 
 /// A tracked memory region.

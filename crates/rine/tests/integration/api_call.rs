@@ -909,6 +909,85 @@ fn a_diverging_call_lands_its_event_before_the_run_ends() {
     );
 }
 
+// Issue #47: the Calls tab joins a row to the Threads tab by thread id, so
+// a CreateThread child must name one OS thread id on both halves. The
+// last_error fixture's thread-isolation leg calls a wrapped export from a
+// created thread: the child's ThreadCreated event and the call's ApiCall
+// event must carry the same stamp.
+#[test]
+fn a_created_thread_lands_its_events_under_one_thread_id() {
+    let capture = run_captured("last_error");
+    assert_eq!(
+        capture.exit_code,
+        Some(0),
+        "the recorded child keeps the guest's exit path\nstdout:\n{}",
+        capture.stdout_text
+    );
+
+    // The created threads the run names, the synthetic main-thread row
+    // (handle -2) excluded: only CreateThread's child is in question.
+    let created: Vec<u32> = capture
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            DevEvent::ThreadCreated {
+                handle, thread_id, ..
+            } if *handle != -2 => Some(*thread_id),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !created.is_empty(),
+        "the fixture's isolation leg calls CreateThread"
+    );
+
+    let api_threads: Vec<u32> = capture
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            DevEvent::ApiCall { thread_id, .. } => Some(*thread_id),
+            _ => None,
+        })
+        .collect();
+    let joined = api_threads
+        .iter()
+        .any(|thread_id| created.contains(thread_id));
+    assert!(
+        joined,
+        "one ApiCall cites the same stamp its thread's ThreadCreated event carries (created threads: {created:?}, api-call threads: {api_threads:?})"
+    );
+
+    // The join keeps its order too: the child emits its `ThreadCreated`
+    // before its entry point runs, so the event never trails the child's
+    // own `ApiCall` events on the stream.
+    let positions = |wanted: &dyn Fn(&DevEvent) -> Option<u32>| -> Vec<(u32, usize)> {
+        capture
+            .events
+            .iter()
+            .enumerate()
+            .filter_map(|(index, event)| Some((wanted(event)?, index)))
+            .collect()
+    };
+    let created_at = positions(&|event| match event {
+        DevEvent::ThreadCreated {
+            handle, thread_id, ..
+        } if *handle != -2 => Some(*thread_id),
+        _ => None,
+    });
+    let calls_at = positions(&|event| match event {
+        DevEvent::ApiCall { thread_id, .. } => Some(*thread_id),
+        _ => None,
+    });
+    for (thread_id, call_index) in &calls_at {
+        if let Some((_, created_index)) = created_at.iter().find(|(tid, _)| tid == thread_id) {
+            assert!(
+                created_index < call_index,
+                "thread {thread_id}'s ThreadCreated event leads its ApiCall events"
+            );
+        }
+    }
+}
+
 // Issue #46: a partial's by-value struct crosses the typed-slot lane: the
 // wrapper declares the Point the plugin spelled by value, forwards the
 // guest's struct whole, and the event records the struct's widened slot
