@@ -18,3 +18,5 @@ pub mod windows;
 
 #[cfg(feature = "config")]
 pub mod config;
+#[cfg(feature = "config")]
+pub mod filesystem;

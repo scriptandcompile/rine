@@ -16,6 +16,8 @@ mod disposition;
 mod errors;
 #[path = "integration/fault_record.rs"]
 mod fault_record;
+#[path = "integration/filesystem.rs"]
+mod filesystem;
 #[path = "integration/loader.rs"]
 mod loader;
 #[path = "integration/logging.rs"]

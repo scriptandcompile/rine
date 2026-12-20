@@ -392,6 +392,12 @@ fn run(
         Some(path) => rine_types::config::load_config_file(path)?,
         None => rine_types::config::load_config(exe_path)?,
     };
+    // Publish the file the run read, so the guest file layer maps a drive
+    // letter with the same `[filesystem.drives]` and `default_root` this
+    // runtime loaded (issue #51).
+    // SAFETY: no thread reads the environment again before PE entry; see
+    // `publish_config_file`.
+    unsafe { rine_types::filesystem::publish_config_file(&config_file) };
 
     // Publish the runtime section's disposition before any slot is served:
     // a call into the registry's fallback stub obeys it, and the

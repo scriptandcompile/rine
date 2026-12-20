@@ -117,10 +117,11 @@ number.
 
 Picked up as #48. In-memory config/registry option (no `$HOME` writes;
 today state is keyed by the guest's absolute path, `config.rs:240-277`);
-scratch-root override;
-wire the dead `PathTranslator`
-(`crates/rine/src/subsys/filesystem.rs:51`) so `[filesystem.drives]` and
-non-ASCII host paths work; virtual clock + seeded RNG behind config;
+scratch-root override landed as #49;
+#51 moved the `PathTranslator` into `rine-types::filesystem` and published the
+run's config file through `RINE_CONFIG_FILE`, so `[filesystem.drives]`,
+`default_root` and non-ASCII host paths map a guest drive letter in the guest
+file layer; virtual clock + seeded RNG behind config;
 per-run hang budget at the exec seam; port the `golden-harness` branch's
 canonical-env knobs (`RINE_CANONICAL_OS_BUILD` etc.) onto main.
 

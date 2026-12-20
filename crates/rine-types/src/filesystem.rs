@@ -1,26 +1,35 @@
-//! Filesystem path translation — maps Windows paths to Linux equivalents.
+//! Path translation — maps the Windows paths a guest names onto host
+//! directories, honoring the run's `[filesystem.drives]` mappings and its
+//! `default_root` fallback.
 //!
-//! Windows PE executables use paths like `C:\Users\foo\file.txt`. This module
-//! translates them to Linux paths under a configurable root directory
-//! (default: `~/.rine/drives/c/Users/foo/file.txt`).
+//! Available when the `config` feature is enabled, because the translation
+//! reads the run's [`FilesystemConfig`](crate::config::FilesystemConfig).
 //!
 //! Features:
-//! - Drive letter mapping (each letter → a Linux directory, configurable)
+//! - Drive letter mapping (each letter → a host directory, configurable)
 //! - Backslash → forward-slash conversion
 //! - Optional case-insensitive lookup (find the real filename on disk)
 //! - `\\?\` long path prefix stripping
-//! - UNC path translation (`\\server\share` → configurable mount point)
+//!
+//! UNC paths (`\\server\share`) answer `PathError::UncNotSupported` until
+//! UNC translation lands.
+//!
+//! The launcher publishes the config file the run read
+//! ([`CONFIG_FILE_ENV`]) before PE entry, so every image in the process
+//! translates guest paths with the same drive mappings (issue #51).
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
 use thiserror::Error;
+
+use crate::config::FilesystemConfig;
 
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub enum PathError {
     #[error("empty path")]
@@ -28,9 +37,6 @@ pub enum PathError {
 
     #[error("invalid drive letter: {0:?}")]
     InvalidDrive(String),
-
-    #[error("no mapping configured for drive {0}:")]
-    UnmappedDrive(char),
 
     #[error("relative Windows path without a current drive: {0:?}")]
     RelativeWithoutDrive(String),
@@ -45,11 +51,10 @@ pub enum PathError {
 
 /// Configurable drive mappings and path-translation options.
 ///
-/// Built from the per-app configuration sensible defaults.
-#[allow(dead_code)]
+/// Built from the per-app configuration's filesystem section.
 #[derive(Debug, Clone)]
 pub struct PathTranslator {
-    /// Map from uppercase drive letter → Linux directory.
+    /// Map from uppercase drive letter → host directory.
     /// e.g. `'C'` → `/home/user/.rine/drives/c`
     drives: HashMap<char, PathBuf>,
 
@@ -61,10 +66,9 @@ pub struct PathTranslator {
     /// When `true`, path lookups walk the filesystem to find the first
     /// entry whose name matches case-insensitively.  Expensive but
     /// necessary for some Windows programs.
-    pub case_insensitive: bool,
+    case_insensitive: bool,
 }
 
-#[allow(dead_code)]
 impl PathTranslator {
     // -- constructors -------------------------------------------------------
 
@@ -72,7 +76,7 @@ impl PathTranslator {
     /// or the drive root under the scratch root when `RINE_STATE_DIR` names
     /// one).
     pub fn new() -> Self {
-        let default_root = rine_types::config::drives_root();
+        let default_root = crate::config::drives_root();
 
         Self {
             drives: HashMap::new(),
@@ -97,7 +101,7 @@ impl PathTranslator {
 
     // -- translation --------------------------------------------------------
 
-    /// Translate a Windows path string to a Linux [`PathBuf`].
+    /// Translate a Windows path string to a host [`PathBuf`].
     ///
     /// Handles:
     ///  - `\\?\` and `\\.\` prefixes (stripped)
@@ -160,7 +164,27 @@ impl PathTranslator {
         }
     }
 
-    /// Return the Linux directory for a given drive letter.
+    /// Translate one path the guest file layer opens: a host absolute path
+    /// passes through unchanged, a drive-letter path maps through this
+    /// translator, and a guest-relative path stays host-relative with its
+    /// separators normalized.
+    ///
+    /// The file layer never carries a current drive, so a path with no
+    /// drive letter keeps the meaning the guest's own CWD would give it.
+    pub fn translate_guest_path(&self, win_path: &str) -> PathBuf {
+        if win_path.starts_with('/') {
+            return PathBuf::from(win_path);
+        }
+
+        match self.translate_resolve(win_path, None) {
+            Ok(path) => path,
+            // A path with no drive letter to map: the guest's own
+            // directory takes it, so only the separators change.
+            Err(_) => PathBuf::from(win_path.replace('\\', "/")),
+        }
+    }
+
+    /// Return the host directory for a given drive letter.
     fn drive_root(&self, letter: char) -> Result<PathBuf, PathError> {
         let upper = letter.to_ascii_uppercase();
 
@@ -179,12 +203,108 @@ impl PathTranslator {
     }
 }
 
+impl Default for PathTranslator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Builds the translator a filesystem section describes.
+impl FilesystemConfig {
+    /// Build the translator this section describes: its explicit drive
+    /// mappings, its `default_root` fallback, and its case-insensitive
+    /// lookup.
+    pub fn to_translator(&self) -> PathTranslator {
+        let mut translator = match &self.default_root {
+            Some(root) => PathTranslator::with_root(root.clone()),
+            None => PathTranslator::new(),
+        };
+
+        for (letter, target) in &self.drives {
+            // A `[filesystem.drives]` key names one drive letter: exactly
+            // one ASCII letter. Anything else names no drive, and reading
+            // it would guess at the intended letter, so it goes unused.
+            let mut chars = letter.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) if ch.is_ascii_alphabetic() => {
+                    translator.map_drive(ch, target.clone())
+                }
+                _ => {}
+            }
+        }
+
+        translator.case_insensitive = self.case_insensitive;
+        translator
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The run's own translator
+// ---------------------------------------------------------------------------
+
+/// Names the config file the run read. A launcher publishes the file before
+/// PE entry, so the guest file layer maps drive letters with the same
+/// `[filesystem.drives]` mappings and `default_root` the launcher loaded
+/// (issue #51). An unset variable means the run published no config file,
+/// so the translator maps drives the default way.
+pub const CONFIG_FILE_ENV: &str = "RINE_CONFIG_FILE";
+
+/// Publish `path` as the config file the run read, so every plugin image
+/// loaded afterwards translates guest paths with the run's drive mappings
+/// (issue #51). Both launchers publish this way before PE entry.
+///
+/// # Safety
+///
+/// Call before PE entry, while no thread has read the environment since:
+/// the variable must land before any other thread reads it.
+pub unsafe fn publish_config_file(path: &Path) {
+    // SAFETY: the caller upholds the single-threaded invariant above.
+    unsafe { std::env::set_var(CONFIG_FILE_ENV, path) };
+}
+
+/// Read the filesystem section out of the config file the launcher
+/// published. When that file cannot be read, this falls back to the default
+/// section: a run whose config carries no filesystem section maps drives the
+/// default way.
+pub fn published_filesystem_config() -> FilesystemConfig {
+    match std::env::var_os(CONFIG_FILE_ENV) {
+        Some(path) => match crate::config::load_config_file(Path::new(&path)) {
+            Ok(config) => config.filesystem,
+            Err(error) => {
+                tracing::warn!(
+                    config = %Path::new(&path).display(),
+                    error = %error,
+                    "the published config file supplies no drive mappings"
+                );
+                FilesystemConfig::default()
+            }
+        },
+        None => FilesystemConfig::default(),
+    }
+}
+
+/// The translator this process's guest file layer translates paths with,
+/// built once from the run's published config file.
+///
+/// The launcher publishes [`CONFIG_FILE_ENV`] before PE entry, so the first
+/// path translation sees the run's mappings; a run that never published one
+/// maps drives the default way.
+pub fn run_translator() -> &'static PathTranslator {
+    // Process-wide static owned by the guest file layer of every image in
+    // the process. It addresses no handle space: a translator holds no
+    // handles, only the run's drive mappings. It builds on first use, after
+    // the launcher published the run's config file.
+    static TRANSLATOR: LazyLock<PathTranslator> =
+        LazyLock::new(|| published_filesystem_config().to_translator());
+
+    &TRANSLATOR
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 /// Strip `\\?\`, `\\.\`, `//?/`, `//./` prefixes.
-#[allow(dead_code)]
 fn strip_path_prefix(path: &str) -> &str {
     // After backslash normalization these appear as `//?/` or `//./`.
     for prefix in &["//?/", "//./"] {
@@ -196,7 +316,6 @@ fn strip_path_prefix(path: &str) -> &str {
 }
 
 /// Parse `X:/rest` or `X:rest` — returns `(drive_letter, remainder)`.
-#[allow(dead_code)]
 fn parse_drive_prefix(path: &str) -> Option<(char, &str)> {
     let bytes = path.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
@@ -212,7 +331,6 @@ fn parse_drive_prefix(path: &str) -> Option<(char, &str)> {
 
 /// Join a linux root with the remaining Windows-style path, cleaning up
 /// `.` and `..` components (purely lexical — no I/O).
-#[allow(dead_code)]
 fn join_and_clean(root: &Path, relative: &str) -> PathBuf {
     let mut result = root.to_path_buf();
 
@@ -234,7 +352,6 @@ fn join_and_clean(root: &Path, relative: &str) -> PathBuf {
 /// Walk `path` from the root, resolving each component case-insensitively
 /// by scanning the directory listing. If a component can't be found, the
 /// remaining tail is appended in its original casing.
-#[allow(dead_code)]
 fn resolve_case_insensitive(path: &Path) -> PathBuf {
     let mut resolved = PathBuf::new();
     let mut components = path.components().peekable();
@@ -272,7 +389,6 @@ fn resolve_case_insensitive(path: &Path) -> PathBuf {
 
 /// Scan `dir` for an entry whose name matches `name` case-insensitively.
 /// Returns the real filename on match, or `None`.
-#[allow(dead_code)]
 fn find_case_match(dir: &Path, name: &str) -> Option<String> {
     let lower = name.to_ascii_lowercase();
     let entries = std::fs::read_dir(dir).ok()?;
@@ -334,6 +450,55 @@ mod tests {
         let t = translator("/mnt/rine");
         let result = t.translate(r"E:\something", None).unwrap();
         assert_eq!(result, PathBuf::from("/mnt/rine/e/something"));
+    }
+
+    // -- non-ASCII host paths -----------------------------------------------
+    // The calxgloss wire contract's "host-path drive mapping tolerates
+    // non-ASCII host paths" lands on these paths (issue #51).
+
+    #[test]
+    fn explicit_drive_mapping_holds_a_non_ascii_host_path() {
+        let mut t = translator("/mnt/rine");
+        t.map_drive('D', PathBuf::from("/mnt/ünïcödé/drive"));
+        let result = t.translate(r"D:\Games\app.exe", None).unwrap();
+        assert_eq!(result, PathBuf::from("/mnt/ünïcödé/drive/Games/app.exe"));
+    }
+
+    #[test]
+    fn default_root_holds_a_non_ascii_host_path() {
+        let t = PathTranslator::with_root(PathBuf::from("/mnt/ünïcödé"));
+        let result = t.translate(r"D:\something", None).unwrap();
+        assert_eq!(result, PathBuf::from("/mnt/ünïcödé/d/something"));
+    }
+
+    // -- the guest file layer's own translation -----------------------------
+
+    #[test]
+    fn guest_path_maps_its_mapped_drive() {
+        let mut t = translator("/mnt/rine");
+        t.map_drive('D', PathBuf::from("/media/data"));
+        assert_eq!(
+            t.translate_guest_path(r"D:\app.exe"),
+            PathBuf::from("/media/data/app.exe")
+        );
+    }
+
+    #[test]
+    fn guest_path_keeps_a_host_absolute_path() {
+        let t = translator("/mnt/rine");
+        assert_eq!(
+            t.translate_guest_path("/etc/foo.ini"),
+            PathBuf::from("/etc/foo.ini")
+        );
+    }
+
+    #[test]
+    fn guest_path_keeps_a_relative_path_as_a_host_relative_path() {
+        let t = translator("/mnt/rine");
+        assert_eq!(
+            t.translate_guest_path(r"subdir\file.txt"),
+            PathBuf::from("subdir/file.txt")
+        );
     }
 
     // -- prefix stripping ---------------------------------------------------
@@ -440,6 +605,66 @@ mod tests {
         assert_eq!(result, drive_dir.join("MyFolder").join("Hello.TXT"));
 
         // Cleanup.
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -- what a run's filesystem section builds -----------------------------
+
+    #[test]
+    fn a_filesystem_section_applies_its_mappings_to_the_guest_path() {
+        let section = FilesystemConfig {
+            default_root: Some(PathBuf::from("/tmp/rine_test")),
+            drives: [("D".to_owned(), PathBuf::from("/media/games"))]
+                .into_iter()
+                .collect(),
+            case_insensitive: false,
+        };
+
+        let translator = section.to_translator();
+        assert_eq!(
+            translator.translate_guest_path(r"D:\app.exe"),
+            PathBuf::from("/media/games/app.exe")
+        );
+    }
+
+    #[test]
+    fn a_filesystem_section_falls_back_to_its_default_root() {
+        let section = FilesystemConfig {
+            default_root: Some(PathBuf::from("/tmp/rine_test")),
+            ..FilesystemConfig::default()
+        };
+
+        let translator = section.to_translator();
+        assert_eq!(
+            translator.translate_guest_path(r"E:\app.exe"),
+            PathBuf::from("/tmp/rine_test/e/app.exe")
+        );
+    }
+
+    #[test]
+    fn a_filesystem_section_holds_a_non_ascii_host_path_end_to_end() {
+        // The wire contract's tolerance: a mapping whose host path carries
+        // non-ASCII bytes still answers the guest's create, write, and read.
+        let root = std::env::temp_dir().join("rine-non-ascii-drive");
+        let host = root.join("ünïcödé");
+        std::fs::create_dir_all(&host).unwrap();
+
+        let section = FilesystemConfig {
+            default_root: None,
+            drives: [("D".to_owned(), host.clone())].into_iter().collect(),
+            case_insensitive: false,
+        };
+
+        let guest_path = section
+            .to_translator()
+            .translate_guest_path(r"D:\probe.txt");
+        assert_eq!(guest_path, host.join("probe.txt"));
+        std::fs::write(&guest_path, "mapped drive").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&guest_path).unwrap(),
+            "mapped drive"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

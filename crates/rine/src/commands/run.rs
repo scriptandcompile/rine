@@ -452,6 +452,12 @@ pub fn run(exe_path: &Path, cli: &Cli) -> Result<std::convert::Infallible, RunEr
         Some(path) => path.to_path_buf(),
         None => mgr.config_path(exe_path),
     };
+    // Publish the file the run read, so the guest file layer maps a drive
+    // letter with the same `[filesystem.drives]` and `default_root` this
+    // launcher loaded (issue #51).
+    // SAFETY: no thread reads the environment again before PE entry; see
+    // `publish_config_file`.
+    unsafe { rine_types::filesystem::publish_config_file(&config_file) };
     info!(
         version = %app_config.windows_version,
         config = %config_file.display(),

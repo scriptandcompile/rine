@@ -67,6 +67,7 @@ repeated here.
 | per-app config file | The `config.toml` in an app's state directory that keys its state. A bare `--config` shows or creates it. |
 | named config file | The whole AppConfig that `--config <path>` reads for one run; the run consults no per-app config file, and its record names the file it read. |
 | hermetic run | A run whose config arrives as a named config file, so it reads and persists no state tree: no per-app config file, no registry JSON, no win.ini import. Its record refuses the app state directory fallback and demands an explicit `RINE_RUN_RECORD` destination. |
+| drive mapping | A `[filesystem.drives]` entry: the host directory one drive letter lands on. Mapped letters honor it, unmapped letters hang off the config's `default_root`, and a run with no filesystem section hangs every letter off the state tree's drive root. A launcher publishes the config file it read through `RINE_CONFIG_FILE`, so the guest file layer translates with the same mapping. |
 
 ## Windowing (user32)
 

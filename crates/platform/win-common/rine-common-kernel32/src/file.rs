@@ -623,43 +623,17 @@ pub fn translate_find_dir(dir_part: &str) -> std::path::PathBuf {
     translate_win_path(dir_part)
 }
 
-/// Translate a Windows path to a Linux path.
+/// Translate a guest path to the host path it names.
 ///
-/// If the path already looks like a Linux path (`/…`), it's returned as-is.
-/// Otherwise we apply a simple drive-letter mapping:
-///   `X:\rest` → `{state root}/drives/x/rest`, hanging off rine's state
-/// tree; the scratch root `RINE_STATE_DIR` names moves it (issue #49).
-/// Backslashes are converted to forward slashes.
-fn translate_win_path(win_path: &str) -> std::path::PathBuf {
-    // Already a Linux absolute path — pass through.
-    if win_path.starts_with('/') {
-        return std::path::PathBuf::from(win_path);
-    }
-
-    let normalized = win_path.replace('\\', "/");
-
-    // Strip \\?\ and \\.\ prefixes (now //?/ and //./).
-    let stripped = normalized
-        .strip_prefix("//?/")
-        .or_else(|| normalized.strip_prefix("//./"))
-        .unwrap_or(&normalized);
-
-    // Check for drive letter: X:/…
-    let bytes = stripped.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        let drive = (bytes[0] as char).to_ascii_lowercase();
-        let rest = &stripped[2..];
-        let rest = rest.strip_prefix('/').unwrap_or(rest);
-        let mut path = rine_types::config::drives_root();
-        path.push(drive.to_string());
-        if !rest.is_empty() {
-            path.push(rest);
-        }
-        return path;
-    }
-
-    // Relative or unrecognized — return as-is with normalized slashes.
-    std::path::PathBuf::from(stripped)
+/// The run's own drive mappings decide where a drive letter lands: the
+/// launcher publishes the config file the run read, and
+/// [`PathTranslator`](rine_types::filesystem::PathTranslator) maps that
+/// letter through its `[filesystem.drives]` entry, falling back to
+/// `default_root` and, without one, to rine's drive root under the state
+/// tree (issues #49 and #51). A host absolute path passes through, and a
+/// guest-relative path stays relative to the guest's own directory.
+pub(crate) fn translate_win_path(win_path: &str) -> std::path::PathBuf {
+    rine_types::filesystem::run_translator().translate_guest_path(win_path)
 }
 
 #[cfg(test)]
