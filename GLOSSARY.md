@@ -68,6 +68,8 @@ repeated here.
 | named config file | The whole AppConfig that `--config <path>` reads for one run; the run consults no per-app config file, and its record names the file it read. |
 | hermetic run | A run whose config arrives as a named config file, so it reads and persists no state tree: no per-app config file, no registry JSON, no win.ini import. Its record refuses the app state directory fallback and demands an explicit `RINE_RUN_RECORD` destination. |
 | drive mapping | A `[filesystem.drives]` entry: the host directory one drive letter lands on. Mapped letters honor it, unmapped letters hang off the config's `default_root`, and a run with no filesystem section hangs every letter off the state tree's drive root. A launcher publishes the config file it read through `RINE_CONFIG_FILE`, so the guest file layer translates with the same mapping. |
+| determinism section | The named config file's `[determinism]` section (issue #52): the fixed clock epoch the virtual clock starts at, and the seed that will one day drive every random value rine hands out. |
+| virtual clock | The one clock a kernel32 image's time exports answer from (issue #52): when the determinism section names a clock epoch, the clock starts at that epoch and steps forward one fixed stride per read, so two runs of one read sequence answer byte-identically. A run spelling no epoch answers from the host wall clock, the way the exports did before the clock landed. |
 
 ## Windowing (user32)
 

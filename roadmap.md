@@ -121,7 +121,9 @@ scratch-root override landed as #49;
 #51 moved the `PathTranslator` into `rine-types::filesystem` and published the
 run's config file through `RINE_CONFIG_FILE`, so `[filesystem.drives]`,
 `default_root` and non-ASCII host paths map a guest drive letter in the guest
-file layer; virtual clock + seeded RNG behind config;
+file layer; the `[determinism]` section — fixed clock epoch and seed knob —
+and the virtual clock behind it landed as #52, the kernel32 time exports
+answering from one clock instead of the host wall clock;
 per-run hang budget at the exec seam; port the `golden-harness` branch's
 canonical-env knobs (`RINE_CANONICAL_OS_BUILD` etc.) onto main.
 

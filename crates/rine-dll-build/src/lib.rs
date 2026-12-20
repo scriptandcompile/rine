@@ -256,6 +256,8 @@ const SEAM_VOCABULARY: &[&str] = &[
     "LCID",
     "LCTYPE",
     "LPSYSTEMTIME",
+    "LPFILETIME",
+    "LPLARGE_INTEGER",
 ];
 
 /// The `#[repr(C)]` structs from rine-types a plugin signature carries by

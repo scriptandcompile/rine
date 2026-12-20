@@ -4,6 +4,8 @@
 mod api_call;
 #[path = "integration/cli.rs"]
 mod cli;
+#[path = "integration/clock.rs"]
+mod clock;
 #[path = "integration/common.rs"]
 mod common;
 #[path = "integration/core.rs"]

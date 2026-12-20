@@ -283,6 +283,27 @@ pub fn published_filesystem_config() -> FilesystemConfig {
     }
 }
 
+/// Read the determinism section out of the config file the launcher
+/// published (issue #52). When that file cannot be read, this falls back to
+/// the default section: the run's time exports answer from the host wall
+/// clock, the way they did before the virtual clock landed.
+pub fn published_determinism_config() -> crate::config::DeterminismConfig {
+    match std::env::var_os(CONFIG_FILE_ENV) {
+        Some(path) => match crate::config::load_config_file(Path::new(&path)) {
+            Ok(config) => config.determinism,
+            Err(error) => {
+                tracing::warn!(
+                    config = %Path::new(&path).display(),
+                    error = %error,
+                    "the published config file supplies no clock epoch"
+                );
+                crate::config::DeterminismConfig::default()
+            }
+        },
+        None => crate::config::DeterminismConfig::default(),
+    }
+}
+
 /// The translator this process's guest file layer translates paths with,
 /// built once from the run's published config file.
 ///

@@ -49,8 +49,30 @@ pub struct AppConfig {
     /// Extra environment variables injected before PE entry.
     pub environment: HashMap<String, String>,
 
+    /// The virtual clock's fixed epoch and the seed knob.
+    pub determinism: DeterminismConfig,
+
     /// How rine's own runtime answers the guest run.
     pub runtime: RuntimeConfig,
+}
+
+// ---------------------------------------------------------------------------
+// Determinism config
+// ---------------------------------------------------------------------------
+
+/// Knobs that make one run answer the next byte-identically.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeterminismConfig {
+    /// The fixed clock epoch of the virtual clock, in Unix epoch seconds.
+    /// The kernel32 time exports start here and advance forward within a
+    /// run; unset, the clock starts at the host wall clock at run start.
+    pub epoch: Option<u64>,
+
+    /// The seed every random value rine hands out will drive from (issue
+    /// #52). Nothing consumes it yet: the virtual clock first makes a run
+    /// reproducible, and the random-value lane answers to the same knob.
+    pub seed: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -544,7 +566,46 @@ mod tests {
         assert_eq!(parsed.dialogs.theme, DialogTheme::Native);
         assert!(parsed.dll.search_order.is_empty());
         assert!(parsed.environment.is_empty());
+        assert_eq!(parsed.determinism.epoch, None);
+        assert_eq!(parsed.determinism.seed, None);
         assert_eq!(parsed.runtime.stub_disposition, StubDisposition::Terminate);
+    }
+
+    #[test]
+    fn the_determinism_section_parses_the_epoch_and_seed() {
+        // Issue #52: the clock epoch and the seed land in one section; a
+        // run spelling neither keeps today's host wall clock and no seed.
+        let cfg: AppConfig = toml::from_str("[determinism]\nepoch = 961_070_400\nseed = 7\n")
+            .expect("the section parses");
+        assert_eq!(cfg.determinism.epoch, Some(961_070_400));
+        assert_eq!(cfg.determinism.seed, Some(7));
+
+        let empty: AppConfig = toml::from_str("").expect("an empty config parses");
+        assert_eq!(empty.determinism.epoch, None);
+        assert_eq!(empty.determinism.seed, None);
+    }
+
+    #[test]
+    fn the_determinism_section_round_trips() {
+        let mut cfg = AppConfig::default();
+        cfg.determinism.epoch = Some(961_070_400);
+        cfg.determinism.seed = Some(7);
+        let written = toml::to_string_pretty(&cfg).expect("the section serializes");
+        let parsed: AppConfig = toml::from_str(&written).expect("the written section parses");
+        assert_eq!(parsed.determinism, cfg.determinism);
+    }
+
+    #[test]
+    fn an_unknown_determinism_value_fails_to_parse() {
+        for toml_text in [
+            "[determinism]\nepoch = \"yesterday\"\n",
+            "[determinism]\nepoch = 1\nseed = \"dice\"\n",
+        ] {
+            assert!(
+                toml::from_str::<AppConfig>(toml_text).is_err(),
+                "for {toml_text}"
+            );
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use rine_common_kernel32::date_time as common;
-use rine_types::date_time::{LPSYSTEMTIME, SYSTEMTIME};
+use rine_types::date_time::{LPFILETIME, LPLARGE_INTEGER, LPSYSTEMTIME, SYSTEMTIME};
+use rine_types::errors::BOOL;
 use rine_types::locale::LCID;
 use rine_types::strings::{LPCSTR, LPSTR};
 
@@ -18,6 +19,83 @@ pub unsafe extern "win64" fn GetLocalTime(lp_system_time: LPSYSTEMTIME) {
     unsafe {
         common::get_local_time(lp_system_time);
     }
+}
+
+/// Retrieves the current system date and time in UTC
+///
+/// # Arguments
+/// * `lp_system_time` - A pointer to a SYSTEMTIME structure to receive the current UTC date and time.
+///
+/// # Safety
+/// This function is unsafe because it dereferences a raw pointer.
+/// The caller must ensure that the pointer is valid and points to a properly initialized SYSTEMTIME structure.
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetSystemTime(lp_system_time: LPSYSTEMTIME) {
+    unsafe {
+        common::get_system_time(lp_system_time);
+    }
+}
+
+/// Retrieves the current system date and time as a FILETIME
+///
+/// # Arguments
+/// * `lp_file_time` - A pointer to a FILETIME structure to receive the current date and time.
+///
+/// # Safety
+/// This function is unsafe because it dereferences a raw pointer.
+/// The caller must ensure that the pointer is valid and points to a properly initialized FILETIME structure.
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetSystemTimeAsFileTime(lp_file_time: LPFILETIME) {
+    unsafe {
+        common::get_system_time_as_file_time(lp_file_time);
+    }
+}
+
+/// Retrieves the number of milliseconds that have elapsed since the system started
+///
+/// # Returns
+/// The elapsed milliseconds, truncated to 32 bits the way Win32's
+/// `GetTickCount` wraps.
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetTickCount() -> u32 {
+    common::get_tick_count()
+}
+
+/// Retrieves the number of milliseconds that have elapsed since the system started
+///
+/// # Returns
+/// The elapsed milliseconds as a 64-bit value.
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetTickCount64() -> u64 {
+    common::get_tick_count_64()
+}
+
+/// Retrieves the current value of the performance counter
+///
+/// # Arguments
+/// * `lp_performance_count` - A pointer to a LARGE_INTEGER that receives the current counter value.
+///
+/// # Safety
+/// This function is unsafe because it dereferences a raw pointer.
+/// The caller must ensure that the pointer is valid and points to a properly initialized LARGE_INTEGER.
+///
+/// # Returns
+/// `BOOL::TRUE` unless the pointer was null.
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn QueryPerformanceCounter(
+    lp_performance_count: LPLARGE_INTEGER,
+) -> BOOL {
+    unsafe { common::query_performance_counter(lp_performance_count) }
 }
 
 /// Formats a time as a string based on the specified locale and format string
