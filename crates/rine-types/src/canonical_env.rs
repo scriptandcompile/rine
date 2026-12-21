@@ -122,8 +122,7 @@ fn parse_os_build(value: &str) -> Result<String, CanonicalEnvironmentError> {
     // A build names as digits, with dots and dashes joining the parts of
     // an update build (`22631.2361`) or a preview ring (`25992.1001-canary`).
     // A word standing on its own pins no build, and a build starts with one.
-    let pinned = trimmed
-        .starts_with(|c: char| c.is_ascii_digit())
+    let pinned = trimmed.starts_with(|c: char| c.is_ascii_digit())
         && trimmed
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));

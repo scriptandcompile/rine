@@ -576,13 +576,11 @@ fn run(
     // launcher forwarded (or the per-app config it read), and an x86 guest
     // stopped on its budget leaves through the helper's failure exit, the
     // way the launcher propagates that code.
-    let hang_budget = rine_types::hang_budget::HangBudget::arm(
-        app_config.runtime.hang_budget_secs,
-        |secs| {
+    let hang_budget =
+        rine_types::hang_budget::HangBudget::arm(app_config.runtime.hang_budget_secs, |secs| {
             eprintln!("{}", rine_types::hang_budget::stop_diagnostic(secs));
             std::process::exit(rine_types::hang_budget::LAUNCHER_FAILURE_EXIT_CODE);
-        },
-    );
+        });
     let exit_code = rine_common_kernel32::process::run_with_unhandled_exception_filter(|| {
         entry::execute(&image, &parsed)
     })?;

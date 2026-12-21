@@ -671,13 +671,11 @@ pub fn run(exe_path: &Path, cli: &Cli) -> Result<std::convert::Infallible, RunEr
     // writes that stop to the record. An absent budget leaves the run
     // unbounded, today's behavior; the budget owns the run only until
     // entry returns.
-    let hang_budget = rine_types::hang_budget::HangBudget::arm(
-        app_config.runtime.hang_budget_secs,
-        |secs| {
+    let hang_budget =
+        rine_types::hang_budget::HangBudget::arm(app_config.runtime.hang_budget_secs, |secs| {
             eprintln!("{}", rine_types::hang_budget::stop_diagnostic(secs));
             std::process::exit(rine_types::hang_budget::LAUNCHER_FAILURE_EXIT_CODE);
-        },
-    );
+        });
     let exit_code = rine_common_kernel32::process::run_with_unhandled_exception_filter(|| {
         entry::execute(&image, &parsed)
     })?;
