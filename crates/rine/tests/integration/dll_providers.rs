@@ -325,11 +325,77 @@ fn an_override_entry_takes_its_slot_when_search_order_leaves_the_dll_unnamed() {
     );
 }
 
+// The issue #59 lane: the ordinal-keyed entry rides the same override the
+// named import lands on, through the import table's number and through
+// `GetProcAddress`' MAKEINTRESOURCE argument; the forward chain that names
+// an overridden export lands on that override too, at the real module.
+
+/// The guest marker for an ordinal import bound by the import table's
+/// number: kernel32 ordinal 61, the pair number the built-in declares for
+/// `GetCurrentProcessId`, overridden by the v2 provider's ordinal-keyed
+/// entry. The fixture def agrees on the number, the way issue #21 pinned.
+const ORD61_SLOT: &str = "ord61-slot";
+/// The guest marker for `GetProcAddress` answering MAKEINTRESOURCE(61) with
+/// the same override address.
+const GPA61_SLOT: &str = "gpa61-slot";
+/// The guest marker for the hand-built forwarder's `ForwardVersion`, a
+/// forward to the overridden `GetVersion`: the chain lands on the override,
+/// the real module behind the forwarded export wins the bind.
+const FORWARD_SLOT: &str = "forward-version-slot";
+/// The guest marker for the built-in `GetCurrentProcessId` import: the
+/// ordinal-keyed override never touches the name lane it shares its number
+/// with.
+const NAMED_PID: &str = "named-pid";
+
+/// The same markers with `passthru` where the built-in's own pair answers:
+/// an unconfigured run binds every one of these lanes to the built-ins.
+const BUILTIN_LANES: [&str; 4] = [
+    "ord61-passthru",
+    "gpa61-passthru",
+    "forward-version-passthru",
+    NAMED_PID,
+];
+
+#[test]
+fn an_ordinal_keyed_override_entry_answers_the_guests_ordinal_import() {
+    // The override-backed run binds the guest's ordinal import and
+    // MAKEINTRESOURCE lookup to the ordinal-keyed override entry, and the
+    // forward chain to the named override behind the forwarded export.
+    require_x86_helper();
+    let guest = fixture("override_provider");
+
+    let output = run_guest_with_override_config(&guest, false, true);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the ordinal-override-backed run must reach its guest, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for marker in [
+        ORD61_SLOT,
+        GPA61_SLOT,
+        FORWARD_SLOT,
+        NAMED_PID,
+        OVERRIDE_ANSWER,
+    ] {
+        assert!(
+            stdout.contains(marker),
+            "the override entries must answer the ordinal, MAKEINTRESOURCE and \
+             forwarded-export lanes (missing {marker}), got: {stdout}"
+        );
+    }
+    assert!(
+        !stdout.contains("passthru"),
+        "no ordinal lane may answer from the built-ins beside the provider, got: {stdout}"
+    );
+}
+
 #[test]
 fn the_override_guest_keeps_builtin_answers_without_the_provider_config() {
     // Unconfigured runs bind the same guest's imports to the built-in
-    // answers: the override lane exists only where a run configures the
-    // provider.
+    // answers: every override lane, named or keyed by number, exists only
+    // where a run configures the provider.
     require_x86_helper();
     let guest = fixture("override_provider");
 
@@ -348,5 +414,11 @@ fn the_override_guest_keeps_builtin_answers_without_the_provider_config() {
         stdout.contains("builtin-version"),
         "without the configured provider the guest keeps the built-in answer, got: {stdout}"
     );
+    for marker in BUILTIN_LANES {
+        assert!(
+            stdout.contains(marker),
+            "the built-ins keep the ordinal lanes without the configured provider (missing {marker}), got: {stdout}"
+        );
+    }
     assert!(stdout.contains(BUILTIN_SLOT_ANSWER));
 }

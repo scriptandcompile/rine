@@ -62,6 +62,28 @@ static HOST_PROCESS_EXIT_HOOK: std::sync::atomic::AtomicUsize =
 /// exit-code stage.
 const PROCESS_EXIT_HOOK_INSTALL: &[u8] = b"rine_install_host_process_exit_hook\0";
 
+/// The run's config-file DLL providers (issue #59): the launcher publishes
+/// them once, before it opens any provider library, and every provider
+/// loaded after that installs them into the plugin's own copy of that
+/// module, so a guest's runtime `GetProcAddress` and `LoadLibrary` answered
+/// from plugin code consult the same config-file providers — and their
+/// per-export override entries — the launcher's loader bound the import
+/// table from.
+pub fn set_host_dll_providers(config: &rine_types::config::DllConfig) {
+    let leaked =
+        Box::into_raw(Box::new(config.clone())) as *const rine_types::config::DllConfig as usize;
+    HOST_DLL_PROVIDER_CONFIG.store(leaked, std::sync::atomic::Ordering::Release);
+}
+
+/// The plugin export every loaded provider installs the run's config-file
+/// providers through — the name the install export itself declares, so a
+/// rename can't leave one side of the pair behind.
+const DLL_PROVIDER_CONFIG_INSTALL: &[u8] =
+    rine_types::dll_providers::RINE_HOST_DLL_PROVIDERS_EXPORT;
+
+static HOST_DLL_PROVIDER_CONFIG: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum DynamicProviderArch {
@@ -429,6 +451,10 @@ impl LoadedDynamicProviderLibrary {
         if exit_hook != 0 {
             unsafe { install_process_exit_hook(&library, exit_hook) };
         }
+        let dll_providers = HOST_DLL_PROVIDER_CONFIG.load(std::sync::atomic::Ordering::Acquire);
+        if dll_providers != 0 {
+            unsafe { install_dll_provider_config(&library, dll_providers) };
+        }
         Ok(Self {
             resolved,
             _library: library,
@@ -482,6 +508,33 @@ unsafe fn install_process_exit_hook(library: &Library, hook: usize) {
         }
         Err(_) => {
             tracing::debug!("exit: provider carries no process-exit-hook install symbol");
+        }
+    }
+}
+
+/// Hand a plugin copy of the runtime the run's config-file providers, so its
+/// DLL registry stacks them beside the built-ins it lazy-loads. A provider
+/// whose plugin copy predates this export simply answers from its own
+/// built-ins, which is all a copy that never saw the launcher's dll config
+/// can do.
+///
+/// # Safety
+///
+/// `config` must be the `DllConfig` pointer the host published, per the
+/// contract of `rine_types::dll_providers::rine_install_host_dll_providers`.
+unsafe fn install_dll_provider_config(library: &Library, config: usize) {
+    let installer: Result<Symbol<'_, unsafe extern "C" fn(_) -> i32>, _> =
+        unsafe { library.get(DLL_PROVIDER_CONFIG_INSTALL) };
+    match installer {
+        Ok(installer) => {
+            if unsafe { installer(config) } != 1 {
+                tracing::warn!(
+                    "dll: provider already had a host dll-provider config; its runtime lookups answer the last run's providers"
+                );
+            }
+        }
+        Err(_) => {
+            tracing::debug!("dll: provider carries no dll-provider config install symbol");
         }
     }
 }

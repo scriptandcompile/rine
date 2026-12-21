@@ -478,6 +478,17 @@ pub struct LoaderAbi {
 /// names then resolve to the plugin's own exports.
 static DLL_PLUGINS: LazyLock<DllRegistry> = LazyLock::new(|| {
     let mut registry = DllRegistry::new_lazy();
+    // The launcher installs the run's config-file providers into this image
+    // when it opens the plugin (issue #59). Providers the run's search order
+    // leaves unnamed stack under the built-ins beside them; the gated
+    // providers win the slots they name. A guest's runtime `GetProcAddress`
+    // and `LoadLibrary` now answer the same providers, and their per-export
+    // override entries, that the launcher's loader bound into the import
+    // table.
+    let dll_providers = rine_types::dll_providers::installed_dll_provider_config();
+    if let Some(config) = dll_providers {
+        registry.register_extending_config_providers(config);
+    }
     // One plugin image sits beside this crate today, and it is the kernel32
     // one; a second plugin would carry its own names through a sibling
     // registry like this one.
@@ -511,6 +522,9 @@ static DLL_PLUGINS: LazyLock<DllRegistry> = LazyLock::new(|| {
                 registry.register_dynamic_provider_library(&[dll_name], file);
             }
         }
+    }
+    if let Some(config) = dll_providers {
+        registry.register_stacking_config_providers(config);
     }
     registry
 });

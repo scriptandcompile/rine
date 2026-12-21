@@ -169,13 +169,14 @@ build_arch() {
         extra_obj=""
         extra_archive=""
 
-        # The ordinal import fixture links the import library built above,
-        # whose import lookup table entry is keyed by number (issue #21).
-        # The archive goes in by path, never `-l` beside a `-L`: the bin dir
-        # also holds the fixture kernel32.dll (issue #17), which MinGW's
-        # implicit `-lkernel32` would rather resolve than the system import
-        # library the rest of the fixture's kernel32 imports come from.
-        if [[ "$name" == "ordinal_imports" ]]; then
+        # The ordinal import fixtures link the import library built above,
+        # whose import lookup table entry is keyed by number (issue #21, and
+        # the override guest's ordinal lane for issue #59). The archive goes
+        # in by path, never `-l` beside a `-L`: the bin dir also holds the
+        # fixture kernel32.dll (issue #17), which MinGW's implicit
+        # `-lkernel32` would rather resolve than the system import library
+        # the rest of the fixture's kernel32 imports come from.
+        if [[ "$name" == "ordinal_imports" || "$name" == "override_provider" ]]; then
             extra_archive="$out_dir/libkernel32_ordinals.dll.a"
         fi
 

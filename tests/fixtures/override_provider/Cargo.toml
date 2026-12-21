@@ -3,7 +3,7 @@ name = "fixture-override-provider"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "test-only ABI v2 provider whose override entry answers one named kernel32.dll import (issue #58)"
+description = "test-only ABI v2 provider whose override entries answer one named and one ordinal-keyed kernel32.dll export (issues #58, #59)"
 
 [lib]
 crate-type = ["cdylib"]

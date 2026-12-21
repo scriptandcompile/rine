@@ -1,6 +1,8 @@
-//! The fixture ABI v2 provider library: one `role: Override` entry replaces
-//! `kernel32.dll`'s `GetVersion` ahead of the built-in answer, while every
-//! other kernel32 export keeps coming from the built-ins (issue #58).
+//! The fixture ABI v2 provider library: `role: Override` entries replace
+//! `kernel32.dll`'s `GetVersion` — by name — and ordinal 61, the number the
+//! built-in pair declares beside `GetCurrentProcessId` — by number — ahead
+//! of the built-in answers, while every other kernel32 export keeps coming
+//! from the built-ins (issues #58, #59).
 //!
 //! Unlike the v1 fixture provider, this library spells its entrypoint by
 //! hand: the role and original-slot fields have no `DllPlugin` vocabulary to
@@ -22,14 +24,31 @@ use rine_dlls::{
 /// names the same digits.
 pub const OVERRIDE_VERSION: u32 = 0x2132_2221;
 
+/// The sentinel pid the ordinal-keyed override answers kernel32 ordinal 61
+/// with (issue #59): the number the built-in plugin declares beside
+/// `GetCurrentProcessId` with `#[rine_dlls::ordinal(61)]`, and the same
+/// number the ordinal import library's `@61 NONAME` def carries (issue #21)
+/// — the comments in each name the others. No built-in answers this pid.
+pub const OVERRIDE_PID: u32 = 0x1234_5678;
+
 #[cfg(target_arch = "x86_64")]
 unsafe extern "win64" fn override_get_version() -> u32 {
     OVERRIDE_VERSION
 }
 
+#[cfg(target_arch = "x86_64")]
+unsafe extern "win64" fn override_get_current_process_id() -> u32 {
+    OVERRIDE_PID
+}
+
 #[cfg(not(target_arch = "x86_64"))]
 unsafe extern "stdcall" fn override_get_version() -> u32 {
     OVERRIDE_VERSION
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe extern "stdcall" fn override_get_current_process_id() -> u32 {
+    OVERRIDE_PID
 }
 
 /// A pointer to a process-lifetime C string literal, shared by one read-only
@@ -43,18 +62,34 @@ unsafe impl Sync for NamePtr {}
 
 static DLL_NAMES: [NamePtr; 1] = [NamePtr(c"kernel32.dll".as_ptr())];
 
-static EXPORTS: [DynamicProviderExportV2; 1] = [DynamicProviderExportV2 {
-    dll_name: c"kernel32.dll".as_ptr(),
-    export_name: c"GetVersion".as_ptr(),
-    ordinal: 0,
-    kind: DynamicProviderExportKind::NamedFunction,
-    status: DynamicProviderExportStatus::Implemented,
-    target: override_get_version as *const (),
-    role: DynamicProviderExportRole::Override,
-    // The call-through lane (issue #60) writes the original slot; an
-    // override has nothing to tail-call.
-    original_slot: std::ptr::null_mut(),
-}];
+static EXPORTS: [DynamicProviderExportV2; 2] = [
+    DynamicProviderExportV2 {
+        dll_name: c"kernel32.dll".as_ptr(),
+        export_name: c"GetVersion".as_ptr(),
+        ordinal: 0,
+        kind: DynamicProviderExportKind::NamedFunction,
+        status: DynamicProviderExportStatus::Implemented,
+        target: override_get_version as *const (),
+        role: DynamicProviderExportRole::Override,
+        // The call-through lane (issue #60) writes the original slot; an
+        // override has nothing to tail-call.
+        original_slot: std::ptr::null_mut(),
+    },
+    // The ordinal-keyed entry (issue #59): keyed by the number beside
+    // `GetCurrentProcessId`, it answers the guest that binds that export by
+    // import-table number or `GetProcAddress`' MAKEINTRESOURCE argument,
+    // while the name lane beside it keeps its supplier.
+    DynamicProviderExportV2 {
+        dll_name: c"kernel32.dll".as_ptr(),
+        export_name: std::ptr::null(),
+        ordinal: 61,
+        kind: DynamicProviderExportKind::OrdinalFunction,
+        status: DynamicProviderExportStatus::Implemented,
+        target: override_get_current_process_id as *const (),
+        role: DynamicProviderExportRole::Override,
+        original_slot: std::ptr::null_mut(),
+    },
+];
 
 /// The v2 entrypoint, spelling the descriptor this library's statics carry.
 #[unsafe(no_mangle)]

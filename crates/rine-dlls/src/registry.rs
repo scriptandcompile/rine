@@ -1527,6 +1527,167 @@ mod tests {
         assert_eq!(BASE_SPIED_CALLED.load(Ordering::SeqCst), 1);
     }
 
+    // The ordinal lane issue #59 pins at the registry seam: an export's
+    // name-and-number pair answers as one override, one override entry per
+    // lane. The named entry never answers the number lane, and the
+    // ordinal-keyed entry never names the export.
+    static OVR_PAIR_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static BASE_PAIR_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static OVR_NAMED_ONLY_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static BASE_NAMED_ONLY_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static OVR_ORDINAL_ONLY_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static BASE_ORD_ONLY_CALLED: AtomicUsize = AtomicUsize::new(0);
+
+    counting_slot!(ovr_pair_slot, OVR_PAIR_CALLED);
+    counting_slot!(base_pair_slot, BASE_PAIR_CALLED);
+    counting_slot!(ovr_named_only_slot, OVR_NAMED_ONLY_CALLED);
+    counting_slot!(base_named_only_slot, BASE_NAMED_ONLY_CALLED);
+    counting_slot!(ovr_ordinal_only_slot, OVR_ORDINAL_ONLY_CALLED);
+    counting_slot!(base_ord_only_slot, BASE_ORD_ONLY_CALLED);
+
+    struct OrdinalPairBasePlugin;
+
+    impl DllPlugin for OrdinalPairBasePlugin {
+        fn dll_names(&self) -> &[&str] {
+            &["ordkey.dll"]
+        }
+
+        fn exports(&self) -> Vec<Export> {
+            vec![
+                Export::Func("Paired", base_pair_slot),
+                Export::Ordinal(61, base_pair_slot),
+                Export::Func("NamedOnly", base_named_only_slot),
+                Export::Ordinal(62, base_named_only_slot),
+                Export::Func("OrdinalOnly", base_ord_only_slot),
+                Export::Ordinal(63, base_ord_only_slot),
+            ]
+        }
+    }
+
+    #[test]
+    fn an_ordinal_keyed_override_entry_answers_the_number_lane_of_its_export() {
+        let mut reg = DllRegistry::new_lazy();
+        reg.register_plugin_factory(|| Box::new(OrdinalPairBasePlugin));
+        // Resolve once before the provider arrives, so the DLL already knows
+        // its own exports when the override tables join them.
+        let warm = reg.resolve_by_name("ordkey.dll", "Paired").as_ptr();
+        unsafe { warm() };
+
+        let provider = ResolvedDynamicProvider {
+            provider_name: "ordinal-override-fixture".to_owned(),
+            dll_names: vec!["ordkey.dll".to_owned()],
+            exports: vec![
+                // The pair: one entry spells the export's name, one its
+                // ordinal number beside the name the built-in declares, and
+                // both entries ride the same override function.
+                ResolvedDynamicExport {
+                    dll_name: "ordkey.dll".to_owned(),
+                    export_name: Some("Paired".to_owned()),
+                    ordinal: 0,
+                    kind: DynamicProviderExportKind::NamedFunction,
+                    status: DynamicProviderExportStatus::Implemented,
+                    target: ovr_pair_slot as *const (),
+                    role: DynamicProviderExportRole::Override,
+                    original_slot: std::ptr::null_mut(),
+                },
+                ResolvedDynamicExport {
+                    dll_name: "ordkey.dll".to_owned(),
+                    export_name: None,
+                    ordinal: 61,
+                    kind: DynamicProviderExportKind::OrdinalFunction,
+                    status: DynamicProviderExportStatus::Implemented,
+                    target: ovr_pair_slot as *const (),
+                    role: DynamicProviderExportRole::Override,
+                    original_slot: std::ptr::null_mut(),
+                },
+                // One entry per lone lane: each entry overrides only the
+                // lane it's keyed on.
+                ResolvedDynamicExport {
+                    dll_name: "ordkey.dll".to_owned(),
+                    export_name: Some("NamedOnly".to_owned()),
+                    ordinal: 0,
+                    kind: DynamicProviderExportKind::NamedFunction,
+                    status: DynamicProviderExportStatus::Implemented,
+                    target: ovr_named_only_slot as *const (),
+                    role: DynamicProviderExportRole::Override,
+                    original_slot: std::ptr::null_mut(),
+                },
+                ResolvedDynamicExport {
+                    dll_name: "ordkey.dll".to_owned(),
+                    export_name: None,
+                    ordinal: 63,
+                    kind: DynamicProviderExportKind::OrdinalFunction,
+                    status: DynamicProviderExportStatus::Implemented,
+                    target: ovr_ordinal_only_slot as *const (),
+                    role: DynamicProviderExportRole::Override,
+                    original_slot: std::ptr::null_mut(),
+                },
+            ],
+        };
+        reg.insert_dynamic_provider(&provider);
+
+        OVR_PAIR_CALLED.store(0, Ordering::SeqCst);
+        BASE_PAIR_CALLED.store(0, Ordering::SeqCst);
+        OVR_NAMED_ONLY_CALLED.store(0, Ordering::SeqCst);
+        BASE_NAMED_ONLY_CALLED.store(0, Ordering::SeqCst);
+        OVR_ORDINAL_ONLY_CALLED.store(0, Ordering::SeqCst);
+        BASE_ORD_ONLY_CALLED.store(0, Ordering::SeqCst);
+
+        // The pair answers in both lanes: however the guest binds the
+        // export, it lands on the one override both entries share.
+        let slot = reg.resolve_by_name("ordkey.dll", "Paired").as_ptr();
+        unsafe { slot() };
+        assert_eq!(
+            OVR_PAIR_CALLED.load(Ordering::SeqCst),
+            1,
+            "the named entry answers the name lane"
+        );
+        let slot = reg.resolve_by_ordinal("ordkey.dll", 61).as_ptr();
+        unsafe { slot() };
+        assert_eq!(
+            OVR_PAIR_CALLED.load(Ordering::SeqCst),
+            2,
+            "the ordinal-keyed entry answers the number lane of the same export"
+        );
+        assert_eq!(
+            BASE_PAIR_CALLED.load(Ordering::SeqCst),
+            0,
+            "the DLL's own pair lost both lanes"
+        );
+
+        // A lone entry answers only the lane it's keyed on: the export's
+        // other spelling stays with the DLL's own supplier.
+        let slot = reg.resolve_by_name("ordkey.dll", "NamedOnly").as_ptr();
+        unsafe { slot() };
+        assert_eq!(
+            OVR_NAMED_ONLY_CALLED.load(Ordering::SeqCst),
+            1,
+            "the named override entry answers the name lane"
+        );
+        let slot = reg.resolve_by_ordinal("ordkey.dll", 62).as_ptr();
+        unsafe { slot() };
+        assert_eq!(
+            BASE_NAMED_ONLY_CALLED.load(Ordering::SeqCst),
+            1,
+            "a named override entry never answers the number lane"
+        );
+
+        let slot = reg.resolve_by_ordinal("ordkey.dll", 63).as_ptr();
+        unsafe { slot() };
+        assert_eq!(
+            OVR_ORDINAL_ONLY_CALLED.load(Ordering::SeqCst),
+            1,
+            "the ordinal-keyed entry answers its number lane ahead of the DLL"
+        );
+        let slot = reg.resolve_by_name("ordkey.dll", "OrdinalOnly").as_ptr();
+        unsafe { slot() };
+        assert_eq!(
+            BASE_ORD_ONLY_CALLED.load(Ordering::SeqCst),
+            1,
+            "an ordinal-keyed entry never names the export"
+        );
+    }
+
     #[test]
     fn search_order_gates_the_config_provider_dlls_that_stack_ahead_of_the_builtins() {
         // The config file's `search_order` names the provider-backed DLLs

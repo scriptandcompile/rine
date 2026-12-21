@@ -497,6 +497,13 @@ fn run(
         &config_file,
     );
 
+    // Publish the run's config-file providers before any provider library
+    // opens. Every provider `.so` opened afterwards installs them into its
+    // own copy of the runtime, so the plugin's DLL registry answers a
+    // guest's runtime `GetProcAddress` and `LoadLibrary` from the same
+    // providers, and their per-export override entries, that the launcher's
+    // loader bound into the import table (issue #59).
+    rine_dlls::dynamic_provider::set_host_dll_providers(&app_config.dll);
     // Config-file providers for DLLs the built-ins may still supply register
     // first, so the built-ins win slots both carry; the `search_order`-named
     // providers register last and win every slot (issue #57).

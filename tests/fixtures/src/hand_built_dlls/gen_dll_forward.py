@@ -44,6 +44,9 @@ EXPORTS = [
     ("ForwardKernel", "kernel32!GetCurrentProcessId"),
     ("ForwardBroken", "no_such_dll!Missing"),
     ("ForwardLoop", "dll_forward!ForwardLoop"),
+    # The issue #59 override lane forwards into an export a dynamic provider
+    # overrides: the chain lands on the override at the real module.
+    ("ForwardVersion", "kernel32!GetVersion"),
 ]
 
 DLL_NAME = "dll_forward.dll"

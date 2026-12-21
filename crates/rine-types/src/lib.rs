@@ -22,4 +22,6 @@ pub mod canonical_env;
 #[cfg(feature = "config")]
 pub mod config;
 #[cfg(feature = "config")]
+pub mod dll_providers;
+#[cfg(feature = "config")]
 pub mod filesystem;
