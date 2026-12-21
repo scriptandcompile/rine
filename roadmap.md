@@ -134,7 +134,7 @@ harness stays on that branch for its own track.
 
 ### R6 — Provider ABI as hook/mock framework
 
-Picked up as #56. Extend the dynamic-provider ABI (`dynamic_provider.rs`) with **per-export
+Picked up as #56, sliced into its sub-issues #57–#63 in dependency order. Extend the dynamic-provider ABI (`dynamic_provider.rs`) with **per-export
 override** and a typed **call-through spy** (wrap one export, keep the
 DLL's rest); wire `DllConfig { search_order, force_stub }` (`config.rs:181`,
 parsed but never read) so a DLL can be forced to stub mode from config;
