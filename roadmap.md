@@ -39,7 +39,7 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
-| R5 | **Hermetic runs + determinism knobs** — no `$HOME` writes, virtual clock, seeded RNG | `rine-types`, `rine-config`, `rine-common-*` (time/env) | R1 | design landed as #48; hermetic config, drive mapping, the clock, the hang budget and the canonical-env knobs landed as #49–#54; the seeded RNG lane and the golden-harness theme split remain |
+| R5 | **Hermetic runs + determinism knobs** — no `$HOME` writes, virtual clock, seeded RNG | `rine-types`, `rine-config`, `rine-common-*` (time/env) | R1 | design landed as #48; hermetic config, drive mapping, the clock, the hang budget and the canonical-env knobs landed as #49–#54; the seeded RNG lane landed its owner as #55 and the golden-harness theme split remains |
 | R6 | **Provider ABI as hook/mock framework** — per-export overrides and call-through spies | `rine-dlls`, `rine-runtime-core`, `rine-types` | R2 | ABI v2 sketch: override + call-through descriptors |
 | R7 | **Embedding API** — a typed session builder for driving rine from Rust | `rine` (lib target) | R4, R5 | API sketch mirroring `run.rs:347-546` as a struct |
 | R8 | **State snapshots + queries** — handles, regions and registries become answers on the dev socket | `rine-runtime-core`, `rine-types`, `rine-channel` | R4 | define the query schema; region-map dump first |
