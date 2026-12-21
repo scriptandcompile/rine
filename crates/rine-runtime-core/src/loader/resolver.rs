@@ -5,12 +5,13 @@ use std::ptr;
 
 use goblin::pe::PE;
 use goblin::pe::import::SyntheticImportLookupTableEntry;
+use nix::sys::mman;
 use rine_dlls::{DllRegistry, LookupResult};
 use rine_types::memory::{RelativeVirtualAddress, VirtualAddress};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
-use super::memory::LoadedImage;
+use super::memory::{self, LoadedImage};
 use crate::pe::delay_imports::{self, DelayThunk};
 use crate::pe::parser::PeFormat;
 
@@ -440,4 +441,97 @@ fn iat_entry_size(pe_format: PeFormat) -> u32 {
         PeFormat::Pe32 => 4,
         PeFormat::Pe32Plus => 8,
     }
+}
+
+/// One IAT page range the re-patch pass touches: its pages get writable
+/// while the pass rewrites the slots, and land back at the section-record
+/// protection `restore_prot` names when the pass is done.
+struct IatRegion {
+    aligned_start: usize,
+    size: usize,
+    restore_prot: mman::ProtFlags,
+}
+
+/// Rerun the ordinary-import resolution pass over an image whose imports
+/// already bound, with a lookup that may answer what a provider registered
+/// after the bind (issue #62).
+///
+/// The pass counts the same way the load-time pass does: every import slot
+/// the fresh lookup answers overwrites the answer sitting there, so the
+/// guest's next call through that slot reaches the late provider. The pass
+/// makes the IAT's page range writable, then restores the protection the
+/// section records name — the same mapping `LoadedImage::protect` applies.
+/// An image still mid-bind has writable memory and no section protections
+/// yet; the pass leaves it exactly as the records name, and the load's own
+/// `protect` call applies those permissions afterwards.
+///
+/// Delay-import slots keep their load-time answers: this pass reruns the
+/// ordinary imports alone, per the #56 design of record.
+pub fn repatch_bound_image_imports(
+    image: &LoadedImage,
+    pe: &PE,
+    pe_format: PeFormat,
+    lookup: &mut dyn FnMut(&str, ImportedFunction<'_>) -> LookupResult,
+) -> Result<ResolutionReport, ResolverError> {
+    let import_data = pe.import_data.as_ref().ok_or(ResolverError::NoImportData)?;
+    let entry_size = iat_entry_size(pe_format) as usize;
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let base = image.base();
+
+    // One record per import directory entry: every IAT range the pass is
+    // about to rewrite, keyed to the protection record of the section
+    // covering it. Where two sections share a page the same record wins
+    // that `set_section_protections` already takes.
+    let mut regions: Vec<IatRegion> = Vec::new();
+    for entry in &import_data.import_data {
+        let Some(table) = &entry.import_lookup_table else {
+            continue;
+        };
+        let iat_rva = entry.import_directory_entry.import_address_table_rva;
+        let restore_prot = memory::section_prot_for_rva(pe, iat_rva as usize, image.size());
+        let iat_start = base.offset(RelativeVirtualAddress::new(iat_rva));
+        let range_start = iat_start.align_down(page_size);
+        let range_end = iat_start.add(table.len() * entry_size).align_up(page_size);
+        let size = range_end.as_usize() - range_start.as_usize();
+        // SAFETY: the pages named by the aligned range fall inside the
+        // mapped image; the bounds check below the pass reports their
+        // slots to, and mprotect faults a range outside the mapping.
+        unsafe {
+            mman::mprotect(
+                std::ptr::NonNull::new(range_start.as_mut_ptr() as *mut libc::c_void).unwrap(),
+                size,
+                mman::ProtFlags::PROT_READ | mman::ProtFlags::PROT_WRITE,
+            )?;
+        }
+        regions.push(IatRegion {
+            aligned_start: range_start.as_usize(),
+            size,
+            restore_prot,
+        });
+    }
+
+    let result = resolve_imports_with_lookup(image, pe, pe_format, lookup);
+
+    // Every page the pass touched goes back to the protection its section
+    // record names, even when the pass itself gave up halfway (issue #62).
+    for region in &regions {
+        // SAFETY: same mapped-range pages the write pass touched; the
+        // restore returns them to the section record's protection.
+        let restored = unsafe {
+            mman::mprotect(
+                std::ptr::NonNull::new(region.aligned_start as *mut libc::c_void).unwrap(),
+                region.size,
+                region.restore_prot,
+            )
+        };
+        if let Err(e) = restored {
+            warn!(
+                address = format_args!("{:#x}", region.aligned_start),
+                error = %e,
+                "failed to restore IAT page protection after re-patch"
+            );
+        }
+    }
+
+    result
 }

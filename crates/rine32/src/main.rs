@@ -545,6 +545,10 @@ fn run(
     // address only when the launcher's base and this size both bound it
     // (issue #18).
     unsafe { std::env::set_var("RINE_MAIN_IMAGE_SIZE", image.size().to_string()) };
+    // ... and the file it came from. A re-patch pass reads the import
+    // directory and section records from that file, because the mapped
+    // copy's import lookup table disappears once its slots bind (issue #62).
+    unsafe { std::env::set_var("RINE_MAIN_IMAGE_PATH", resolved.to_string_lossy().as_ref()) };
     dev_emit!(dev_bridge, pe_loaded_event(&resolved, &parsed, &image));
 
     let report = match resolver::resolve_imports(&image, &parsed.pe, parsed.format, &registry) {

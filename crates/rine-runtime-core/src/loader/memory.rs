@@ -45,6 +45,9 @@ pub struct LoadedImage {
     /// The delta between the actual load address and the PE's preferred image base.
     /// Used for applying relocations.
     relocation_delta: i64,
+    /// False when this handle names a mapping somebody else owns: a reader
+    /// through such a handle never unmaps the image it reads.
+    mapping_owned: bool,
 }
 
 // SAFETY: The mapped memory is owned exclusively by this struct.
@@ -160,7 +163,26 @@ impl LoadedImage {
             base: actual_base,
             size: image_size,
             relocation_delta,
+            mapping_owned: true,
         })
+    }
+
+    /// Wrap a mapping this handle never owns. The module table's record, or
+    /// the launcher's own mapping, keeps the image mapped; this handle only
+    /// reads through it. The re-patch pass takes an image already mapped
+    /// under the same guest-visible base and size (issue #62), and dropping
+    /// this handle leaves the mapping where it is.
+    ///
+    /// # Safety
+    /// `base` and `size` must name a mapped, readable PE image that stays
+    /// mapped for as long as the returned handle lives.
+    pub unsafe fn borrowed_mapping(base: usize, size: usize) -> Self {
+        LoadedImage {
+            base: BaseAddress::new(base),
+            size,
+            relocation_delta: 0,
+            mapping_owned: false,
+        }
     }
 
     /// Set the final memory protections on each PE section.
@@ -174,7 +196,7 @@ impl LoadedImage {
 
 impl Drop for LoadedImage {
     fn drop(&mut self) {
-        if !self.base.is_null() {
+        if self.mapping_owned && !self.base.is_null() {
             unsafe {
                 let _ = mman::munmap(
                     NonNull::new(self.base.as_mut_ptr() as *mut libc::c_void).unwrap(),
@@ -458,6 +480,36 @@ fn apply_relocation_pe32(
             rva.as_usize() as u64,
         )),
     }
+}
+
+/// The protection `set_section_protections` leaves on the page holding
+/// `rva`: the same walk over the section records, taking the last record
+/// that covers `rva` because that is the record the protections settle on
+/// when a page sits at a section boundary. The re-patch pass restores an
+/// IAT page to exactly this after rewriting it (issue #62). An `rva` no
+/// section covers comes back readable, never writable.
+pub(crate) fn section_prot_for_rva(pe: &PE, rva: usize, image_size: usize) -> mman::ProtFlags {
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
+    let floor_to_page = |addr: usize| addr / page_size * page_size;
+    let rva_page = floor_to_page(rva);
+    pe.sections
+        .iter()
+        .rev()
+        .find(|section| {
+            let virtual_size = section.virtual_size as usize;
+            let start = section.virtual_address as usize;
+            let end = start + virtual_size;
+            if virtual_size == 0 || end > image_size {
+                return false;
+            }
+            // The page range `set_section_protections` mprotects for this
+            // section, matched page-for-page like it does.
+            let start_page = floor_to_page(start);
+            let end_page = floor_to_page(end + page_size - 1);
+            start_page <= rva_page && rva_page < end_page
+        })
+        .map(|section| section_characteristics_to_prot(section.characteristics))
+        .unwrap_or(mman::ProtFlags::PROT_READ)
 }
 
 /// Translate PE section characteristics to mmap protection flags.

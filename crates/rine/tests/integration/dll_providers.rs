@@ -566,3 +566,161 @@ fn the_spy_lane_absent_keeps_the_guest_on_the_builtin_version() {
         );
     }
 }
+
+// The issue #62 lane: a provider the launcher never opened — one the run's
+// plugin directory carries under a name the launcher's provider specs do not
+// read — registers on a runtime lookup the guest triggers, after the exe and
+// a module DLL already bound their imports. The re-patch pass rewrites the
+// slots of both bound images.
+
+/// The guest's line while its imported `GetVersion` answers the launcher's
+/// own answers: the flip the late provider causes has not run.
+const BEFORE_FLIP: &str = "version-slot bound";
+/// The same slot answering the override entry the late provider registered
+/// mid-run.
+const AFTER_FLIP: &str = "version-slot late";
+/// The mapped module DLL's line before any late provider registers: the
+/// loader bound that image's own slot its answer.
+const MODULE_BOUND: &str = "module-version bound";
+/// The module's line once the re-patch pass rewrote its slot: an image
+/// already mapped when the provider registered answers that provider.
+const MODULE_LATE: &str = "module-version late";
+
+/// The four guest lines in the order the run prints them: both bound
+/// answers first, then the late provider owning both images' slots.
+const GUEST_SEQUENCE: [&str; 4] = [BEFORE_FLIP, MODULE_BOUND, AFTER_FLIP, MODULE_LATE];
+
+/// Stages this arch's plugin directory: every runtime plugin `.so` the
+/// launcher's specs open, and, with `stage_the_late_provider`, the fixture
+/// override provider under a plugin name no spec reads. The kernel32
+/// plugin's sibling scan registers that one when its DLL registry first
+/// answers a runtime lookup — a bind the launcher's load-time pass never
+/// sees (issue #62). Without it the run has the same plugin directory, and
+/// nothing to register late.
+fn stage_plugin_dir(stage_the_late_provider: bool) -> PathBuf {
+    let (prefix, runtime_dir) = if fixture_arch() == "x86" {
+        (
+            "librine32_",
+            workspace_root().join("target/i686-unknown-linux-gnu/debug"),
+        )
+    } else {
+        ("librine64_", workspace_root().join("target/debug"))
+    };
+
+    let dir = unique_temp_dir("late-provider-plugins");
+    let mut staged = 0;
+    for entry in fs::read_dir(&runtime_dir)
+        .unwrap_or_else(|e| panic!("read plugin dir {}: {e}", runtime_dir.display()))
+    {
+        let file = entry.expect("a plugin dir entry").path();
+        let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(prefix) || !name.ends_with(".so") {
+            continue;
+        }
+        fs::copy(&file, dir.join(name)).expect("staging a runtime plugin");
+        staged += 1;
+    }
+    assert!(
+        staged > 0,
+        "no runtime plugin libraries to stage from {}",
+        runtime_dir.display()
+    );
+
+    if stage_the_late_provider {
+        let late = override_provider_library();
+        // The name the plugin's sibling scan registers under: the stem
+        // names the DLL the provider library answers, and the guest loads
+        // that name to open the provider.
+        fs::copy(&late, dir.join(format!("{prefix}late_provider.so")))
+            .expect("staging the late provider");
+    }
+    dir
+}
+
+#[test]
+fn a_provider_registered_after_the_bind_repatches_the_bound_import_table() {
+    // Two images bound before the provider registered answer the override
+    // after the re-patch pass: the exe the launcher resolved, and a module
+    // DLL an earlier `LoadLibrary` mapped (issue #62).
+    require_x86_helper();
+    let guest = fixture("iat_repatch");
+
+    let plugins = stage_plugin_dir(true);
+    let plugin_dir = plugins.to_str().expect("a temp path that is plain UTF-8");
+    let home = unique_temp_dir("repatch-home");
+    let scratch = unique_temp_dir("repatch-scratch");
+    let record = unique_temp_dir("repatch-record").join("run.json");
+    let mut envs = hermetic_envs(&home, &scratch, &record).to_vec();
+    envs.push(("RINE_PLUGIN_DIR", plugin_dir));
+
+    let output = run_rine_with_env(&guest, &[], &envs);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the late-provider run must reach its guest, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !stdout.contains("late-provider-not-staged")
+            && !stdout.contains("module-load-failed")
+            && !stdout.contains("module-export-missing"),
+        "the provider load and the module load must both reach their exports, got: {stdout}"
+    );
+    let mut position = 0;
+    for line in GUEST_SEQUENCE {
+        let found = stdout[position..]
+            .find(line)
+            .unwrap_or_else(|| panic!("the guest's own output must name {line}, got: {stdout}"));
+        position += found + line.len();
+    }
+}
+
+#[test]
+fn the_same_guest_keeps_its_bound_answers_without_a_late_provider() {
+    // The same plugin directory, staged without the provider no spec reads:
+    // the guest's first slot keeps the launcher's answer, the module load
+    // registers nothing beside it, and the re-patch pass leaves every slot
+    // the launch-time pass bound.
+    require_x86_helper();
+    let guest = fixture("iat_repatch");
+
+    let plugins = stage_plugin_dir(false);
+    let plugin_dir = plugins.to_str().expect("a temp path that is plain UTF-8");
+    let home = unique_temp_dir("repatch-baseline-home");
+    let scratch = unique_temp_dir("repatch-baseline-scratch");
+    let record = unique_temp_dir("repatch-baseline-record").join("run.json");
+    let mut envs = hermetic_envs(&home, &scratch, &record).to_vec();
+    envs.push(("RINE_PLUGIN_DIR", plugin_dir));
+
+    let output = run_rine_with_env(&guest, &[], &envs);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the providerless run must reach its guest, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !stdout.contains(AFTER_FLIP) && !stdout.contains(MODULE_LATE),
+        "no provider registered after the bind, so no bound slot flips: {stdout}"
+    );
+    // The guest still reached its module and read both slots twice: every
+    // answer the loader's own bind handed the images is still there.
+    const PROVIDERLESS_SEQUENCE: [&str; 5] = [
+        BEFORE_FLIP,
+        MODULE_BOUND,
+        "late-provider-not-staged",
+        BEFORE_FLIP,
+        MODULE_BOUND,
+    ];
+    let mut position = 0;
+    for line in PROVIDERLESS_SEQUENCE {
+        let found = stdout[position..]
+            .find(line)
+            .unwrap_or_else(|| panic!("the guest's own output must name {line}, got: {stdout}"));
+        position += found + line.len();
+    }
+}

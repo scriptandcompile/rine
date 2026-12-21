@@ -565,6 +565,10 @@ pub fn run(exe_path: &Path, cli: &Cli) -> Result<std::convert::Infallible, RunEr
     // address only when the launcher's base and this size both bound it
     // (issue #18).
     unsafe { std::env::set_var("RINE_MAIN_IMAGE_SIZE", image.size().to_string()) };
+    // ... and the file it came from. A re-patch pass reads the import
+    // directory and section records from that file, because the mapped
+    // copy's import lookup table disappears once its slots bind (issue #62).
+    unsafe { std::env::set_var("RINE_MAIN_IMAGE_PATH", exe_path.to_string_lossy().as_ref()) };
     info!(
         base = format_args!("{}", image.base()),
         size = format_args!("{:#x}", image.size()),

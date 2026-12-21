@@ -21,7 +21,7 @@ use rine_types::handles::{
 use rine_types::os::{ProcessInformation, StartupInfoA, StartupInfoW};
 use rine_types::threading::{ProcessWaitable, STILL_ACTIVE};
 
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// Cached command-line strings, built once from `std::env::args`.
 pub struct CmdLineCache {
@@ -376,6 +376,11 @@ pub struct MappedModule {
     /// last reference drops `LoadedImage` with it, which unmaps the image —
     /// after the detach notification ran inside it.
     pub image: Option<LoadedImage>,
+    /// The file-parsed metadata the loader read at this module's load: the
+    /// import directory and section records a re-patch pass reads to find
+    /// the slots it is rewriting (issue #62). A module whose mapping no
+    /// loader parsed (a unit test's fabricated table record) has none.
+    pub parsed_pe: Option<Arc<ParsedPe>>,
 }
 
 /// The process-wide table of DLL modules rine mapped itself.
@@ -532,8 +537,134 @@ static DLL_PLUGINS: LazyLock<DllRegistry> = LazyLock::new(|| {
     if let Some(config) = dll_providers {
         registry.register_stacking_config_providers(config);
     }
+    // Providers the config file registered land in this image after the
+    // launcher bound the guest's imports. Every image already bound — the
+    // main exe the launcher resolved, and every module an earlier load
+    // mapped — takes one more import pass with the providers this image
+    // installed, so the guest's next call through a slot reaches the
+    // provider that registered after the bind (issue #62).
+    repatch_bound_images(&registry);
+    // A provider the registry opens lazily on a later lookup installs after
+    // this point; the counter below is the baseline the next consult
+    // compares against.
+    REPATCHED_PROVIDER_INSTALLS.store(registry.metrics().providers_installed, Ordering::Relaxed);
     registry
 });
+
+/// Providers this image's DLL registry had installed the last time the
+/// re-patch pass ran. A lazy provider opens on the first lookup that names
+/// its DLL, and the count moves there, not at plugin-directory registration
+/// (issue #62).
+static REPATCHED_PROVIDER_INSTALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// A provider the launcher never registered can still stand in this image:
+/// the run's plugin directory names it, and the registry opens it on the
+/// first lookup its DLL answers. When such an install landed since the last
+/// pass, every bound image — the main exe and the modules the loader mapped
+/// — takes one more import pass, so the guest's next call through a slot
+/// the launcher bound lands on the late provider (issue #62).
+fn repatch_if_late_providers_arrived() {
+    let installed = DLL_PLUGINS.metrics().providers_installed;
+    if installed == 0 || installed == REPATCHED_PROVIDER_INSTALLS.load(Ordering::Relaxed) {
+        return;
+    }
+    REPATCHED_PROVIDER_INSTALLS.store(installed, Ordering::Relaxed);
+    repatch_bound_images(&DLL_PLUGINS);
+}
+
+/// Re-patch every image bound before the providers `registry` just installed
+/// reached this image: the main exe the launcher mapped, and the module
+/// images the loader mapped in an earlier `LoadLibrary`. The pass rewrites
+/// every slot the fresh lookup answers, counting the same totals the
+/// load-time pass counts.
+///
+/// An import whose lookup lands only on the fallback stub lands there, as it
+/// would have at load time: the pass names those imports in the log and
+/// still rewrites the other slots of every image (issue #62).
+fn repatch_bound_images(registry: &DllRegistry) {
+    // The main exe: the launcher owns its mapping and published its base,
+    // size, and path for this pass. The plugin reads through a borrowed
+    // handle, so dropping it never unmaps the launcher's image.
+    let (base, size) = main_image_region();
+    let main_path = std::env::var("RINE_MAIN_IMAGE_PATH")
+        .map(PathBuf::from)
+        .ok();
+    if base != 0
+        && size != 0
+        && let Some(path) = main_path
+    {
+        match ParsedPe::load(&path) {
+            Ok(parsed) => {
+                // SAFETY: the launcher mapped [base, base + size) as a
+                // PE image and keeps it mapped for the run.
+                let image = unsafe { LoadedImage::borrowed_mapping(base, size) };
+                repatch_one_bound_image(&image, &parsed, registry, "main image");
+            }
+            Err(e) => {
+                warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "main image path unreadable for the late-provider re-patch"
+                );
+            }
+        }
+    }
+
+    // The module images: records the loader mapped earlier in this run,
+    // still holding their own file-parsed import metadata.
+    let table = MODULE_TABLE.lock().unwrap();
+    for module in table.iter() {
+        let (Some(image), Some(parsed)) = (module.image.as_ref(), module.parsed_pe.as_ref()) else {
+            continue;
+        };
+        repatch_one_bound_image(image, parsed, registry, &module.name);
+    }
+}
+
+/// One image's re-patch pass through the providers `registry` answers.
+fn repatch_one_bound_image(
+    image: &LoadedImage,
+    parsed: &ParsedPe,
+    registry: &DllRegistry,
+    image_name: &str,
+) {
+    match resolver::repatch_bound_image_imports(
+        image,
+        &parsed.pe,
+        parsed.format,
+        &mut |dll_name, function| match function {
+            ImportedFunction::Name(name) => registry.resolve_by_name(dll_name, name),
+            ImportedFunction::Ordinal(ordinal) => registry.resolve_by_ordinal(dll_name, ordinal),
+        },
+    ) {
+        Ok(report) => {
+            if report.total_resolved > 0 {
+                info!(
+                    image = image_name,
+                    resolved = report.total_resolved,
+                    "late provider repatched bound imports"
+                );
+            }
+        }
+        Err(resolver::ResolverError::UnimplementedImports { imports, .. }) => {
+            // The rewrite happened for every slot the lookup answered, and
+            // these imports landed on the fallback stub the load-time pass
+            // would have bound them on.
+            warn!(
+                image = image_name,
+                imports = ?imports,
+                "late provider re-patch bound fallback stubs for some imports"
+            );
+        }
+        Err(e) => {
+            warn!(
+                image = image_name,
+                error = %e,
+                "late-provider import re-patch failed"
+            );
+        }
+    }
+}
 
 /// The name prefix the plugin's sibling libraries share: `librine64_` for
 /// `librine64_kernel32.so`, the 64-bit marker and an underscore.
@@ -646,6 +777,7 @@ fn register_plugin_module(name: &str, takes_load_reference: bool) -> usize {
         entry_rva: 0,
         format: None,
         image: None,
+        parsed_pe: None,
     });
     base
 }
@@ -823,7 +955,7 @@ unsafe fn load_module(
     };
 
     let parsed = match ParsedPe::load_library(&path) {
-        Ok(parsed) => parsed,
+        Ok(parsed) => Arc::new(parsed),
         Err(e) => {
             warn!(
                 api = "LoadLibraryExW",
@@ -877,6 +1009,7 @@ unsafe fn load_module(
         // `DONT_RESOLVE_DLL_REFERENCES` mapping answers no notification.
         format: (flags == 0).then_some(parsed.format),
         image: Some(image),
+        parsed_pe: Some(parsed.clone()),
     });
 
     // The image enters the region table beside the module record, so a
@@ -947,7 +1080,7 @@ unsafe fn bind_dll_imports(
         }
     }
 
-    match resolver::resolve_imports_with_lookup(
+    let outcome = match resolver::resolve_imports_with_lookup(
         image,
         &parsed.pe,
         parsed.format,
@@ -972,7 +1105,16 @@ unsafe fn bind_dll_imports(
             warn!(api = "LoadLibraryExW", error = %e, "failed to bind DLL imports");
             Err(ERROR_BAD_FORMAT)
         }
-    }
+    };
+    // This bind's lookups named a DLL whose provider the registry opened
+    // lazily: if that install passed the images bound earlier, this is the
+    // first consult that sees it. The guest's next call through an older
+    // image's bound imports reaches the provider without waiting for a later
+    // `GetProcAddress` (issue #62). The image bound just above answers the
+    // fresh provider through its own pass, and its record joins the module
+    // table only after this bind, so the pass never walks an image mid-write.
+    repatch_if_late_providers_arrived();
+    outcome
 }
 
 /// Resolve one import slot: through the export table if `dll_name` names a
@@ -1384,6 +1526,10 @@ unsafe fn registry_get_proc_address(dll_name: &str, proc_name: ProcName<'_>) -> 
         ProcName::Name(name) => DLL_PLUGINS.resolve_by_name(dll_name, name),
         ProcName::Ordinal(ordinal) => DLL_PLUGINS.resolve_by_ordinal(dll_name, ordinal),
     };
+    // The lookup named a DLL whose providers the registry opened lazily: a
+    // late install lands on the images the guest already bound before this
+    // answer reaches the guest's own import (issue #62).
+    repatch_if_late_providers_arrived();
     match lookup {
         LookupResult::Found(func) => {
             debug!(
@@ -2584,6 +2730,7 @@ mod tests {
             entry_rva: 0x10,
             format,
             image: None,
+            parsed_pe: None,
         });
     }
 
@@ -2628,6 +2775,7 @@ mod tests {
             entry_rva: 0,
             format: None,
             image: None,
+            parsed_pe: None,
         });
         assert_eq!(
             unsafe { load_library("table_backed_module.dll", &TEST_ABI) },
@@ -2761,6 +2909,7 @@ mod tests {
             entry_rva: 0,
             format: None,
             image: None,
+            parsed_pe: None,
         });
         assert_eq!(unsafe { get_proc_address_by_ordinal(0x3100_0000, 7) }, 0);
         assert_eq!(get_last_error(), ERROR_PROC_NOT_FOUND);
@@ -2910,6 +3059,7 @@ mod tests {
             entry_rva: 0,
             format: None,
             image: None,
+            parsed_pe: None,
         });
     }
 
@@ -2976,6 +3126,7 @@ mod tests {
             entry_rva: 0,
             format: None,
             image: None,
+            parsed_pe: None,
         });
         // Case and extension aside, and the path the record was keyed by
         // dropped: every spelling answers the one handle, and no load and
@@ -3008,6 +3159,7 @@ mod tests {
             entry_rva: 0,
             format: None,
             image: None,
+            parsed_pe: None,
         });
         assert_eq!(get_module_handle_for_address(0x0410_0000), 0x0410_0000);
         assert_eq!(get_module_handle_for_address(0x0410_0120), 0x0410_0000);
@@ -3053,6 +3205,7 @@ mod tests {
             entry_rva: 0,
             format: None,
             image: None,
+            parsed_pe: None,
         });
         assert_eq!(get_module_handle("plugin_backed_module"), 0x3000_0000);
         assert_eq!(unsafe { get_proc_address(0x3000_0000, "any_export") }, 0);

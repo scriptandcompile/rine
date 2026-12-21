@@ -186,6 +186,12 @@ pub struct DllRegistryMetrics {
     pub name_lookups: usize,
     pub ordinal_lookups: usize,
     pub lazy_loads: usize,
+    /// How many provider and module installs landed in the registry's
+    /// tables: one per install call, builtin lazy DLL resolution included,
+    /// not a provider tally. The plugin glue watches the number for movement
+    /// as the sign that an answer registered after an image bound its
+    /// imports, and re-patches what the image already bound (issue #62).
+    pub providers_installed: usize,
     pub cache_hits: usize,
 }
 
@@ -194,6 +200,7 @@ struct RegistryCounters {
     name_lookups: AtomicUsize,
     ordinal_lookups: AtomicUsize,
     lazy_loads: AtomicUsize,
+    providers_installed: AtomicUsize,
     cache_hits: AtomicUsize,
 }
 
@@ -205,6 +212,7 @@ impl RegistryCounters {
             name_lookups: self.name_lookups.load(Ordering::Relaxed),
             ordinal_lookups: self.ordinal_lookups.load(Ordering::Relaxed),
             lazy_loads: self.lazy_loads.load(Ordering::Relaxed),
+            providers_installed: self.providers_installed.load(Ordering::Relaxed),
             cache_hits: self.cache_hits.load(Ordering::Relaxed),
         }
     }
@@ -615,6 +623,9 @@ impl DllRegistry {
         // earlier module's, so stacking one provider over another never
         // drops the earlier exports behind (issue #57).
         overlay_or_insert_module(&mut dlls, key, module);
+        self.metrics
+            .providers_installed
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     fn insert_dynamic_provider(&self, provider: &ResolvedDynamicProvider) {
@@ -717,6 +728,9 @@ impl DllRegistry {
         for (dll_name, module) in modules {
             overlay_or_insert_module(&mut dlls, dll_name, module);
         }
+        self.metrics
+            .providers_installed
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     fn ensure_dll_loaded(&self, normalized_dll_name: &str) {
