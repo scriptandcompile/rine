@@ -10,7 +10,16 @@ use thiserror::Error;
 use crate::{DllPlugin, Export};
 
 pub const DYNAMIC_PROVIDER_ABI_VERSION: u32 = 1;
+/// ABI v2 (issue #58): every v2 export entry names beside `kind`/`status`
+/// the role it declares for the DLL slot, and carries the original-function
+/// slot a call-through spy will tail-call. Providers never claim v2 in a v1
+/// descriptor: the entrypoint the host finds names the entry layout.
+pub const DYNAMIC_PROVIDER_ABI_VERSION_V2: u32 = 2;
 pub const DYNAMIC_PROVIDER_ENTRYPOINT: &str = "rine_dynamic_provider_v1";
+/// The v2 entrypoint: same shape, entries of type
+/// [`DynamicProviderExportV2`]. A provider exporting this symbol is read by
+/// its v2 descriptor; a provider exporting only v1 keeps loading unchanged.
+pub const DYNAMIC_PROVIDER_ENTRYPOINT_V2: &str = "rine_dynamic_provider_v2";
 
 pub type DynamicProviderEntrypoint = unsafe extern "C" fn() -> *const DynamicProviderDescriptor;
 
@@ -90,6 +99,24 @@ pub enum DynamicProviderExportStatus {
     Stub = 3,
 }
 
+/// What a v2 export entry declares about the DLL slot it names (issue #58):
+///
+/// - `Provider` supplies the DLL's own export, exactly as ABI v1 entries do;
+/// - `Override` replaces the named export ahead of whatever the DLL's own
+///   providers supply, and the override binds exactly like the export it
+///   replaces;
+/// - `CallThrough` asks to wrap the slot through the original-function slot
+///   the entry carries. The host leaves that slot unwritten until the
+///   call-through lane lands (issue #60), so today a `CallThrough` entry is
+///   validated at load and then ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DynamicProviderExportRole {
+    Provider = 1,
+    Override = 2,
+    CallThrough = 3,
+}
+
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct DynamicProviderExport {
@@ -99,6 +126,24 @@ pub struct DynamicProviderExport {
     pub kind: DynamicProviderExportKind,
     pub status: DynamicProviderExportStatus,
     pub target: *const (),
+}
+
+/// One v2 export entry: the v1 fields keep their meaning, and the v2 half
+/// adds the role the entry declares for the DLL slot plus the
+/// original-function slot a call-through spy tail-calls. The host writes
+/// the prior winner into `original_slot` at resolve time once the spy lane
+/// lights it (issue #60); the slot stays unwritten beside #58's overrides.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct DynamicProviderExportV2 {
+    pub dll_name: *const c_char,
+    pub export_name: *const c_char,
+    pub ordinal: u16,
+    pub kind: DynamicProviderExportKind,
+    pub status: DynamicProviderExportStatus,
+    pub target: *const (),
+    pub role: DynamicProviderExportRole,
+    pub original_slot: *mut *const (),
 }
 
 #[derive(Debug)]
@@ -135,6 +180,12 @@ pub struct ResolvedDynamicExport {
     pub kind: DynamicProviderExportKind,
     pub status: DynamicProviderExportStatus,
     pub target: *const (),
+    /// The role the entry declares; a v1 entry resolves as `Provider`.
+    pub role: DynamicProviderExportRole,
+    /// The entry's original-function slot, read from the v2 descriptor; a v1
+    /// entry resolves carrying null, and the host fills it at resolve time
+    /// once the spy lane lights it (issue #60).
+    pub original_slot: *mut *const (),
 }
 
 pub struct LoadedDynamicProviderLibrary {
@@ -198,6 +249,11 @@ pub enum DynamicProviderLoadError {
 // to process-lifetime C strings or function/data addresses owned by the plugin.
 unsafe impl Send for DynamicProviderExport {}
 unsafe impl Sync for DynamicProviderExport {}
+
+// SAFETY: v2 export metadata is as immutable as v1's, and the original-slot
+// pointer travels only as an address the host writes at resolve time.
+unsafe impl Send for DynamicProviderExportV2 {}
+unsafe impl Sync for DynamicProviderExportV2 {}
 
 // SAFETY: resolved dynamic exports are immutable values copied from provider metadata.
 unsafe impl Send for ResolvedDynamicExport {}
@@ -326,21 +382,39 @@ impl LoadedDynamicProviderLibrary {
                 source,
             })?;
 
-        let entrypoint: Symbol<'_, DynamicProviderEntrypoint> = unsafe {
-            library.get(DYNAMIC_PROVIDER_ENTRYPOINT.as_bytes())
-        }
-        .map_err(|source| DynamicProviderLoadError::MissingEntrypoint {
-            path: path.clone(),
-            entrypoint: DYNAMIC_PROVIDER_ENTRYPOINT,
-            source,
-        })?;
+        // The v2 entrypoint wins where a library exports both, and names the
+        // entry layout the descriptor's `exports` table carries. A library
+        // exporting only v1 — every provider this host met before issue #58 —
+        // keeps loading exactly as it did.
+        let (entrypoint, v2_provider) =
+            match unsafe { library.get(DYNAMIC_PROVIDER_ENTRYPOINT_V2.as_bytes()) } {
+                Ok(entrypoint) => (entrypoint, true),
+                Err(_) => {
+                    let entrypoint: Symbol<'_, DynamicProviderEntrypoint> =
+                        match unsafe { library.get(DYNAMIC_PROVIDER_ENTRYPOINT.as_bytes()) } {
+                            Ok(entrypoint) => entrypoint,
+                            Err(source) => {
+                                return Err(DynamicProviderLoadError::MissingEntrypoint {
+                                    path: path.clone(),
+                                    entrypoint: DYNAMIC_PROVIDER_ENTRYPOINT,
+                                    source,
+                                });
+                            }
+                        };
+                    (entrypoint, false)
+                }
+            };
 
         let descriptor = unsafe { entrypoint() };
         if descriptor.is_null() {
             return Err(DynamicProviderLoadError::NullDescriptor { path });
         }
 
-        let resolved = unsafe { resolve_descriptor(&path, &*descriptor) }?;
+        let resolved = if v2_provider {
+            unsafe { resolve_descriptor_v2(&path, &*descriptor) }?
+        } else {
+            unsafe { resolve_descriptor(&path, &*descriptor) }?
+        };
         if let Some(supplier) = HOST_DEV_HOOK.get() {
             unsafe { install_hook(&library, *supplier) };
         }
@@ -450,26 +524,116 @@ unsafe fn resolve_descriptor(
     })
 }
 
+/// Read a v2 provider descriptor: same gates as v1, with the version gate
+/// pinned to the v2 ABI, and an `exports` table of
+/// [`DynamicProviderExportV2`] entries beside v1's entries.
+unsafe fn resolve_descriptor_v2(
+    path: &Path,
+    descriptor: &DynamicProviderDescriptor,
+) -> Result<ResolvedDynamicProvider, DynamicProviderLoadError> {
+    if descriptor.abi_version != DYNAMIC_PROVIDER_ABI_VERSION_V2 {
+        return Err(DynamicProviderLoadError::AbiVersionMismatch {
+            path: path.to_path_buf(),
+            expected: DYNAMIC_PROVIDER_ABI_VERSION_V2,
+            found: descriptor.abi_version,
+        });
+    }
+
+    let expected_arch = DynamicProviderArch::current();
+    if descriptor.arch != expected_arch {
+        return Err(DynamicProviderLoadError::ArchMismatch {
+            path: path.to_path_buf(),
+            expected: expected_arch,
+            found: descriptor.arch,
+        });
+    }
+
+    let provider_name = read_c_string(path, descriptor.provider_name, "provider_name")?;
+    let dll_ptrs = read_ptr_slice(
+        path,
+        descriptor.dll_names,
+        descriptor.dll_count,
+        "dll_names",
+    )?;
+    let dll_names = dll_ptrs
+        .iter()
+        .map(|dll_name| read_c_string(path, *dll_name, "dll_name"))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // The entrypoint lookup named the entry layout; read the table as v2.
+    let exports = read_ptr_slice(
+        path,
+        descriptor.exports as *const DynamicProviderExportV2,
+        descriptor.export_count,
+        "exports",
+    )?
+    .iter()
+    .map(|export| resolve_export_v2(path, export))
+    .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(ResolvedDynamicProvider {
+        provider_name,
+        dll_names,
+        exports,
+    })
+}
+
 fn resolve_export(
     path: &Path,
     export: &DynamicProviderExport,
 ) -> Result<ResolvedDynamicExport, DynamicProviderLoadError> {
-    let dll_name = read_c_string(path, export.dll_name, "export.dll_name")?;
-    let export_name = match export.kind {
-        DynamicProviderExportKind::NamedFunction | DynamicProviderExportKind::NamedData => Some(
-            read_c_string(path, export.export_name, "export.export_name")?,
-        ),
-        DynamicProviderExportKind::OrdinalFunction => None,
-    };
+    let export_name = named_export_name(path, export.kind, export.export_name)?;
 
     Ok(ResolvedDynamicExport {
-        dll_name,
+        dll_name: read_c_string(path, export.dll_name, "export.dll_name")?,
         export_name,
         ordinal: export.ordinal,
         kind: export.kind,
         status: export.status,
         target: export.target,
+        role: DynamicProviderExportRole::Provider,
+        original_slot: ptr::null_mut(),
     })
+}
+
+fn resolve_export_v2(
+    path: &Path,
+    export: &DynamicProviderExportV2,
+) -> Result<ResolvedDynamicExport, DynamicProviderLoadError> {
+    let export_name = named_export_name(path, export.kind, export.export_name)?;
+
+    // A call-through entry without the original-function slot it would
+    // tail-call is malformed at load, named for the missing field.
+    if export.role == DynamicProviderExportRole::CallThrough && export.original_slot.is_null() {
+        return Err(DynamicProviderLoadError::NullField {
+            path: path.to_path_buf(),
+            field: "export.original_slot",
+        });
+    }
+
+    Ok(ResolvedDynamicExport {
+        dll_name: read_c_string(path, export.dll_name, "export.dll_name")?,
+        export_name,
+        ordinal: export.ordinal,
+        kind: export.kind,
+        status: export.status,
+        target: export.target,
+        role: export.role,
+        original_slot: export.original_slot,
+    })
+}
+
+fn named_export_name(
+    path: &Path,
+    kind: DynamicProviderExportKind,
+    export_name: *const c_char,
+) -> Result<Option<String>, DynamicProviderLoadError> {
+    match kind {
+        DynamicProviderExportKind::NamedFunction | DynamicProviderExportKind::NamedData => {
+            read_c_string(path, export_name, "export.export_name").map(Some)
+        }
+        DynamicProviderExportKind::OrdinalFunction => Ok(None),
+    }
 }
 
 fn read_c_string(
@@ -693,6 +857,179 @@ mod tests {
                 Err(DynamicProviderLoadError::NullField { field, .. }) if field == "provider_name"
             ),
             "expected NullField(provider_name), got: {result:?}"
+        );
+    }
+
+    // The ABI v2 lane (issue #58): the version gate accepts v1 and v2 and
+    // rejects a future version named, and a malformed v2 entry is rejected
+    // at load with the offending field named.
+
+    fn make_minimal_v2_descriptor(
+        abi_version: u32,
+        exports: *const DynamicProviderExportV2,
+        export_count: usize,
+    ) -> DynamicProviderDescriptor {
+        let name = c"v2-provider";
+        DynamicProviderDescriptor {
+            abi_version,
+            arch: DynamicProviderArch::current(),
+            provider_name: name.as_ptr(),
+            dll_count: 0,
+            dll_names: std::ptr::null(),
+            export_count,
+            exports: exports as *const DynamicProviderExport,
+        }
+    }
+
+    fn v2_entry(
+        dll_name: *const std::ffi::c_char,
+        export_name: *const std::ffi::c_char,
+        role: DynamicProviderExportRole,
+        original_slot: *mut *const (),
+    ) -> DynamicProviderExportV2 {
+        DynamicProviderExportV2 {
+            dll_name,
+            export_name,
+            ordinal: 0,
+            kind: DynamicProviderExportKind::NamedFunction,
+            status: DynamicProviderExportStatus::Implemented,
+            target: fake_func as *const (),
+            role,
+            original_slot,
+        }
+    }
+
+    #[test]
+    fn resolve_descriptor_v2_keeps_entry_roles_and_slots() {
+        let mut slot_storage = std::ptr::null::<()>();
+        let entries = [
+            v2_entry(
+                c"kernel32.dll".as_ptr(),
+                c"GetVersion".as_ptr(),
+                DynamicProviderExportRole::Provider,
+                std::ptr::null_mut(),
+            ),
+            v2_entry(
+                c"kernel32.dll".as_ptr(),
+                c"GetComputerNameW".as_ptr(),
+                DynamicProviderExportRole::Override,
+                std::ptr::null_mut(),
+            ),
+            v2_entry(
+                c"kernel32.dll".as_ptr(),
+                c"WriteFile".as_ptr(),
+                DynamicProviderExportRole::CallThrough,
+                &mut slot_storage,
+            ),
+        ];
+        let descriptor = make_minimal_v2_descriptor(
+            DYNAMIC_PROVIDER_ABI_VERSION_V2,
+            entries.as_ptr(),
+            entries.len(),
+        );
+
+        let resolved = unsafe { resolve_descriptor_v2(Path::new("fake-v2.so"), &descriptor) }
+            .expect("v2 load");
+        assert_eq!(resolved.exports.len(), 3);
+        assert_eq!(
+            resolved.exports[0].role,
+            DynamicProviderExportRole::Provider
+        );
+        assert_eq!(
+            resolved.exports[1].role,
+            DynamicProviderExportRole::Override
+        );
+        assert_eq!(
+            resolved.exports[2].role,
+            DynamicProviderExportRole::CallThrough
+        );
+        assert_eq!(
+            resolved.exports[2].original_slot, &mut slot_storage as *mut *const (),
+            "the entry's original-function slot travels to the registry"
+        );
+        assert_eq!(
+            resolved.exports[1].export_name.as_deref(),
+            Some("GetComputerNameW")
+        );
+    }
+
+    #[test]
+    fn resolve_descriptor_v2_rejects_a_future_abi_version() {
+        let future = DYNAMIC_PROVIDER_ABI_VERSION_V2 + 1;
+        let descriptor = make_minimal_v2_descriptor(future, std::ptr::null(), 0);
+
+        let result = unsafe { resolve_descriptor_v2(Path::new("fake-v2.so"), &descriptor) };
+        assert!(
+            matches!(
+                result,
+                Err(DynamicProviderLoadError::AbiVersionMismatch { expected, found, .. })
+                    if expected == DYNAMIC_PROVIDER_ABI_VERSION_V2 && found == future
+            ),
+            "a future ABI version must be rejected named, got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_descriptor_v2_rejects_a_v1_abi_version() {
+        let descriptor =
+            make_minimal_v2_descriptor(DYNAMIC_PROVIDER_ABI_VERSION, std::ptr::null(), 0);
+
+        let result = unsafe { resolve_descriptor_v2(Path::new("fake-v2.so"), &descriptor) };
+        assert!(
+            matches!(
+                result,
+                Err(DynamicProviderLoadError::AbiVersionMismatch { expected, found, .. })
+                    if expected == DYNAMIC_PROVIDER_ABI_VERSION_V2
+                        && found == DYNAMIC_PROVIDER_ABI_VERSION
+            ),
+            "a v1 ABI version under the v2 entrypoint must be rejected named, got: {result:?}",
+        );
+    }
+
+    #[test]
+    fn resolve_descriptor_v2_rejects_call_through_without_its_original_slot() {
+        let entries = [v2_entry(
+            c"kernel32.dll".as_ptr(),
+            c"WriteFile".as_ptr(),
+            DynamicProviderExportRole::CallThrough,
+            std::ptr::null_mut(),
+        )];
+        let descriptor =
+            make_minimal_v2_descriptor(DYNAMIC_PROVIDER_ABI_VERSION_V2, entries.as_ptr(), 1);
+
+        let result = unsafe { resolve_descriptor_v2(Path::new("fake-v2.so"), &descriptor) };
+        assert!(
+            matches!(
+                result,
+                Err(DynamicProviderLoadError::NullField { field, .. })
+                    if field == "export.original_slot"
+            ),
+            "a call-through entry without its original slot must name the field, got: {result:?}",
+        );
+    }
+
+    #[test]
+    fn resolve_descriptor_v2_rejects_an_override_without_a_name() {
+        let entries = [v2_entry(
+            c"kernel32.dll".as_ptr(),
+            // A named override read off the descriptor with a null name: the
+            // load must reject it named for the field, not hand back a slot
+            // the guest cannot bind.
+            std::ptr::null(),
+            DynamicProviderExportRole::Override,
+            std::ptr::null_mut(),
+        )];
+        let descriptor =
+            make_minimal_v2_descriptor(DYNAMIC_PROVIDER_ABI_VERSION_V2, entries.as_ptr(), 1);
+
+        let result = unsafe { resolve_descriptor_v2(Path::new("fake-v2.so"), &descriptor) };
+        assert!(
+            matches!(
+                result,
+                Err(DynamicProviderLoadError::NullField { field, .. })
+                    if field == "export.export_name"
+            ),
+            "a nameless override must name the offending field, got: {result:?}"
         );
     }
 

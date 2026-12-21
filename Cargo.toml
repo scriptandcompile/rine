@@ -50,6 +50,7 @@ members = [
     "crates/platform/win32-dll/rine32-user32",
     "crates/platform/win32-dll/rine32-ws2_32",
     "tests/fixtures/provider",
+    "tests/fixtures/override_provider",
 ]
 default-members = [
     "crates/rine-thumbnailer-core",
@@ -71,6 +72,7 @@ default-members = [
     "crates/platform/win64-dll/rine64-user32",
     "crates/platform/win64-dll/rine64-ws2_32",
     "tests/fixtures/provider",
+    "tests/fixtures/override_provider",
 ]
 
 [workspace.package]

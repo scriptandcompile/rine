@@ -8,6 +8,11 @@
 //! The fixture provider library answers `kernel32.dll`'s `GetVersion` with a
 //! packed version no built-in answers, and the `dll_provider` guest prints
 //! the version its IAT slot hands it.
+//!
+//! The issue #58 lane at the end of this file: an ABI v2 provider's
+//! `role: Override` entry wins one named export ahead of every provider,
+//! the `override_provider` guest telling the override answer from the
+//! built-in answer for its other import.
 
 use std::fs;
 use std::path::Path;
@@ -149,4 +154,157 @@ fn a_provider_the_search_order_leaves_unnamed_keeps_the_builtins_ahead() {
         !stdout.contains(PROVIDER_ANSWER),
         "a provider the search order leaves unnamed must not take the built-in's slot: {stdout}"
     );
+}
+
+// The issue #58 lane: an ABI v2 provider carries `role: Override` entries,
+// and one such entry wins one named export of a DLL another provider
+// supplies — binding exactly like the export it replaces while the DLL's
+// remaining exports keep their suppliers.
+
+/// The packed `OVERRIDE_VERSION` in the fixture override provider crate:
+/// the guest's `GetVersion` slot binds to the override entry, and neither
+/// the built-ins nor the v1 fixture provider answer this version.
+const OVERRIDE_ANSWER: &str = "override";
+
+/// What the guest prints for kernel32's other import: its answer reaches
+/// the guest from the built-in plugin, the override never touching it.
+const BUILTIN_SLOT_ANSWER: &str = "pid";
+
+/// The fixture override provider `.so` this arch's launcher dlopens: the
+/// x64 launcher loads its own-arch library, and the x86 helper loads the
+/// i686 build.
+fn override_provider_library() -> PathBuf {
+    let path = if fixture_arch() == "x86" {
+        workspace_root().join("target/i686-unknown-linux-gnu/debug/libfixture_override_provider.so")
+    } else {
+        workspace_root().join("target/debug/libfixture_override_provider.so")
+    };
+    assert!(
+        path.exists(),
+        "fixture override provider library not found: {}\nRun \
+         `scripts/build-integration-prereqs.sh` to build fixtures.",
+        path.display()
+    );
+    path
+}
+
+/// Stages a `--config` file registering the v2 override provider for
+/// `kernel32.dll` in the search order, and optionally the v1 fixture
+/// provider stacked ahead of it: one run loads an ABI v1 provider beside
+/// the v2 one, the provider's own `GetVersion` losing to the override.
+fn stage_override_provider_config(dir: &Path, stacks_the_v1_provider: bool) -> PathBuf {
+    let so = override_provider_library();
+    let so = so.to_str().expect("a temp path that is plain UTF-8");
+    let body = if stacks_the_v1_provider {
+        let v1_so = provider_library();
+        let v1_so = v1_so.to_str().expect("a temp path that is plain UTF-8");
+        format!(
+            "[dll]\nsearch_order = [\"kernel32.dll\"]\n\n[[dll.providers]]\nso = \"{v1_so}\"\ndll_names = [\"kernel32.dll\"]\n\n[[dll.providers]]\nso = \"{so}\"\ndll_names = [\"kernel32.dll\"]\n"
+        )
+    } else {
+        format!(
+            "[dll]\nsearch_order = [\"kernel32.dll\"]\n\n[[dll.providers]]\nso = \"{so}\"\ndll_names = [\"kernel32.dll\"]\n"
+        )
+    };
+    let path = dir.join("override_provider_config.toml");
+    fs::write(&path, body).expect("the override provider config is writable");
+    path
+}
+
+fn run_guest_with_override_config(
+    guest: &Path,
+    stacks_the_v1_provider: bool,
+) -> std::process::Output {
+    let home = unique_temp_dir("override-home");
+    let scratch = unique_temp_dir("override-scratch");
+    let record = unique_temp_dir("override-record").join("run.json");
+    let config_dir = unique_temp_dir("override-config");
+    let config = stage_override_provider_config(&config_dir, stacks_the_v1_provider);
+    let config_arg = config.to_str().expect("a temp path that is plain UTF-8");
+
+    run_rine_with_env(
+        guest,
+        &["--config", config_arg],
+        &hermetic_envs(&home, &scratch, &record),
+    )
+}
+
+#[test]
+fn a_v2_provider_override_answers_the_guests_named_import_through_the_bound_iat() {
+    // One `role: Override` entry in a provider `.so`, read from the config
+    // file, answers the guest's `GetVersion` import through its bound IAT;
+    // the DLL's remaining exports answer from their original supplier, the
+    // built-in kernel32 plugin.
+    require_x86_helper();
+    let guest = fixture("override_provider");
+
+    let output = run_guest_with_override_config(&guest, false);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the override-backed run must reach its guest, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains(OVERRIDE_ANSWER),
+        "the override entry must answer the guest's GetVersion slot, got: {stdout}"
+    );
+    assert!(
+        stdout.contains(BUILTIN_SLOT_ANSWER),
+        "the override must leave the DLL's remaining exports to their supplier, got: {stdout}"
+    );
+}
+
+#[test]
+fn the_v2_override_wins_the_slot_a_v1_provider_also_supplies() {
+    // The ABI v1 fixture provider loads unchanged beside the v2 one, and it
+    // still takes `GetVersion` from behind the built-ins — the override
+    // entry simply beats the DLL's own export, stacking order aside
+    // (issue #58's precedence rule).
+    require_x86_helper();
+    let guest = fixture("override_provider");
+
+    let output = run_guest_with_override_config(&guest, true);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the beside-a-v1-provider run must reach its guest, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains(OVERRIDE_ANSWER),
+        "the override entry must win the slot the v1 provider takes, got: {stdout}"
+    );
+    assert!(
+        stdout.contains(BUILTIN_SLOT_ANSWER),
+        "the v1 provider beside the v2 one leaves the remaining exports alone, got: {stdout}"
+    );
+}
+
+#[test]
+fn the_override_guest_keeps_builtin_answers_without_the_provider_config() {
+    // Unconfigured runs bind the same guest's imports to the built-in
+    // answers: the override lane exists only where a run configures the
+    // provider.
+    require_x86_helper();
+    let guest = fixture("override_provider");
+
+    let home = unique_temp_dir("override-home");
+    let scratch = unique_temp_dir("override-scratch");
+    let record = unique_temp_dir("override-record").join("run.json");
+    let output = run_rine_with_env(&guest, &[], &hermetic_envs(&home, &scratch, &record));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the unconfigured override-guest run must reach its guest, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("builtin-version"),
+        "without the configured provider the guest keeps the built-in answer, got: {stdout}"
+    );
+    assert!(stdout.contains(BUILTIN_SLOT_ANSWER));
 }

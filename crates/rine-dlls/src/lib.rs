@@ -8,10 +8,12 @@ pub mod dynamic_provider;
 mod registry;
 
 pub use dynamic_provider::{
-    DYNAMIC_PROVIDER_ABI_VERSION, DYNAMIC_PROVIDER_ENTRYPOINT, DynamicProviderArch,
-    DynamicProviderDescriptor, DynamicProviderExport, DynamicProviderExportKind,
-    DynamicProviderExportStatus, DynamicProviderLoadError, LoadedDynamicProviderLibrary,
-    OwnedDynamicProviderDescriptor, ResolvedDynamicExport, ResolvedDynamicProvider,
+    DYNAMIC_PROVIDER_ABI_VERSION, DYNAMIC_PROVIDER_ABI_VERSION_V2, DYNAMIC_PROVIDER_ENTRYPOINT,
+    DYNAMIC_PROVIDER_ENTRYPOINT_V2, DynamicProviderArch, DynamicProviderDescriptor,
+    DynamicProviderExport, DynamicProviderExportKind, DynamicProviderExportRole,
+    DynamicProviderExportStatus, DynamicProviderExportV2, DynamicProviderLoadError,
+    LoadedDynamicProviderLibrary, OwnedDynamicProviderDescriptor, ResolvedDynamicExport,
+    ResolvedDynamicProvider,
 };
 pub use registry::{
     DllRegistry, DllRegistryMetrics, LookupResult, UnimplementedExportFault, WinApiFunc,

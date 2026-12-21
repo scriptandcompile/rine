@@ -12,8 +12,8 @@ use rine_types::fault_record::{
 };
 
 use crate::dynamic_provider::{
-    DynamicProviderExportKind, DynamicProviderExportStatus, LoadedDynamicProviderLibrary,
-    ResolvedDynamicExport, ResolvedDynamicProvider,
+    DynamicProviderExportKind, DynamicProviderExportRole, DynamicProviderExportStatus,
+    LoadedDynamicProviderLibrary, ResolvedDynamicExport, ResolvedDynamicProvider,
 };
 use crate::{DllPlugin, Export, PartialExport, StubExport};
 
@@ -153,6 +153,12 @@ pub struct DllRegistry {
     /// overlapping exports while earlier providers keep exports the later
     /// ones lack (issue #57).
     factories: HashMap<String, Vec<ProviderFactory>>,
+    /// Map from lowercase DLL name -> per-DLL table of the `role: Override`
+    /// entries that providers declared (issue #58). The registry consults
+    /// these ahead of the DLL's own modules: one override entry answers one
+    /// named export ahead of every provider that DLL's exports come from,
+    /// and the DLL's remaining exports stay with their suppliers.
+    overrides: RwLock<HashMap<String, DllModule>>,
     dynamic_libraries: RwLock<Vec<LoadedDynamicProviderLibrary>>,
     metrics: RegistryCounters,
 }
@@ -219,6 +225,14 @@ impl DllModule {
     }
 }
 
+fn module_export_addresses(module: &DllModule) -> impl Iterator<Item = usize> + '_ {
+    module
+        .by_name
+        .values()
+        .chain(module.by_ordinal.values())
+        .map(|&func| func as *const () as usize)
+}
+
 /// Result of looking up a single import.
 #[derive(Debug, Clone, Copy)]
 pub enum LookupResult {
@@ -250,6 +264,7 @@ impl DllRegistry {
         Self {
             dlls: RwLock::new(HashMap::new()),
             factories: HashMap::new(),
+            overrides: RwLock::new(HashMap::new()),
             dynamic_libraries: RwLock::new(Vec::new()),
             metrics: RegistryCounters::default(),
         }
@@ -378,20 +393,30 @@ impl DllRegistry {
         let key = normalize_dll_name(dll);
         self.ensure_dll_loaded(&key);
 
+        // A provider's override entry lands its slot ahead of every DLL's own
+        // export, however that export was supplied: this is the single
+        // resolution-precedence rule, not a special case at call sites
+        // (issue #58).
+        {
+            let overrides = self
+                .overrides
+                .read()
+                .expect("dll registry read lock poisoned in resolve_by_name overrides");
+            if let Some(module) = overrides.get(key.as_str())
+                && let Some(result) = lookup_in_module(module, name)
+            {
+                return result;
+            }
+        }
+
         let dlls = self
             .dlls
             .read()
             .expect("dll registry read lock poisoned in resolve_by_name");
         if let Some(module) = dlls.get(key.as_str())
-            && let Some(&func) = module.by_name.get(name)
+            && let Some(result) = lookup_in_module(module, name)
         {
-            if module.stub_names.contains(name) {
-                return LookupResult::Stub(func);
-            } else if module.partial_names.contains(name) {
-                return LookupResult::Partial(func);
-            } else {
-                return LookupResult::Found(func);
-            }
+            return result;
         }
         note_unimplemented_slot(key.as_str(), name);
         LookupResult::Unimplemented(unimplemented_fallback())
@@ -402,6 +427,18 @@ impl DllRegistry {
         self.metrics.ordinal_lookups.fetch_add(1, Ordering::Relaxed);
         let key = normalize_dll_name(dll);
         self.ensure_dll_loaded(&key);
+
+        {
+            let overrides = self
+                .overrides
+                .read()
+                .expect("dll registry read lock poisoned in resolve_by_ordinal overrides");
+            if let Some(module) = overrides.get(key.as_str())
+                && let Some(&func) = module.by_ordinal.get(&ordinal)
+            {
+                return LookupResult::Found(func);
+            }
+        }
 
         let dlls = self
             .dlls
@@ -469,19 +506,29 @@ impl DllRegistry {
         let key = normalize_dll_name(dll);
         self.ensure_dll_loaded(&key);
 
+        // An overridden slot points at the address inside the override
+        // provider's library, and the loader still owes every address a
+        // module: the override tables travel beside the DLL's own exports
+        // (issue #58).
+        let mut addresses: Vec<usize> = Vec::new();
+        {
+            let overrides = self
+                .overrides
+                .read()
+                .expect("dll registry read lock poisoned in export_addresses overrides");
+            if let Some(module) = overrides.get(key.as_str()) {
+                addresses.extend(module_export_addresses(module));
+            }
+        }
+
         let dlls = self
             .dlls
             .read()
             .expect("dll registry read lock poisoned in export_addresses");
-        let Some(module) = dlls.get(key.as_str()) else {
-            return Vec::new();
-        };
-        module
-            .by_name
-            .values()
-            .chain(module.by_ordinal.values())
-            .map(|&func| func as *const () as usize)
-            .collect()
+        if let Some(module) = dlls.get(key.as_str()) {
+            addresses.extend(module_export_addresses(module));
+        }
+        addresses
     }
 
     fn insert_module_for_dll(
@@ -511,34 +558,47 @@ impl DllRegistry {
             .iter()
             .map(|dll_name| (normalize_dll_name(dll_name), DllModule::new()))
             .collect::<HashMap<_, _>>();
+        // A `role: Override` entry claims the DLL slot it names out of the
+        // table that DLL's providers stack their own exports into, landing in
+        // an override table the lookups consult first (issue #58).
+        let mut override_modules: HashMap<String, DllModule> = HashMap::new();
 
         for export in &provider.exports {
             let normalized_dll_name = normalize_dll_name(&export.dll_name);
-            let module = modules
-                .entry(normalized_dll_name)
-                .or_insert_with(DllModule::new);
-            let target = dynamic_export_target(export);
+            match export.role {
+                DynamicProviderExportRole::Provider => {
+                    let module = modules
+                        .entry(normalized_dll_name)
+                        .or_insert_with(DllModule::new);
+                    insert_export_in_module(module, export);
+                }
+                DynamicProviderExportRole::Override => {
+                    let module = override_modules
+                        .entry(normalized_dll_name)
+                        .or_insert_with(DllModule::new);
+                    insert_export_in_module(module, export);
+                }
+                DynamicProviderExportRole::CallThrough => {
+                    // A call-through entry is validated at load and then left
+                    // alone: the spy wiring — the host writing the prior
+                    // winner into the entry's original slot at resolve time —
+                    // lands with the next lane (issue #60).
+                    tracing::debug!(
+                        dll = normalized_dll_name,
+                        provider = provider.provider_name.as_str(),
+                        "call-through entry awaits its spy lane"
+                    );
+                }
+            }
+        }
 
-            match export.kind {
-                DynamicProviderExportKind::NamedFunction | DynamicProviderExportKind::NamedData => {
-                    let Some(name) = export.export_name.as_deref() else {
-                        continue;
-                    };
-                    let name = Box::leak(name.to_owned().into_boxed_str());
-                    module.by_name.insert(name, target);
-                    match export.status {
-                        DynamicProviderExportStatus::Implemented => {}
-                        DynamicProviderExportStatus::Partial => {
-                            module.partial_names.insert(name);
-                        }
-                        DynamicProviderExportStatus::Stub => {
-                            module.stub_names.insert(name);
-                        }
-                    }
-                }
-                DynamicProviderExportKind::OrdinalFunction => {
-                    module.by_ordinal.insert(export.ordinal, target);
-                }
+        if !override_modules.is_empty() {
+            let mut overrides = self
+                .overrides
+                .write()
+                .expect("dll registry write lock poisoned while inserting dynamic override tables");
+            for (dll_name, module) in override_modules {
+                overlay_or_insert_module(&mut overrides, dll_name, module);
             }
         }
 
@@ -637,6 +697,52 @@ fn dynamic_export_target(export: &ResolvedDynamicExport) -> WinApiFunc {
             core::mem::transmute::<*const (), WinApiFunc>(export.target)
         },
     }
+}
+
+/// Land one provider export entry in the per-DLL table that supplies its
+/// slot: the entry's maturity status rides along as the table's mark, so an
+/// override binds exactly the lookup lane the export it replaces answers.
+fn insert_export_in_module(module: &mut DllModule, export: &ResolvedDynamicExport) {
+    let target = dynamic_export_target(export);
+
+    match export.kind {
+        DynamicProviderExportKind::NamedFunction | DynamicProviderExportKind::NamedData => {
+            let Some(name) = export.export_name.as_deref() else {
+                return;
+            };
+            // The registry's name keys live for the process lifetime, as the
+            // plugin export names it overlays.
+            let name = Box::leak(name.to_owned().into_boxed_str());
+            module.by_name.insert(name, target);
+            match export.status {
+                DynamicProviderExportStatus::Implemented => {}
+                DynamicProviderExportStatus::Partial => {
+                    module.partial_names.insert(name);
+                }
+                DynamicProviderExportStatus::Stub => {
+                    module.stub_names.insert(name);
+                }
+            }
+        }
+        DynamicProviderExportKind::OrdinalFunction => {
+            module.by_ordinal.insert(export.ordinal, target);
+        }
+    }
+}
+
+/// One per-DLL table picks the lookup lane filling a named slot by its
+/// maturity marks: shared by the DLL's own module and a provider's override
+/// table, so an override answers `Found`/`Partial`/`Stub` exactly like the
+/// export it replaces (issue #58).
+fn lookup_in_module(module: &DllModule, name: &str) -> Option<LookupResult> {
+    let &func = module.by_name.get(name)?;
+    Some(if module.stub_names.contains(name) {
+        LookupResult::Stub(func)
+    } else if module.partial_names.contains(name) {
+        LookupResult::Partial(func)
+    } else {
+        LookupResult::Found(func)
+    })
 }
 
 /// Overlay a provider's module onto the DLL's earlier modules, or install
@@ -1208,6 +1314,201 @@ mod tests {
             ),
             "a slot the later provider stubs follows its stub mark"
         );
+    }
+
+    // The override-table precedence issue #58 pins at the registry seam: one
+    // `role: Override` entry beats the DLL's own export, however that export
+    // was supplied, and the DLL's remaining exports stay with their
+    // suppliers.
+    static OVERRIDE_NAMED_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static BASE_NAMED_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static UNTOUCHED_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static OVERRIDE_ORD79_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static BASE_ORD79_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static STACKED_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static SPIED_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static BASE_SPIED_CALLED: AtomicUsize = AtomicUsize::new(0);
+
+    macro_rules! counting_slot {
+        ($name:ident, $counter:ident) => {
+            #[cfg(target_arch = "x86_64")]
+            unsafe extern "win64" fn $name() {
+                $counter.fetch_add(1, Ordering::SeqCst);
+            }
+
+            #[cfg(not(target_arch = "x86_64"))]
+            unsafe extern "C" fn $name() {
+                $counter.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+    }
+
+    counting_slot!(override_named_slot, OVERRIDE_NAMED_CALLED);
+    counting_slot!(base_named_slot, BASE_NAMED_CALLED);
+    counting_slot!(untouched_slot, UNTOUCHED_CALLED);
+    counting_slot!(override_ord79_slot, OVERRIDE_ORD79_CALLED);
+    counting_slot!(base_ord79_slot, BASE_ORD79_CALLED);
+    counting_slot!(stacked_slot, STACKED_CALLED);
+    counting_slot!(spied_slot, SPIED_CALLED);
+    counting_slot!(base_spied_slot, BASE_SPIED_CALLED);
+    counting_slot!(override_stub_slot, OVERRIDE_NAMED_CALLED);
+
+    struct OverrideBasePlugin;
+
+    impl DllPlugin for OverrideBasePlugin {
+        fn dll_names(&self) -> &[&str] {
+            &["overlapped.dll"]
+        }
+
+        fn exports(&self) -> Vec<Export> {
+            vec![
+                Export::Func("Overridden", base_named_slot),
+                Export::Func("Untouched", untouched_slot),
+                Export::Func("Spied", base_spied_slot),
+                Export::Ordinal(79, base_ord79_slot),
+            ]
+        }
+    }
+
+    #[test]
+    fn a_v2_override_entry_takes_the_slot_ahead_of_the_dlls_own_exports() {
+        let mut reg = DllRegistry::new_lazy();
+        reg.register_plugin_factory(|| Box::new(OverrideBasePlugin));
+        // Resolve once up front, the way the built-ins land their module
+        // before a config-file provider's library is ever opened: the test
+        // then shows an override arriving after the DLL resolved its own
+        // exports still takes the slot (issue #58).
+        let warm = reg.resolve_by_name("overlapped.dll", "Untouched").as_ptr();
+        unsafe { warm() };
+
+        let provider = ResolvedDynamicProvider {
+            provider_name: "override-fixture".to_owned(),
+            dll_names: vec!["overlapped.dll".to_owned()],
+            exports: vec![
+                ResolvedDynamicExport {
+                    dll_name: "overlapped.dll".to_owned(),
+                    export_name: Some("Overridden".to_owned()),
+                    ordinal: 0,
+                    kind: DynamicProviderExportKind::NamedFunction,
+                    status: DynamicProviderExportStatus::Implemented,
+                    target: override_named_slot as *const (),
+                    role: DynamicProviderExportRole::Override,
+                    original_slot: std::ptr::null_mut(),
+                },
+                ResolvedDynamicExport {
+                    dll_name: "overlapped.dll".to_owned(),
+                    export_name: None,
+                    ordinal: 79,
+                    kind: DynamicProviderExportKind::OrdinalFunction,
+                    status: DynamicProviderExportStatus::Implemented,
+                    target: override_ord79_slot as *const (),
+                    role: DynamicProviderExportRole::Override,
+                    original_slot: std::ptr::null_mut(),
+                },
+                ResolvedDynamicExport {
+                    dll_name: "overlapped.dll".to_owned(),
+                    export_name: Some("StubbedOver".to_owned()),
+                    ordinal: 0,
+                    kind: DynamicProviderExportKind::NamedFunction,
+                    status: DynamicProviderExportStatus::Stub,
+                    target: override_stub_slot as *const (),
+                    role: DynamicProviderExportRole::Override,
+                    original_slot: std::ptr::null_mut(),
+                },
+                // A provider entry with no role spelled in a v1 descriptor
+                // resolves as `Provider`: the module table, overlaid last,
+                // still stacks like issue #57 left it.
+                ResolvedDynamicExport {
+                    dll_name: "overlapped.dll".to_owned(),
+                    export_name: Some("Stacked".to_owned()),
+                    ordinal: 0,
+                    kind: DynamicProviderExportKind::NamedFunction,
+                    status: DynamicProviderExportStatus::Implemented,
+                    target: stacked_slot as *const (),
+                    role: DynamicProviderExportRole::Provider,
+                    original_slot: std::ptr::null_mut(),
+                },
+                // The call-through entry is validated at load and left
+                // unwritten until issue #60 wires the spy.
+                ResolvedDynamicExport {
+                    dll_name: "overlapped.dll".to_owned(),
+                    export_name: Some("Spied".to_owned()),
+                    ordinal: 0,
+                    kind: DynamicProviderExportKind::NamedFunction,
+                    status: DynamicProviderExportStatus::Implemented,
+                    target: spied_slot as *const (),
+                    role: DynamicProviderExportRole::CallThrough,
+                    original_slot: std::ptr::null_mut(),
+                },
+            ],
+        };
+        reg.insert_dynamic_provider(&provider);
+
+        OVERRIDE_NAMED_CALLED.store(0, Ordering::SeqCst);
+        BASE_NAMED_CALLED.store(0, Ordering::SeqCst);
+        UNTOUCHED_CALLED.store(0, Ordering::SeqCst);
+        OVERRIDE_ORD79_CALLED.store(0, Ordering::SeqCst);
+        BASE_ORD79_CALLED.store(0, Ordering::SeqCst);
+        STACKED_CALLED.store(0, Ordering::SeqCst);
+        SPIED_CALLED.store(0, Ordering::SeqCst);
+        BASE_SPIED_CALLED.store(0, Ordering::SeqCst);
+
+        let slot = reg.resolve_by_name("overlapped.dll", "Overridden").as_ptr();
+        unsafe { slot() };
+        assert_eq!(
+            OVERRIDE_NAMED_CALLED.load(Ordering::SeqCst),
+            1,
+            "the override entry owns the slot ahead of the DLL's own export"
+        );
+        assert_eq!(
+            BASE_NAMED_CALLED.load(Ordering::SeqCst),
+            0,
+            "the DLL's own copy of the overridden slot lost"
+        );
+
+        assert!(
+            matches!(
+                reg.resolve_by_name("overlapped.dll", "StubbedOver"),
+                LookupResult::Stub(_)
+            ),
+            "the override entry's own status mark rides the slot"
+        );
+
+        let slot = reg.resolve_by_ordinal("overlapped.dll", 79).as_ptr();
+        unsafe { slot() };
+        assert_eq!(
+            OVERRIDE_ORD79_CALLED.load(Ordering::SeqCst),
+            1,
+            "the override entry owns the ordinal slot too"
+        );
+        assert_eq!(
+            BASE_ORD79_CALLED.load(Ordering::SeqCst),
+            0,
+            "the DLL's own copy of the overridden ordinal lost"
+        );
+
+        let slot = reg.resolve_by_name("overlapped.dll", "Untouched").as_ptr();
+        unsafe { slot() };
+        assert_eq!(
+            UNTOUCHED_CALLED.load(Ordering::SeqCst),
+            1,
+            "a DLL's remaining exports keep coming from their supplier"
+        );
+
+        // A `Provider`-role entry from the same v2 provider still stacks into
+        // the DLL's module table ahead of the built-ins, and a `CallThrough`
+        // entry takes no slot until the spy lane lights it (issue #60).
+        let slot = reg.resolve_by_name("overlapped.dll", "Stacked").as_ptr();
+        unsafe { slot() };
+        assert_eq!(STACKED_CALLED.load(Ordering::SeqCst), 1);
+        let slot = reg.resolve_by_name("overlapped.dll", "Spied").as_ptr();
+        unsafe { slot() };
+        assert_eq!(
+            SPIED_CALLED.load(Ordering::SeqCst),
+            0,
+            "a call-through entry answers from the DLL's own export until issue #60"
+        );
+        assert_eq!(BASE_SPIED_CALLED.load(Ordering::SeqCst), 1);
     }
 
     #[test]
