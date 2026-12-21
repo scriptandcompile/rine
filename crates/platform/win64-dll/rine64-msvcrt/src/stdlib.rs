@@ -1,4 +1,4 @@
-//! msvcrt stdlib functions: exit, _cexit.
+//! msvcrt stdlib functions: exit, _cexit, the random pair.
 
 use rine_common_msvcrt as common;
 
@@ -25,4 +25,31 @@ pub unsafe extern "win64" fn exit(code: core::ffi::c_int) {
 #[rine_dlls::implemented]
 pub unsafe extern "win64" fn _cexit() {
     unsafe { common::_cexit() };
+}
+
+/// Returns a pseudorandom number in the range 0 through `RAND_MAX`
+///
+/// # Returns
+/// The next value of the run's seeded random stream, which the run's
+/// `[determinism]` seed starts when the config spelled one (issue #55).
+///
+/// # Safety
+/// Calls into the run's locked seeded random stream and takes no
+/// pointer arguments.
+#[rine_dlls::implemented]
+pub unsafe extern "win64" fn rand() -> core::ffi::c_int {
+    unsafe { common::rand() }
+}
+
+/// Restarts the run's seeded random stream from the guest's own seed
+///
+/// # Arguments
+/// * `seed` - The seed the guest restarts the stream from.
+///
+/// # Safety
+/// Calls into the run's locked seeded random stream and takes no
+/// pointer arguments.
+#[rine_dlls::implemented]
+pub unsafe extern "win64" fn srand(seed: u32) {
+    unsafe { common::srand(seed) };
 }

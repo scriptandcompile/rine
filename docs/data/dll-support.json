@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-19T10:30:49.710952+00:00",
+  "generatedAt": "2026-12-21T02:04:47.894714+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -457,7 +457,7 @@
     },
     {
       "name": "kernel32.dll",
-      "functionCount": 127,
+      "functionCount": 132,
       "functions": [
         {
           "name": "CloseHandle",
@@ -1201,6 +1201,58 @@
           }
         },
         {
+          "name": "GetSystemTime",
+          "x64": {
+            "status": "implemented",
+            "symbol": "date_time::GetSystemTime",
+            "source": "kernel32 - date_time.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "date_time::GetSystemTime",
+            "source": "kernel32 - date_time.rs"
+          }
+        },
+        {
+          "name": "GetSystemTimeAsFileTime",
+          "x64": {
+            "status": "implemented",
+            "symbol": "date_time::GetSystemTimeAsFileTime",
+            "source": "kernel32 - date_time.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "date_time::GetSystemTimeAsFileTime",
+            "source": "kernel32 - date_time.rs"
+          }
+        },
+        {
+          "name": "GetTickCount",
+          "x64": {
+            "status": "implemented",
+            "symbol": "date_time::GetTickCount",
+            "source": "kernel32 - date_time.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "date_time::GetTickCount",
+            "source": "kernel32 - date_time.rs"
+          }
+        },
+        {
+          "name": "GetTickCount64",
+          "x64": {
+            "status": "implemented",
+            "symbol": "date_time::GetTickCount64",
+            "source": "kernel32 - date_time.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "date_time::GetTickCount64",
+            "source": "kernel32 - date_time.rs"
+          }
+        },
+        {
           "name": "GetTimeFormatA",
           "x64": {
             "status": "stubbed",
@@ -1562,6 +1614,19 @@
             "status": "partial",
             "symbol": "strings::MultiByteToWideChar",
             "source": "kernel32 - strings.rs"
+          }
+        },
+        {
+          "name": "QueryPerformanceCounter",
+          "x64": {
+            "status": "implemented",
+            "symbol": "date_time::QueryPerformanceCounter",
+            "source": "kernel32 - date_time.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "date_time::QueryPerformanceCounter",
+            "source": "kernel32 - date_time.rs"
           }
         },
         {
@@ -2114,7 +2179,7 @@
     },
     {
       "name": "msvcrt.dll",
-      "functionCount": 48,
+      "functionCount": 50,
       "functions": [
         {
           "name": "__C_specific_handler",
@@ -2624,6 +2689,19 @@
           }
         },
         {
+          "name": "rand",
+          "x64": {
+            "status": "implemented",
+            "symbol": "stdlib::rand",
+            "source": "msvcrt - stdlib.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "stdlib::rand",
+            "source": "msvcrt - stdlib.rs"
+          }
+        },
+        {
           "name": "realloc",
           "x64": {
             "status": "implemented",
@@ -2660,6 +2738,19 @@
             "status": "implemented",
             "symbol": "math::sqrt",
             "source": "msvcrt - math.rs"
+          }
+        },
+        {
+          "name": "srand",
+          "x64": {
+            "status": "implemented",
+            "symbol": "stdlib::srand",
+            "source": "msvcrt - stdlib.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "stdlib::srand",
+            "source": "msvcrt - stdlib.rs"
           }
         },
         {
@@ -4127,15 +4218,15 @@
     }
   ],
   "totals": {
-    "functions": 313,
+    "functions": 320,
     "x64": {
-      "implemented": 109,
+      "implemented": 116,
       "partial": 175,
       "stubbed": 29,
       "unimplemented": 0
     },
     "x86": {
-      "implemented": 109,
+      "implemented": 116,
       "partial": 175,
       "stubbed": 29,
       "unimplemented": 0

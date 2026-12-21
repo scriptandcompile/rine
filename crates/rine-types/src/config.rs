@@ -69,9 +69,10 @@ pub struct DeterminismConfig {
     /// run; unset, the clock starts at the host wall clock at run start.
     pub epoch: Option<u64>,
 
-    /// The seed every random value rine hands out will drive from (issue
-    /// #52). Nothing consumes it yet: the virtual clock first makes a run
-    /// reproducible, and the random-value lane answers to the same knob.
+    /// The seed every random value rine hands out drives from (issue
+    /// #55): the run's seeded random stream starts at it when the run
+    /// spells one, and at the host wall clock when it does not, the way
+    /// runs behaved before the knob found a consumer.
     pub seed: Option<u64>,
 }
 

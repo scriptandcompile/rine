@@ -28,6 +28,8 @@ mod hang_budget;
 mod loader;
 #[path = "integration/logging.rs"]
 mod logging;
+#[path = "integration/random.rs"]
+mod random;
 #[path = "integration/run_record.rs"]
 mod run_record;
 #[path = "integration/system.rs"]
