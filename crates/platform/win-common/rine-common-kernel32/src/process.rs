@@ -487,6 +487,12 @@ static DLL_PLUGINS: LazyLock<DllRegistry> = LazyLock::new(|| {
     // table.
     let dll_providers = rine_types::dll_providers::installed_dll_provider_config();
     if let Some(config) = dll_providers {
+        // A DLL the run's config file forces to stub answers the fallback
+        // stub in this image too: neither this image's provider libraries
+        // nor a built-in plugin supplies its slots, and a call into the
+        // slot obeys the disposition the config file's runtime section
+        // names (issue #61).
+        registry.apply_force_stub(config);
         registry.register_extending_config_providers(config);
     }
     // One plugin image sits beside this crate today, and it is the kernel32
@@ -784,8 +790,18 @@ unsafe fn load_module(
     // before the file search order: the plugin wins the load even when a
     // file of that name sits beside the exe, and rine never reads the file.
     // The plugin's module is already attached: nothing maps, binds, or runs
-    // DllMain for it under any flag.
+    // DllMain for it under any flag. A forced DLL answers the load too, and
+    // its probe runs first: the config file never lets a forced DLL reach a
+    // provider or built-in answer, and a PE file of that name beside the
+    // exe never maps (issue #61).
     let dll_name = module_name(file_name);
+    if DLL_PLUGINS.is_forced_stub_dll(&dll_name) {
+        debug!(
+            api = "LoadLibraryExW",
+            file_name, "plugin-backed module answers a DLL name the config file forces to stub"
+        );
+        return register_plugin_module(&dll_name, true);
+    }
     if DLL_PLUGINS.has_dll(&dll_name) {
         debug!(
             api = "LoadLibraryExW",
@@ -907,7 +923,10 @@ unsafe fn bind_dll_imports(
     // attach notification runs before the importing module's.
     for entry in &import_data.import_data {
         let dll_name = entry.name;
-        if find_loaded_dll(dll_name).is_some() || DLL_PLUGINS.has_dll(dll_name) {
+        if find_loaded_dll(dll_name).is_some()
+            || DLL_PLUGINS.is_forced_stub_dll(dll_name)
+            || DLL_PLUGINS.has_dll(dll_name)
+        {
             continue;
         }
         if depth == 0 {
@@ -1305,7 +1324,7 @@ unsafe fn resolve_forwarded_export(forwarder: &str) -> Option<usize> {
         // the export's maturity tag on its log line.
         let answers_plugin = match record {
             Some((_, _, plugin_backed)) => plugin_backed,
-            None => DLL_PLUGINS.has_dll(&dll_name),
+            None => DLL_PLUGINS.is_forced_stub_dll(&dll_name) || DLL_PLUGINS.has_dll(&dll_name),
         };
         if answers_plugin {
             let address = unsafe { registry_get_proc_address(&dll_name, ProcName::Name(export)) };
@@ -2157,8 +2176,10 @@ pub fn get_module_handle(spelling: &str) -> usize {
 
     // Asking the registry does not load: a name the plugin covers gains a
     // plugin-backed record at its first asking, and every later load and
-    // lookup of that name answers the same handle.
-    if DLL_PLUGINS.has_dll(&name) {
+    // lookup of that name answers the same handle. A forced DLL answers
+    // the same way: its exports read the fallback stub, never a file
+    // (issue #61).
+    if DLL_PLUGINS.is_forced_stub_dll(&name) || DLL_PLUGINS.has_dll(&name) {
         return register_plugin_module(&name, false);
     }
 

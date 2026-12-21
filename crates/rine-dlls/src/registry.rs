@@ -153,6 +153,14 @@ pub struct DllRegistry {
     /// overlapping exports while earlier providers keep exports the later
     /// ones lack (issue #57).
     factories: HashMap<String, Vec<ProviderFactory>>,
+    /// The lowercase DLL names the config file's `dll.force_stub` list
+    /// pins: a forced DLL registers no provider factory or built-in
+    /// plugin, and every lookup of its exports lands on the registry's
+    /// fallback stub (issue #61). A plain `Vec` because the list is short,
+    /// the probes in `forced_stub_probe` stay hashless, and a hashbrown
+    /// probe on the DLL load path miscompiles in debug-built plugin images
+    /// on i586 (LLVM drops an aligned SSE spill into an unaligned frame).
+    forced_stub_dlls: Vec<String>,
     /// Map from lowercase DLL name -> per-DLL table of the `role: Override`
     /// entries that providers declared (issue #58). The registry consults
     /// these ahead of the DLL's own modules: one override entry answers one
@@ -264,6 +272,7 @@ impl DllRegistry {
         Self {
             dlls: RwLock::new(HashMap::new()),
             factories: HashMap::new(),
+            forced_stub_dlls: Vec::new(),
             overrides: RwLock::new(HashMap::new()),
             dynamic_libraries: RwLock::new(Vec::new()),
             metrics: RegistryCounters::default(),
@@ -289,6 +298,12 @@ impl DllRegistry {
         };
 
         for name in names {
+            // A DLL the config file forces to stub never registers its
+            // built-in plugin: every export of it answers the fallback
+            // stub instead (issue #61).
+            if self.forced_stub_dlls.contains(&name) {
+                continue;
+            }
             self.factories
                 .entry(name)
                 .or_default()
@@ -303,8 +318,14 @@ impl DllRegistry {
     {
         let library_path = Arc::new(library_path.as_ref().to_path_buf());
         for dll_name in dll_names {
+            let key = normalize_dll_name(dll_name);
+            // A forced DLL loads no provider library either: no factory
+            // for it ever opens (issue #61).
+            if self.forced_stub_dlls.contains(&key) {
+                continue;
+            }
             self.factories
-                .entry(normalize_dll_name(dll_name))
+                .entry(key)
                 .or_default()
                 .push(ProviderFactory::Dynamic(Arc::clone(&library_path)));
         }
@@ -339,6 +360,29 @@ impl DllRegistry {
         }
 
         reg
+    }
+
+    /// Publish the config file's `dll.force_stub` list into this registry:
+    /// every export of a named DLL resolves to the registry's fallback
+    /// stub (issue #61). Call this before any provider or built-in
+    /// registers, so a forced DLL never loads an implementation for its
+    /// slots.
+    pub fn apply_force_stub(&mut self, dll: &DllConfig) {
+        for name in dll.force_stub.iter().map(|name| normalize_dll_name(name)) {
+            if !self.forced_stub_dlls.contains(&name) {
+                self.forced_stub_dlls.push(name);
+            }
+        }
+    }
+
+    /// True when the normalized DLL name sits in the forced-stub list. The
+    /// config file's list is short, so the linear scan is plenty and it
+    /// keeps the probe off hashbrown, whose SSE probe crashes on
+    /// debug-built i586 plugin images.
+    fn forced_stub_probe(&self, dll_key: &str) -> bool {
+        self.forced_stub_dlls
+            .iter()
+            .any(|name| name.as_str() == dll_key)
     }
 
     /// Register the config file's provider entries for the DLL names the
@@ -391,6 +435,11 @@ impl DllRegistry {
     pub fn resolve_by_name(&self, dll: &str, name: &str) -> LookupResult {
         self.metrics.name_lookups.fetch_add(1, Ordering::Relaxed);
         let key = normalize_dll_name(dll);
+        if self.forced_stub_probe(key.as_str()) {
+            // The config file forced every export of this DLL onto the
+            // fallback stub (issue #61); see `answer_forced_stub`.
+            return self.answer_forced_stub(key.as_str(), name);
+        }
         self.ensure_dll_loaded(&key);
 
         // A provider's override entry lands its slot ahead of every DLL's own
@@ -419,6 +468,11 @@ impl DllRegistry {
     pub fn resolve_by_ordinal(&self, dll: &str, ordinal: u16) -> LookupResult {
         self.metrics.ordinal_lookups.fetch_add(1, Ordering::Relaxed);
         let key = normalize_dll_name(dll);
+        if self.forced_stub_probe(key.as_str()) {
+            // The forced DLL's number lookup joins its name lookup on the
+            // fallback stub (issue #61).
+            return self.answer_forced_stub(key.as_str(), &format!("#{ordinal}"));
+        }
         self.ensure_dll_loaded(&key);
 
         if let Some(result) = self.consult_overrides(&key, |module| {
@@ -442,6 +496,17 @@ impl DllRegistry {
         }
         note_unimplemented_slot(key.as_str(), &format!("#{ordinal}"));
         LookupResult::Unimplemented(unimplemented_fallback())
+    }
+
+    /// Every lookup of a forced DLL answers the fallback stub: the
+    /// disposition the config file's runtime section names decides what a
+    /// guest that calls through the slot sees, and the lookup counts as
+    /// `Stub` so the loader binds the forced DLL's ordinary imports
+    /// instead of failing the run (issue #61, and the exception
+    /// `docs/standards.md` documents under "Fail loudly at import time").
+    fn answer_forced_stub(&self, key: &str, function: &str) -> LookupResult {
+        note_unimplemented_slot(key, function);
+        LookupResult::Stub(unimplemented_fallback())
     }
 
     /// Returns the list of DLL names this registry knows about.
@@ -485,6 +550,15 @@ impl DllRegistry {
             .read()
             .expect("dll registry read lock poisoned in has_dll");
         dlls.contains_key(key.as_str())
+    }
+
+    /// Returns true if the config file's `dll.force_stub` list names the
+    /// DLL: the registry answers every export of it through the fallback
+    /// stub, while nothing registers for it and `has_dll` stays false
+    /// (issue #61). A caller that decides whether a DLL name already has an
+    /// answer asks here as well, so a forced DLL never reaches a disk read.
+    pub fn is_forced_stub_dll(&self, dll: &str) -> bool {
+        self.forced_stub_probe(&normalize_dll_name(dll))
     }
 
     /// The addresses of the exports this registry carries for `dll`: named
@@ -544,9 +618,15 @@ impl DllRegistry {
     }
 
     fn insert_dynamic_provider(&self, provider: &ResolvedDynamicProvider) {
+        // A provider `.so` opened for one DLL self-names the DLLs it supplies,
+        // including spellings no registration carried. A forced DLL answers
+        // only the fallback stub, so its exports, override entries, and spies
+        // never land in any table here (issue #61).
+        let forced_dll = |dll_name: &str| self.forced_stub_probe(&normalize_dll_name(dll_name));
         let mut modules = provider
             .dll_names
             .iter()
+            .filter(|dll_name| !forced_dll(dll_name))
             .map(|dll_name| (normalize_dll_name(dll_name), DllModule::new()))
             .collect::<HashMap<_, _>>();
         // A `role: Override` entry claims the DLL slot it names out of the
@@ -556,6 +636,9 @@ impl DllRegistry {
 
         for export in &provider.exports {
             let normalized_dll_name = normalize_dll_name(&export.dll_name);
+            if forced_dll(&normalized_dll_name) {
+                continue;
+            }
             match export.role {
                 DynamicProviderExportRole::Provider => {
                     let module = modules
@@ -590,6 +673,9 @@ impl DllRegistry {
             .filter(|export| export.role == DynamicProviderExportRole::CallThrough)
         {
             let normalized_dll_name = normalize_dll_name(&export.dll_name);
+            if forced_dll(&normalized_dll_name) {
+                continue;
+            }
             let winner = self.first_resolved_winner(
                 &normalized_dll_name,
                 export,
@@ -2235,6 +2321,165 @@ mod tests {
         assert!(
             reg.has_dll("kernel32.dll"),
             "the aliased gate stacks the differently spelled provider name"
+        );
+    }
+
+    #[test]
+    fn a_forced_dll_answers_its_whole_lane_on_the_fallback_stub() {
+        static FORCED_PLUGIN_EXPORT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        struct ForcedPlugin;
+
+        impl DllPlugin for ForcedPlugin {
+            fn dll_names(&self) -> &[&str] {
+                &["forced.dll"]
+            }
+
+            fn exports(&self) -> Vec<Export> {
+                FORCED_PLUGIN_EXPORT_CALLS.fetch_add(1, Ordering::SeqCst);
+
+                #[cfg(target_arch = "x86_64")]
+                unsafe extern "win64" fn forced_func() {}
+
+                #[cfg(not(target_arch = "x86_64"))]
+                unsafe extern "C" fn forced_func() {}
+
+                vec![Export::Func("ForcedFunc", forced_func)]
+            }
+        }
+
+        let _guard = TEST_MUTEX.lock().unwrap();
+        // The config file's `dll.force_stub` list, spelled one way, forces
+        // the DLL the registry spells another: every export of a forced
+        // DLL resolves to the fallback stub, and the DLL never opens its
+        // built-in plugin (issue #61).
+        let dll_config = DllConfig {
+            force_stub: vec!["FORCED".to_owned()],
+            ..Default::default()
+        };
+        let mut reg = DllRegistry::new_lazy();
+        reg.apply_force_stub(&dll_config);
+        reg.register_plugin_factory(|| Box::new(ForcedPlugin));
+
+        let fallback = unimplemented_fallback() as usize;
+        let result = reg.resolve_by_name("Forced.dll", "ForcedFunc");
+        match result {
+            LookupResult::Stub(func) => assert_eq!(
+                func as usize, fallback,
+                "a name lookup on a forced DLL answers the registry's fallback stub"
+            ),
+            _ => panic!("a forced DLL never answers its own export"),
+        }
+        let result = reg.resolve_by_ordinal("forced", 42);
+        match result {
+            LookupResult::Stub(func) => assert_eq!(
+                func as usize, fallback,
+                "a number lookup joins the name lookup on the fallback stub"
+            ),
+            _ => panic!("a forced DLL never answers its own export"),
+        }
+
+        assert_eq!(
+            FORCED_PLUGIN_EXPORT_CALLS.load(Ordering::SeqCst),
+            0,
+            "a forced DLL loads no built-in implementation for it"
+        );
+        assert!(!reg.has_dll("forced.dll"), "a forced DLL registers nothing");
+        assert!(
+            !reg.known_dlls().contains(&"forced.dll".to_owned()),
+            "a forced DLL names nothing the registry knows"
+        );
+    }
+
+    #[test]
+    fn a_forced_dll_takes_no_config_provider_for_its_slots() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        // A `[[dll.providers]]` entry supplying a forced DLL registers
+        // nothing for it: the provider library never opens, and the
+        // DLL's exports keep answering the fallback stub (issue #61).
+        let dll_config = DllConfig {
+            search_order: vec!["Forced.dll".to_owned()],
+            providers: vec![ProviderEntry {
+                so: PathBuf::from("/unused/libforced_fixture.so"),
+                dll_names: vec!["forced".to_owned()],
+            }],
+            force_stub: vec!["forced.dll".to_owned()],
+            ..Default::default()
+        };
+        let mut reg = DllRegistry::new_lazy();
+        reg.apply_force_stub(&dll_config);
+        reg.register_extending_config_providers(&dll_config);
+        reg.register_stacking_config_providers(&dll_config);
+
+        assert!(
+            !reg.has_dll("forced.dll"),
+            "a forced DLL registers no config provider"
+        );
+        let result = reg.resolve_by_name("forced.dll", "Anything");
+        assert!(
+            matches!(result, LookupResult::Stub(func) if func as usize == unimplemented_fallback() as usize),
+            "the forced DLL still answers on the fallback stub"
+        );
+    }
+
+    #[test]
+    fn a_provider_self_naming_a_forced_dll_installs_no_slots_for_it() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        // A provider `.so` opened for one DLL self-names every DLL it
+        // supplies, and a forced DLL's spelling never lands in a table:
+        // neither a plain provider entry nor an override entry supplies a
+        // forced DLL, even when no registration named the provider for it
+        // under that name (issue #61).
+        unsafe extern "C" fn self_named_slot() {}
+        let provider = ResolvedDynamicProvider {
+            provider_name: "self-naming-provider".to_owned(),
+            dll_names: vec!["forced.dll".to_owned(), "unforced.dll".to_owned()],
+            exports: vec![
+                ResolvedDynamicExport {
+                    dll_name: "forced.dll".to_owned(),
+                    export_name: Some("ForcedFunc".to_owned()),
+                    ordinal: 0,
+                    kind: DynamicProviderExportKind::NamedFunction,
+                    status: DynamicProviderExportStatus::Implemented,
+                    target: self_named_slot as *const (),
+                    role: DynamicProviderExportRole::Provider,
+                    original_slot: std::ptr::null_mut(),
+                },
+                ResolvedDynamicExport {
+                    dll_name: "forced.dll".to_owned(),
+                    export_name: Some("ForcedFunc".to_owned()),
+                    ordinal: 0,
+                    kind: DynamicProviderExportKind::NamedFunction,
+                    status: DynamicProviderExportStatus::Implemented,
+                    target: self_named_slot as *const (),
+                    role: DynamicProviderExportRole::Override,
+                    original_slot: std::ptr::null_mut(),
+                },
+            ],
+        };
+        let mut reg = DllRegistry::new_lazy();
+        reg.apply_force_stub(&DllConfig {
+            force_stub: vec!["FORCED".to_owned()],
+            ..Default::default()
+        });
+        reg.insert_dynamic_provider(&provider);
+
+        assert!(
+            !reg.has_dll("forced.dll"),
+            "a self-naming provider installs no module for a forced DLL"
+        );
+        assert!(
+            !reg.known_dlls().contains(&"forced.dll".to_owned()),
+            "a forced DLL names nothing the registry knows through the provider"
+        );
+        let result = reg.resolve_by_name("forced.dll", "ForcedFunc");
+        assert!(
+            matches!(result, LookupResult::Stub(func) if func as usize == unimplemented_fallback() as usize),
+            "the provider keeps the forced DLL off its own slots"
+        );
+        assert!(
+            reg.has_dll("unforced.dll"),
+            "the same provider still supplies the DLLs it may name"
         );
     }
 }

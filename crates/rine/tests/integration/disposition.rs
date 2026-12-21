@@ -48,14 +48,17 @@ fn stage_runtime_config(home: &Path, disposition: &str) {
 
 /// Runs the disposition fixture beside a bound dev socket and collects the
 /// events and streams the run leaves behind.
-struct Capture {
-    exit_code: Option<i32>,
-    stdout_text: String,
-    stderr_text: String,
-    events: Vec<DevEvent>,
+pub(crate) struct Capture {
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) stdout_text: String,
+    pub(crate) stderr_text: String,
+    pub(crate) events: Vec<DevEvent>,
 }
 
-fn run_captured(fixture_name: &str, envs: &[(&str, &str)]) -> Capture {
+/// Runs the named fixture with the given rine args and env, streaming its
+/// dev events. Shared by the disposition lanes here and the forced-DLL
+/// `raise` lane in `dll_force_stub` (issue #61).
+pub(crate) fn run_captured(fixture_name: &str, args: &[&str], envs: &[(&str, &str)]) -> Capture {
     let socket_dir = unique_temp_dir("stub-disposition-socket");
     let socket = socket_dir.join("dev.sock");
     let receiver = std::thread::spawn({
@@ -77,7 +80,7 @@ fn run_captured(fixture_name: &str, envs: &[(&str, &str)]) -> Capture {
     // `terminate` lanes leave the run through rine's exit-code stage, not
     // the CRT's exit, so the fixture flushes before calling through the
     // fallback slot; this harness reads what survives.
-    let output = run_rine_with_env(&fixture(fixture_name), &[], &all_envs);
+    let output = run_rine_with_env(&fixture(fixture_name), args, &all_envs);
     let events = receiver.join().expect("the dev socket reader");
     Capture {
         exit_code: output.status.code(),
@@ -87,7 +90,7 @@ fn run_captured(fixture_name: &str, envs: &[(&str, &str)]) -> Capture {
     }
 }
 
-fn fault_events(events: &[DevEvent]) -> Vec<&rine_types::fault_record::FaultRecord> {
+pub(crate) fn fault_events(events: &[DevEvent]) -> Vec<&rine_types::fault_record::FaultRecord> {
     events
         .iter()
         .filter_map(|event| match event {
@@ -160,7 +163,7 @@ fn raise_faults_the_chain_with_a_record_naming_the_slot() {
     let home = unique_temp_dir("stub-disposition-raise");
     stage_runtime_config(&home, "raise");
 
-    let capture = run_captured("stub_disposition", &[("HOME", home.to_str().unwrap())]);
+    let capture = run_captured("stub_disposition", &[], &[("HOME", home.to_str().unwrap())]);
     assert_eq!(
         capture.exit_code,
         Some(FAULT_ENDED_EXIT_CODE),

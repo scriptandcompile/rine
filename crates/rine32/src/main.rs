@@ -508,6 +508,12 @@ fn run(
     // first, so the built-ins win slots both carry; the `search_order`-named
     // providers register last and win every slot (issue #57).
     let mut registry = DllRegistry::new_lazy();
+    // The config file's `force_stub` list registers ahead of every
+    // provider, so a forced DLL loads no provider and no built-in
+    // implementation: its exports answer the fallback stub, and a call
+    // into the slot obeys the disposition the config file's runtime
+    // section names (issue #61).
+    registry.apply_force_stub(&app_config.dll);
     registry.register_extending_config_providers(&app_config.dll);
     register_required_dynamic_providers(&mut registry, &parsed)?;
     registry.register_stacking_config_providers(&app_config.dll);

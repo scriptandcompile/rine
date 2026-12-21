@@ -269,7 +269,11 @@ pub struct DllConfig {
     /// Ordered list of DLL names to try before the built-in registry.
     pub search_order: Vec<String>,
 
-    /// DLLs that should always be stubbed (never loaded from disk).
+    /// DLLs that should always be stubbed (never loaded from disk):
+    /// every export of a forced DLL resolves to the registry's fallback
+    /// stub, a call into the slot obeys the disposition the config file's
+    /// runtime section names, and the DLL never loads a provider or
+    /// built-in implementation for it (issue #61).
     pub force_stub: Vec<String>,
 
     /// Provider entries registering a provider `.so` and the DLL names it

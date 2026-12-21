@@ -38,6 +38,11 @@ Consequences:
   report before the guest runs. Do not route guests toward the fallback
   stub's `terminate` disposition as a strategy; the disposition is
   configurable per run in the config file's runtime section (issue #32).
+  The config file draws one exception: a DLL named in `dll.force_stub`
+  answers every export of it through the registry's fallback stub, and the
+  run binds its ordinary imports to the stub instead of failing the load
+  (issue #61). The run itself names that DLL in its config, so the routing
+  is the operator's choice, not a strategy the loader reaches for.
 - **Delay-load imports are the exception.** Windows binds a delay-load import
   on the guest's first call into the export, so an unimplemented one would
   still run under Windows: rine writes the registry's fallback stub into its
