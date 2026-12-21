@@ -3,6 +3,7 @@ pub mod dev_hooks;
 pub mod errors;
 pub mod fault_record;
 pub mod handles;
+pub mod hang_budget;
 pub mod last_error;
 pub mod locale;
 pub mod memory;

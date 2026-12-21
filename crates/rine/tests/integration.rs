@@ -20,6 +20,8 @@ mod errors;
 mod fault_record;
 #[path = "integration/filesystem.rs"]
 mod filesystem;
+#[path = "integration/hang_budget.rs"]
+mod hang_budget;
 #[path = "integration/loader.rs"]
 mod loader;
 #[path = "integration/logging.rs"]

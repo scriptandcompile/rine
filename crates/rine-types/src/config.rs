@@ -87,6 +87,12 @@ pub struct RuntimeConfig {
     /// `terminate` (the default, today's behavior), `return-zero`, or
     /// `raise` (issue #32).
     pub stub_disposition: StubDisposition,
+
+    /// The seconds a guest gets at the exec seam before rine stops the run
+    /// (issue #53): when the budget expires, the guest entry point has not
+    /// returned, and the run leaves by the launcher's failure exit with its
+    /// staged run record. Unset means unbounded — today's behavior.
+    pub hang_budget_secs: Option<u64>,
 }
 
 /// The configured outcome for a call into a stubbed or unimplemented export
@@ -569,6 +575,7 @@ mod tests {
         assert_eq!(parsed.determinism.epoch, None);
         assert_eq!(parsed.determinism.seed, None);
         assert_eq!(parsed.runtime.stub_disposition, StubDisposition::Terminate);
+        assert_eq!(parsed.runtime.hang_budget_secs, None);
     }
 
     #[test]
@@ -630,6 +637,41 @@ mod tests {
     fn an_unknown_stub_disposition_fails_to_parse() {
         let toml_text = "[runtime]\nstub_disposition = \"abort-everything\"\n";
         assert!(toml::from_str::<AppConfig>(toml_text).is_err());
+    }
+
+    #[test]
+    fn the_runtime_section_carries_the_hang_budget() {
+        // Issue #53: the budget spells in whole seconds under `[runtime]`;
+        // a run that spells neither stays unbounded, today's behavior.
+        let cfg: AppConfig =
+            toml::from_str("[runtime]\nhang_budget_secs = 5\n").expect("the budget parses");
+        assert_eq!(cfg.runtime.hang_budget_secs, Some(5));
+
+        let empty: AppConfig = toml::from_str("").expect("an empty config parses");
+        assert_eq!(empty.runtime.hang_budget_secs, None);
+    }
+
+    #[test]
+    fn the_hang_budget_round_trips() {
+        let mut cfg = AppConfig::default();
+        cfg.runtime.hang_budget_secs = Some(5);
+        let written = toml::to_string_pretty(&cfg).expect("the budget serializes");
+        let parsed: AppConfig = toml::from_str(&written).expect("the written budget parses");
+        assert_eq!(parsed.runtime.hang_budget_secs, Some(5));
+    }
+
+    #[test]
+    fn an_unknown_hang_budget_fails_to_parse() {
+        for toml_text in [
+            "[runtime]\nhang_budget_secs = \"a minute and a half\"\n",
+            "[runtime]\nhang_budget_secs = -1\n",
+            "[runtime]\nhang_budget_secs = 1.5\n",
+        ] {
+            assert!(
+                toml::from_str::<AppConfig>(toml_text).is_err(),
+                "for {toml_text}"
+            );
+        }
     }
 
     #[test]

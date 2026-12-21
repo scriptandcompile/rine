@@ -658,10 +658,29 @@ pub fn run(exe_path: &Path, cli: &Cli) -> Result<std::convert::Infallible, RunEr
     let main_entry = image.base().as_usize() as u64 + parsed.pe.entry as u64;
     rine_types::dev_notify!(on_thread_created(-2, main_tid, main_entry));
 
-    // 6. Execute the PE entry point.
+    // 6. Execute the PE entry point. The run's hang budget (issue #53) arms
+    // at this exec seam: a guest still holding the entry point when the
+    // budget expires leaves by the launcher's failure exit — stop report
+    // plus failure code — and the exit seam the staged record rode already
+    // writes that stop to the record. An absent budget leaves the run
+    // unbounded, today's behavior; the budget owns the run only until
+    // entry returns.
+    let hang_budget = rine_types::hang_budget::HangBudget::arm(
+        app_config.runtime.hang_budget_secs,
+        |secs| {
+            eprintln!("{}", rine_types::hang_budget::stop_diagnostic(secs));
+            std::process::exit(rine_types::hang_budget::LAUNCHER_FAILURE_EXIT_CODE);
+        },
+    );
     let exit_code = rine_common_kernel32::process::run_with_unhandled_exception_filter(|| {
         entry::execute(&image, &parsed)
     })?;
+    // The entry point returned: the budget no longer owns the run. (The
+    // paths that fail the run above drop the budget, and the drop stands
+    // the watchdog down the same way.)
+    if let Some(budget) = hang_budget {
+        budget.cancel();
+    }
     rine_types::dev_notify!(on_thread_exited(main_tid, exit_code as u32));
 
     // ProcessExited + shutdown are normally handled by ExitProcess
@@ -830,7 +849,10 @@ fn spawn_rine32(
 ) -> Result<std::process::Child, std::io::Error> {
     let mut command = Command::new(helper_path);
     // The helper's `exe_args` is a trailing catch-all, so its own options
-    // must precede the guest path (issue #49).
+    // must precede the guest path (issue #49). The whole config arrives,
+    // and with it the run's hang budget (issue #53): the helper arms the
+    // budget at its own exec seam, so a wedged x86 guest stops with the
+    // helper's failure exit long before the launcher's wait ends.
     if let Some(path) = config_file {
         command.arg(format!("--config={}", path.display()));
     }

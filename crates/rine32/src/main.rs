@@ -560,9 +560,24 @@ fn run(
     let main_entry = image.base().as_usize() as u64 + parsed.pe.entry as u64;
     rine_types::dev_notify!(on_thread_created(-2, main_tid, main_entry));
 
+    // The run's hang budget (issue #53) arms at this exec seam, exactly as
+    // the launcher arms it: the budget arrives in the same config file the
+    // launcher forwarded (or the per-app config it read), and an x86 guest
+    // stopped on its budget leaves through the helper's failure exit, the
+    // way the launcher propagates that code.
+    let hang_budget = rine_types::hang_budget::HangBudget::arm(
+        app_config.runtime.hang_budget_secs,
+        |secs| {
+            eprintln!("{}", rine_types::hang_budget::stop_diagnostic(secs));
+            std::process::exit(rine_types::hang_budget::LAUNCHER_FAILURE_EXIT_CODE);
+        },
+    );
     let exit_code = rine_common_kernel32::process::run_with_unhandled_exception_filter(|| {
         entry::execute(&image, &parsed)
     })?;
+    if let Some(budget) = hang_budget {
+        budget.cancel();
+    }
     rine_types::dev_notify!(on_thread_exited(main_tid, exit_code as u32));
     // ProcessExited + channel close live here for guests that return from
     // their entry point.  The exit()-style guest is covered by the

@@ -123,9 +123,11 @@ run's config file through `RINE_CONFIG_FILE`, so `[filesystem.drives]`,
 `default_root` and non-ASCII host paths map a guest drive letter in the guest
 file layer; the `[determinism]` section — fixed clock epoch and seed knob —
 and the virtual clock behind it landed as #52, the kernel32 time exports
-answering from one clock instead of the host wall clock;
-per-run hang budget at the exec seam; port the `golden-harness` branch's
-canonical-env knobs (`RINE_CANONICAL_OS_BUILD` etc.) onto main.
+answering from one clock instead of the host wall clock; a `[runtime]` hang
+budget landed as #53, the exec seam stopping a guest that outlives the
+budget through the launcher's failure exit, and the x86 helper runtime
+arming the same budget for the dispatch lane; port the `golden-harness`
+branch's canonical-env knobs (`RINE_CANONICAL_OS_BUILD` etc.) onto main.
 
 ### R6 — Provider ABI as hook/mock framework
 
