@@ -266,6 +266,7 @@ mod tests {
     #[test]
     #[serial(canonical_env_knobs)]
     fn a_malformed_knob_names_its_variable() {
+        #[allow(clippy::type_complexity)]
         let cases: &[((Option<&str>, Option<&str>, Option<&str>), &str)] = &[
             ((Some("not a build"), None, None), ENV_CANONICAL_OS_BUILD),
             ((Some("banana"), None, None), ENV_CANONICAL_OS_BUILD),
