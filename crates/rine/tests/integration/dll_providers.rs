@@ -189,22 +189,31 @@ fn override_provider_library() -> PathBuf {
 }
 
 /// Stages a `--config` file registering the v2 override provider for
-/// `kernel32.dll` in the search order, and optionally the v1 fixture
-/// provider stacked ahead of it: one run loads an ABI v1 provider beside
-/// the v2 one, the provider's own `GetVersion` losing to the override.
-fn stage_override_provider_config(dir: &Path, stacks_the_v1_provider: bool) -> PathBuf {
+/// `kernel32.dll` — in the search order or, with `names_dll_in_search_order`
+/// false, leaving the DLL out of the search order so the built-ins fill
+/// common slots — and optionally the v1 fixture provider stacked beside it:
+/// one run loads an ABI v1 provider beside the v2 one, the provider's own
+/// `GetVersion` losing to the override.
+fn stage_override_provider_config(
+    dir: &Path,
+    stacks_the_v1_provider: bool,
+    names_dll_in_search_order: bool,
+) -> PathBuf {
     let so = override_provider_library();
     let so = so.to_str().expect("a temp path that is plain UTF-8");
+    let search_order = if names_dll_in_search_order {
+        "[dll]\nsearch_order = [\"kernel32.dll\"]\n\n"
+    } else {
+        ""
+    };
     let body = if stacks_the_v1_provider {
         let v1_so = provider_library();
         let v1_so = v1_so.to_str().expect("a temp path that is plain UTF-8");
         format!(
-            "[dll]\nsearch_order = [\"kernel32.dll\"]\n\n[[dll.providers]]\nso = \"{v1_so}\"\ndll_names = [\"kernel32.dll\"]\n\n[[dll.providers]]\nso = \"{so}\"\ndll_names = [\"kernel32.dll\"]\n"
+            "{search_order}[[dll.providers]]\nso = \"{v1_so}\"\ndll_names = [\"kernel32.dll\"]\n\n[[dll.providers]]\nso = \"{so}\"\ndll_names = [\"kernel32.dll\"]\n"
         )
     } else {
-        format!(
-            "[dll]\nsearch_order = [\"kernel32.dll\"]\n\n[[dll.providers]]\nso = \"{so}\"\ndll_names = [\"kernel32.dll\"]\n"
-        )
+        format!("{search_order}[[dll.providers]]\nso = \"{so}\"\ndll_names = [\"kernel32.dll\"]\n")
     };
     let path = dir.join("override_provider_config.toml");
     fs::write(&path, body).expect("the override provider config is writable");
@@ -214,12 +223,17 @@ fn stage_override_provider_config(dir: &Path, stacks_the_v1_provider: bool) -> P
 fn run_guest_with_override_config(
     guest: &Path,
     stacks_the_v1_provider: bool,
+    names_dll_in_search_order: bool,
 ) -> std::process::Output {
     let home = unique_temp_dir("override-home");
     let scratch = unique_temp_dir("override-scratch");
     let record = unique_temp_dir("override-record").join("run.json");
     let config_dir = unique_temp_dir("override-config");
-    let config = stage_override_provider_config(&config_dir, stacks_the_v1_provider);
+    let config = stage_override_provider_config(
+        &config_dir,
+        stacks_the_v1_provider,
+        names_dll_in_search_order,
+    );
     let config_arg = config.to_str().expect("a temp path that is plain UTF-8");
 
     run_rine_with_env(
@@ -238,7 +252,7 @@ fn a_v2_provider_override_answers_the_guests_named_import_through_the_bound_iat(
     require_x86_helper();
     let guest = fixture("override_provider");
 
-    let output = run_guest_with_override_config(&guest, false);
+    let output = run_guest_with_override_config(&guest, false, true);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(
         output.status.code(),
@@ -265,7 +279,7 @@ fn the_v2_override_wins_the_slot_a_v1_provider_also_supplies() {
     require_x86_helper();
     let guest = fixture("override_provider");
 
-    let output = run_guest_with_override_config(&guest, true);
+    let output = run_guest_with_override_config(&guest, true, true);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(
         output.status.code(),
@@ -280,6 +294,34 @@ fn the_v2_override_wins_the_slot_a_v1_provider_also_supplies() {
     assert!(
         stdout.contains(BUILTIN_SLOT_ANSWER),
         "the v1 provider beside the v2 one leaves the remaining exports alone, got: {stdout}"
+    );
+}
+
+#[test]
+fn an_override_entry_takes_its_slot_when_search_order_leaves_the_dll_unnamed() {
+    // The #57 search_order gate decides which supplier fills a common slot;
+    // the #58 precedence rule says an override entry wins its slot
+    // regardless of registration order. A run whose search order leaves
+    // `kernel32.dll` unnamed still binds the guest's overridden import to
+    // the provider's override entry, and the built-ins fill the rest.
+    require_x86_helper();
+    let guest = fixture("override_provider");
+
+    let output = run_guest_with_override_config(&guest, false, false);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the ungated override run must reach its guest, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains(OVERRIDE_ANSWER),
+        "an override entry must win its slot ahead of the built-ins, got: {stdout}"
+    );
+    assert!(
+        stdout.contains(BUILTIN_SLOT_ANSWER),
+        "the built-ins keep the slots the search order leaves unnamed, got: {stdout}"
     );
 }
 

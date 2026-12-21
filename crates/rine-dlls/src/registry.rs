@@ -397,16 +397,9 @@ impl DllRegistry {
         // export, however that export was supplied: this is the single
         // resolution-precedence rule, not a special case at call sites
         // (issue #58).
+        if let Some(result) = self.consult_overrides(&key, |module| lookup_in_module(module, name))
         {
-            let overrides = self
-                .overrides
-                .read()
-                .expect("dll registry read lock poisoned in resolve_by_name overrides");
-            if let Some(module) = overrides.get(key.as_str())
-                && let Some(result) = lookup_in_module(module, name)
-            {
-                return result;
-            }
+            return result;
         }
 
         let dlls = self
@@ -428,16 +421,14 @@ impl DllRegistry {
         let key = normalize_dll_name(dll);
         self.ensure_dll_loaded(&key);
 
-        {
-            let overrides = self
-                .overrides
-                .read()
-                .expect("dll registry read lock poisoned in resolve_by_ordinal overrides");
-            if let Some(module) = overrides.get(key.as_str())
-                && let Some(&func) = module.by_ordinal.get(&ordinal)
-            {
-                return LookupResult::Found(func);
-            }
+        if let Some(result) = self.consult_overrides(&key, |module| {
+            module
+                .by_ordinal
+                .get(&ordinal)
+                .copied()
+                .map(LookupResult::Found)
+        }) {
+            return result;
         }
 
         let dlls = self
@@ -743,6 +734,25 @@ fn lookup_in_module(module: &DllModule, name: &str) -> Option<LookupResult> {
     } else {
         LookupResult::Found(func)
     })
+}
+
+/// A DLL's override table consults for the first lookup that answers the
+/// slot, the closure naming which lane of the table to read: an override
+/// entry answers ahead of every supplier that DLL's export comes from
+/// (issue #58). The table's read lock never nests beside the DLL modules'
+/// lock, so the two lookups take it in sequence.
+impl DllRegistry {
+    fn consult_overrides<T>(
+        &self,
+        key: &str,
+        lookup: impl FnOnce(&DllModule) -> Option<T>,
+    ) -> Option<T> {
+        let overrides = self
+            .overrides
+            .read()
+            .expect("dll registry read lock poisoned consulting provider overrides");
+        overrides.get(key).and_then(lookup)
+    }
 }
 
 /// Overlay a provider's module onto the DLL's earlier modules, or install
@@ -1328,6 +1338,7 @@ mod tests {
     static STACKED_CALLED: AtomicUsize = AtomicUsize::new(0);
     static SPIED_CALLED: AtomicUsize = AtomicUsize::new(0);
     static BASE_SPIED_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static OVERRIDE_STUB_CALLED: AtomicUsize = AtomicUsize::new(0);
 
     macro_rules! counting_slot {
         ($name:ident, $counter:ident) => {
@@ -1351,7 +1362,7 @@ mod tests {
     counting_slot!(stacked_slot, STACKED_CALLED);
     counting_slot!(spied_slot, SPIED_CALLED);
     counting_slot!(base_spied_slot, BASE_SPIED_CALLED);
-    counting_slot!(override_stub_slot, OVERRIDE_NAMED_CALLED);
+    counting_slot!(override_stub_slot, OVERRIDE_STUB_CALLED);
 
     struct OverrideBasePlugin;
 
@@ -1472,6 +1483,11 @@ mod tests {
                 LookupResult::Stub(_)
             ),
             "the override entry's own status mark rides the slot"
+        );
+        assert_eq!(
+            OVERRIDE_STUB_CALLED.load(Ordering::SeqCst),
+            0,
+            "resolving the stub slot hands back its address without calling it"
         );
 
         let slot = reg.resolve_by_ordinal("overlapped.dll", 79).as_ptr();

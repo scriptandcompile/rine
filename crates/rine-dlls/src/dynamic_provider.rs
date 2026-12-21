@@ -243,6 +243,13 @@ pub enum DynamicProviderLoadError {
 
     #[error("dynamic provider library {path} contains a null pointer for {field}")]
     NullField { path: PathBuf, field: &'static str },
+
+    #[error("dynamic provider library {path} declares unknown role {value} in {field}")]
+    UnknownRole {
+        path: PathBuf,
+        field: &'static str,
+        value: u32,
+    },
 }
 
 // SAFETY: exported metadata is immutable after construction and points either
@@ -483,34 +490,11 @@ unsafe fn resolve_descriptor(
     path: &Path,
     descriptor: &DynamicProviderDescriptor,
 ) -> Result<ResolvedDynamicProvider, DynamicProviderLoadError> {
-    if descriptor.abi_version != DYNAMIC_PROVIDER_ABI_VERSION {
-        return Err(DynamicProviderLoadError::AbiVersionMismatch {
-            path: path.to_path_buf(),
-            expected: DYNAMIC_PROVIDER_ABI_VERSION,
-            found: descriptor.abi_version,
-        });
-    }
-
-    let expected_arch = DynamicProviderArch::current();
-    if descriptor.arch != expected_arch {
-        return Err(DynamicProviderLoadError::ArchMismatch {
-            path: path.to_path_buf(),
-            expected: expected_arch,
-            found: descriptor.arch,
-        });
-    }
-
-    let provider_name = read_c_string(path, descriptor.provider_name, "provider_name")?;
-    let dll_ptrs = read_ptr_slice(
-        path,
-        descriptor.dll_names,
-        descriptor.dll_count,
-        "dll_names",
-    )?;
-    let dll_names = dll_ptrs
-        .iter()
-        .map(|dll_name| read_c_string(path, *dll_name, "dll_name"))
-        .collect::<Result<Vec<_>, _>>()?;
+    // SAFETY: the entrypoint lookup that picked this path named the v1 entry
+    // layout, and the caller promised a valid descriptor.
+    let (provider_name, dll_names) = unsafe {
+        resolve_descriptor_gates_and_names(path, descriptor, DYNAMIC_PROVIDER_ABI_VERSION)
+    }?;
 
     let exports = read_ptr_slice(path, descriptor.exports, descriptor.export_count, "exports")?
         .iter()
@@ -531,10 +515,43 @@ unsafe fn resolve_descriptor_v2(
     path: &Path,
     descriptor: &DynamicProviderDescriptor,
 ) -> Result<ResolvedDynamicProvider, DynamicProviderLoadError> {
-    if descriptor.abi_version != DYNAMIC_PROVIDER_ABI_VERSION_V2 {
+    // SAFETY: the entrypoint lookup that picked this path named the v2 entry
+    // layout, and the caller promised a valid descriptor.
+    let (provider_name, dll_names) = unsafe {
+        resolve_descriptor_gates_and_names(path, descriptor, DYNAMIC_PROVIDER_ABI_VERSION_V2)
+    }?;
+
+    // The entrypoint lookup named the entry layout; read the table as v2.
+    let exports = read_ptr_slice(
+        path,
+        descriptor.exports as *const DynamicProviderExportV2,
+        descriptor.export_count,
+        "exports",
+    )?
+    .iter()
+    .map(|export| resolve_export_v2(path, export))
+    .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(ResolvedDynamicProvider {
+        provider_name,
+        dll_names,
+        exports,
+    })
+}
+
+/// The shape v1 and v2 provider descriptor reads share: the version gate
+/// pinned to the ABI the caller names, the arch gate, and the provider's
+/// name table. The entry types differ between the ABIs, so each caller reads
+/// its own `exports` table (issue #58).
+unsafe fn resolve_descriptor_gates_and_names(
+    path: &Path,
+    descriptor: &DynamicProviderDescriptor,
+    expected_abi: u32,
+) -> Result<(String, Vec<String>), DynamicProviderLoadError> {
+    if descriptor.abi_version != expected_abi {
         return Err(DynamicProviderLoadError::AbiVersionMismatch {
             path: path.to_path_buf(),
-            expected: DYNAMIC_PROVIDER_ABI_VERSION_V2,
+            expected: expected_abi,
             found: descriptor.abi_version,
         });
     }
@@ -560,22 +577,7 @@ unsafe fn resolve_descriptor_v2(
         .map(|dll_name| read_c_string(path, *dll_name, "dll_name"))
         .collect::<Result<Vec<_>, _>>()?;
 
-    // The entrypoint lookup named the entry layout; read the table as v2.
-    let exports = read_ptr_slice(
-        path,
-        descriptor.exports as *const DynamicProviderExportV2,
-        descriptor.export_count,
-        "exports",
-    )?
-    .iter()
-    .map(|export| resolve_export_v2(path, export))
-    .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(ResolvedDynamicProvider {
-        provider_name,
-        dll_names,
-        exports,
-    })
+    Ok((provider_name, dll_names))
 }
 
 fn resolve_export(
@@ -600,6 +602,21 @@ fn resolve_export_v2(
     path: &Path,
     export: &DynamicProviderExportV2,
 ) -> Result<ResolvedDynamicExport, DynamicProviderLoadError> {
+    // The wire carries the role as a plain integer: a C provider puts any
+    // value there, and only the discriminants `DynamicProviderExportRole`
+    // lists (1..=3) are sound to read as that enum. Validate the raw value
+    // before the entry's role is read as the enum, so a malformed entry is
+    // rejected at load with the offending field named.
+    let raw_role =
+        unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(export.role).cast::<u32>()) };
+    if !matches!(raw_role, 1..=3) {
+        return Err(DynamicProviderLoadError::UnknownRole {
+            path: path.to_path_buf(),
+            field: "export.role",
+            value: raw_role,
+        });
+    }
+
     let export_name = named_export_name(path, export.kind, export.export_name)?;
 
     // A call-through entry without the original-function slot it would
@@ -1005,6 +1022,38 @@ mod tests {
                     if field == "export.original_slot"
             ),
             "a call-through entry without its original slot must name the field, got: {result:?}",
+        );
+    }
+
+    #[test]
+    fn resolve_descriptor_v2_rejects_an_unknown_role_value() {
+        // A C provider writes the role as a plain integer, so any value can
+        // travel there. The load must reject a value no role spells, naming
+        // the field, rather than hand an invalid discriminant to the host as
+        // a defined enum.
+        let mut entry = v2_entry(
+            c"kernel32.dll".as_ptr(),
+            c"GetVersion".as_ptr(),
+            DynamicProviderExportRole::Override,
+            std::ptr::null_mut(),
+        );
+        unsafe {
+            core::ptr::write_unaligned(core::ptr::addr_of_mut!(entry.role).cast::<u32>(), 0);
+        }
+        let descriptor = make_minimal_v2_descriptor(
+            DYNAMIC_PROVIDER_ABI_VERSION_V2,
+            std::ptr::addr_of!(entry),
+            1,
+        );
+
+        let result = unsafe { resolve_descriptor_v2(Path::new("fake-v2.so"), &descriptor) };
+        assert!(
+            matches!(
+                result,
+                Err(DynamicProviderLoadError::UnknownRole { field, value, .. })
+                    if field == "export.role" && value == 0
+            ),
+            "a role value no role spells must name the offending field, got: {result:?}",
         );
     }
 
