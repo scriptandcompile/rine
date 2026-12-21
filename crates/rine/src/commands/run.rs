@@ -388,6 +388,12 @@ fn stage_run_provenance(
 pub fn run(exe_path: &Path, cli: &Cli) -> Result<std::convert::Infallible, RunError> {
     info!(exe = %exe_path.display(), "loading PE");
 
+    // The canonical-environment manifest (issue #54) validates at startup:
+    // a malformed or contradictory knob fails the run here, before any
+    // state exists, with a diagnostic naming the offending variable.
+    rine_types::canonical_env::canonical_environment_from_environment()
+        .map_err(RunError::CanonicalEnvironment)?;
+
     // Hand every DLL plugin the launcher's exit-code stage, so a plugin's
     // own `TerminateProcess` leaves the run through the staged run record
     // (issue #30). See `set_host_process_exit_hook`.
@@ -701,6 +707,9 @@ pub fn run(exe_path: &Path, cli: &Cli) -> Result<std::convert::Infallible, RunEr
 pub enum RunError {
     #[error("{0}")]
     Config(#[source] ConfigError),
+
+    #[error("{0}")]
+    CanonicalEnvironment(#[from] rine_types::canonical_env::CanonicalEnvironmentError),
 
     #[error("{}", run_record::no_destination_diagnostic())]
     NoRunRecordDestination,

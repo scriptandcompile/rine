@@ -81,6 +81,8 @@ impl RegistryStore {
             RegistryValue::String("C:\\Users\\user\\AppData\\Local".into()),
         );
 
+        pin_canonical_environment(&mut hklm);
+
         roots.insert(HKEY_LOCAL_MACHINE, hklm);
         roots.insert(HKEY_CURRENT_USER, hkcu);
         roots.insert(HKEY_CLASSES_ROOT, RegistryKey::new());
@@ -220,6 +222,41 @@ fn populate_hklm(root: &mut RegistryKey, ver: VersionDefaults) {
         "CommonFilesDir".into(),
         RegistryValue::String("C:\\Program Files\\Common Files".into()),
     );
+
+    pin_canonical_environment(root);
+}
+
+const CURRENT_VERSION_PATH: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+const CODE_PAGE_PATH: &str = "SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage";
+
+/// The canonical-environment manifest (issue #54) pins what the guest
+/// reads for its OS build and ANSI code page: a pinned build number
+/// overwrites both `CurrentBuild` values and a pinned code page overwrites
+/// `ACP`, over whatever defaults the store started with. A malformed knob
+/// fails the run at the launcher, which is the only party that can report
+/// it: the store re-parses the manifest defensively and seeds nothing when
+/// the parse chokes.
+fn pin_canonical_environment(root: &mut RegistryKey) {
+    let Ok(manifest) = rine_types::canonical_env::canonical_environment_from_environment() else {
+        return;
+    };
+
+    if let Some(build) = manifest.os_build() {
+        let current_version = root.create_subkey(CURRENT_VERSION_PATH);
+        current_version.set_value(
+            "CurrentBuild".into(),
+            RegistryValue::String(build.to_owned()),
+        );
+        current_version.set_value(
+            "CurrentBuildNumber".into(),
+            RegistryValue::String(build.to_owned()),
+        );
+    }
+
+    if let Some(page) = manifest.code_page() {
+        let code_page = root.create_subkey(CODE_PAGE_PATH);
+        code_page.set_value("ACP".into(), RegistryValue::String(page.to_string()));
+    }
 }
 
 fn populate_hkcu(root: &mut RegistryKey) {
@@ -279,7 +316,12 @@ struct RegistryStoreSnapshot {
 
 fn snapshot_to_store(snap: RegistryStoreSnapshot) -> RegistryStore {
     let mut roots = HashMap::new();
-    roots.insert(HKEY_LOCAL_MACHINE, snap.hklm);
+    // A persisted registry file from before a canonical knob was set must
+    // not outrank the knob: pin the hives again after reading the file, so
+    // the values this run names win.
+    let mut hklm = snap.hklm;
+    pin_canonical_environment(&mut hklm);
+    roots.insert(HKEY_LOCAL_MACHINE, hklm);
     roots.insert(HKEY_CURRENT_USER, snap.hkcu);
     roots.insert(HKEY_CLASSES_ROOT, snap.hkcr);
     roots.insert(HKEY_USERS, snap.hku);
@@ -608,5 +650,132 @@ mod tests {
                 .map(|v| matches!(v, RegistryValue::Dword(99)))
         });
         assert_eq!(val, Some(Some(true)));
+    }
+
+    fn registry_string(store: &RegistryStore, path: &str, name: &str) -> Option<String> {
+        store
+            .with_root(HKEY_LOCAL_MACHINE, |root| {
+                root.open_subkey(path)
+                    .and_then(|k| k.get_value(name))
+                    .and_then(|v| match v {
+                        RegistryValue::String(s) => Some(s.clone()),
+                        _ => None,
+                    })
+            })
+            .flatten()
+    }
+
+    // SAFETY: the canonical knobs are read only by these tests and the
+    // seeding store, never concurrently.
+    #[test]
+    #[serial]
+    fn canonical_knobs_pin_the_build_and_code_page() {
+        unsafe {
+            std::env::set_var(rine_types::canonical_env::ENV_CANONICAL_OS_BUILD, "22631");
+            std::env::set_var(rine_types::canonical_env::ENV_CANONICAL_CODE_PAGE, "65001");
+        }
+        let store = RegistryStore::new();
+        unsafe {
+            std::env::remove_var(rine_types::canonical_env::ENV_CANONICAL_OS_BUILD);
+            std::env::remove_var(rine_types::canonical_env::ENV_CANONICAL_CODE_PAGE);
+        }
+
+        let current = registry_string(&store, CURRENT_VERSION_PATH, "CurrentBuild");
+        assert_eq!(current.as_deref(), Some("22631"));
+        let number = registry_string(&store, CURRENT_VERSION_PATH, "CurrentBuildNumber");
+        assert_eq!(number.as_deref(), Some("22631"));
+        let acp = registry_string(&store, CODE_PAGE_PATH, "ACP");
+        assert_eq!(acp.as_deref(), Some("65001"));
+        // The manifest names one code page, the ANSI page; the OEM page
+        // keeps today's default.
+        let oem = registry_string(&store, CODE_PAGE_PATH, "OEMCP");
+        assert_eq!(oem.as_deref(), Some("437"));
+    }
+
+    #[test]
+    #[serial]
+    fn no_canonical_knobs_keep_todays_defaults() {
+        unsafe {
+            std::env::remove_var(rine_types::canonical_env::ENV_CANONICAL_OS_BUILD);
+            std::env::remove_var(rine_types::canonical_env::ENV_CANONICAL_CODE_PAGE);
+        }
+        let store = RegistryStore::new();
+        let current = registry_string(&store, CURRENT_VERSION_PATH, "CurrentBuild");
+        assert_eq!(current.as_deref(), Some("19045"));
+        let acp = registry_string(&store, CODE_PAGE_PATH, "ACP");
+        assert_eq!(acp.as_deref(), Some("1252"));
+    }
+
+    #[test]
+    #[serial]
+    fn a_malformed_canonical_knob_keeps_todays_defaults() {
+        // The launcher failed runs on malformed knobs at startup already,
+        // so the seeding keeps the defaults and reports nothing.
+        unsafe {
+            std::env::set_var(
+                rine_types::canonical_env::ENV_CANONICAL_CODE_PAGE,
+                "not-a-page",
+            );
+        }
+        let store = RegistryStore::new();
+        unsafe {
+            std::env::remove_var(rine_types::canonical_env::ENV_CANONICAL_CODE_PAGE);
+        }
+        let acp = registry_string(&store, CODE_PAGE_PATH, "ACP");
+        assert_eq!(acp.as_deref(), Some("1252"));
+    }
+
+    #[test]
+    #[serial]
+    fn canonical_knobs_outrank_the_version_defaults() {
+        unsafe {
+            std::env::set_var(rine_types::canonical_env::ENV_CANONICAL_OS_BUILD, "12345");
+        }
+        let store = load_registry_store(
+            &unique_policy_path("canonical-pin"),
+            WindowsVersion::Win7,
+            PersistencePolicy::InMemory,
+        );
+        unsafe {
+            std::env::remove_var(rine_types::canonical_env::ENV_CANONICAL_OS_BUILD);
+        }
+        let current = registry_string(&store, CURRENT_VERSION_PATH, "CurrentBuild");
+        assert_eq!(current.as_deref(), Some("12345"));
+        // The version default still names everything the knob did not pin.
+        let name = registry_string(&store, CURRENT_VERSION_PATH, "ProductName");
+        assert_eq!(name.as_deref(), Some("Windows 7 Professional"));
+    }
+
+    #[test]
+    #[serial]
+    fn canonical_knobs_outrank_a_persisted_registry_file() {
+        // One persisting run writes its defaults, and the re-read of that
+        // file must not let the stored defaults outrank the knobs this run
+        // names: the file is older than the pin.
+        let path = unique_policy_path("canonical-repin");
+        let _ = load_registry_store(&path, WindowsVersion::Win10, PersistencePolicy::Persist);
+        assert!(
+            path.exists(),
+            "a persisting run writes the JSON file behind its store"
+        );
+        unsafe {
+            std::env::set_var(rine_types::canonical_env::ENV_CANONICAL_OS_BUILD, "22631");
+            std::env::set_var(rine_types::canonical_env::ENV_CANONICAL_CODE_PAGE, "65001");
+        }
+        let store = load_registry_store(&path, WindowsVersion::Win10, PersistencePolicy::Persist);
+        unsafe {
+            std::env::remove_var(rine_types::canonical_env::ENV_CANONICAL_OS_BUILD);
+            std::env::remove_var(rine_types::canonical_env::ENV_CANONICAL_CODE_PAGE);
+        }
+        assert_eq!(
+            registry_string(&store, CURRENT_VERSION_PATH, "CurrentBuild").as_deref(),
+            Some("22631"),
+            "a pinned build outranks the stored one"
+        );
+        assert_eq!(
+            registry_string(&store, CODE_PAGE_PATH, "ACP").as_deref(),
+            Some("65001"),
+            "a pinned code page outranks the stored one"
+        );
     }
 }

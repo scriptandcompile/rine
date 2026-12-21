@@ -7,3 +7,6 @@ description = "Shared process environment runtime for rine"
 
 [dependencies]
 rine-types = { workspace = true, features = ["config"] }
+
+[dev-dependencies]
+serial_test = { workspace = true }

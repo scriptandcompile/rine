@@ -291,6 +291,9 @@ enum Run32Error {
     #[error("{0}")]
     Config(#[from] ConfigError),
 
+    #[error("{0}")]
+    CanonicalEnvironment(#[from] rine_types::canonical_env::CanonicalEnvironmentError),
+
     #[error("{}", run_record::no_destination_diagnostic())]
     NoRunRecordDestination,
 
@@ -371,6 +374,14 @@ fn run(
     named_config: Option<&Path>,
 ) -> Result<i32, Run32Error> {
     let dev_bridge = DevBridge::init_from_env("rine32");
+
+    // The canonical-environment manifest (issue #54) validates at startup:
+    // a malformed or contradictory knob fails the run here, before any
+    // state exists, with a diagnostic naming the offending variable. The
+    // helper reads its own environment, so a helper run started directly
+    // validates the same knobs the launcher would have seen.
+    rine_types::canonical_env::canonical_environment_from_environment()
+        .map_err(Run32Error::CanonicalEnvironment)?;
 
     // Hand every DLL plugin the launcher's exit-code stage, so a plugin's
     // own `TerminateProcess` leaves the run through the staged run record

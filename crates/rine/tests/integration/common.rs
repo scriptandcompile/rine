@@ -66,6 +66,15 @@ fn without_harness_logging(cmd: &mut Command) {
     cmd.env_remove("RUST_LOG");
 }
 
+/// A canonical-env knob (issue #54) exported by the harness shell must not
+/// leak into a guest run: a lane that pins knobs names them in its own env
+/// arguments, so every other run starts with no knob set at all.
+fn without_stray_canonical_knobs(cmd: &mut Command) {
+    cmd.env_remove("RINE_CANONICAL_OS_BUILD");
+    cmd.env_remove("RINE_CANONICAL_LOCALE");
+    cmd.env_remove("RINE_CANONICAL_CODE_PAGE");
+}
+
 /// Runs rine with stdout and stderr captured, but never waits forever: a
 /// wedged guest run (a hung x86 helper child once stalled the whole suite
 /// for hours) fails its own test instead of stalling every other one. The
@@ -163,6 +172,7 @@ pub fn run_rine(fixture_path: &Path, extra_args: &[&str]) -> Output {
         cmd.arg(arg);
     }
     without_harness_logging(&mut cmd);
+    without_stray_canonical_knobs(&mut cmd);
     if fixture_arch() == "x86"
         && std::env::var_os("RINE_RINE32_HELPER").is_none()
         && let Some(helper) = x86_helper()
@@ -181,6 +191,7 @@ pub fn run_rine_flags(flags: &[&str]) -> Output {
         cmd.arg(flag);
     }
     without_harness_logging(&mut cmd);
+    without_stray_canonical_knobs(&mut cmd);
     run_with_bounded_time(cmd)
 }
 
@@ -196,6 +207,7 @@ pub fn run_rine_with_env(
         cmd.arg(arg);
     }
     without_harness_logging(&mut cmd);
+    without_stray_canonical_knobs(&mut cmd);
     if fixture_arch() == "x86"
         && std::env::var_os("RINE_RINE32_HELPER").is_none()
         && let Some(helper) = x86_helper()

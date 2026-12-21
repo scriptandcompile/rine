@@ -2,6 +2,8 @@
 
 #[path = "integration/api_call.rs"]
 mod api_call;
+#[path = "integration/canonical_env.rs"]
+mod canonical_env;
 #[path = "integration/cli.rs"]
 mod cli;
 #[path = "integration/clock.rs"]

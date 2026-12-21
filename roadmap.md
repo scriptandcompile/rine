@@ -39,7 +39,7 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
-| R5 | **Hermetic runs + determinism knobs** — no `$HOME` writes, virtual clock, seeded RNG | `rine-types`, `rine-config`, `rine-common-*` (time/env) | R1 | design landed as #48; cherry-pick `golden-harness`'s canonical-env piece only |
+| R5 | **Hermetic runs + determinism knobs** — no `$HOME` writes, virtual clock, seeded RNG | `rine-types`, `rine-config`, `rine-common-*` (time/env) | R1 | design landed as #48; hermetic config, drive mapping, the clock, the hang budget and the canonical-env knobs landed as #49–#54; the seeded RNG lane and the golden-harness theme split remain |
 | R6 | **Provider ABI as hook/mock framework** — per-export overrides and call-through spies | `rine-dlls`, `rine-runtime-core`, `rine-types` | R2 | ABI v2 sketch: override + call-through descriptors |
 | R7 | **Embedding API** — a typed session builder for driving rine from Rust | `rine` (lib target) | R4, R5 | API sketch mirroring `run.rs:347-546` as a struct |
 | R8 | **State snapshots + queries** — handles, regions and registries become answers on the dev socket | `rine-runtime-core`, `rine-types`, `rine-channel` | R4 | define the query schema; region-map dump first |
@@ -126,8 +126,12 @@ and the virtual clock behind it landed as #52, the kernel32 time exports
 answering from one clock instead of the host wall clock; a `[runtime]` hang
 budget landed as #53, the exec seam stopping a guest that outlives the
 budget through the launcher's failure exit, and the x86 helper runtime
-arming the same budget for the dispatch lane; port the `golden-harness`
-branch's canonical-env knobs (`RINE_CANONICAL_OS_BUILD` etc.) onto main.
+arming the same budget for the dispatch lane; and the `golden-harness`
+branch's canonical-environment manifest landed as #54, its three
+`RINE_CANONICAL_*` knobs pinning the OS build, locale and code page the
+guest reads from the registry defaults and the guest environment,
+validated at startup on both launchers. The golden standard theme
+harness stays on that branch for its own track.
 
 ### R6 — Provider ABI as hook/mock framework
 

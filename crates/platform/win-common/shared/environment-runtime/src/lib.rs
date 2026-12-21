@@ -81,6 +81,18 @@ impl EnvStore {
             ),
         );
 
+        // The canonical-environment manifest (issue #54) pins the locale
+        // the guest reads as its `LANG` variable. The launcher validated
+        // the manifest at startup and failed the run on a malformed knob,
+        // so a store that re-parses the knob and chokes just seeds nothing.
+        let pinned_locale = rine_types::canonical_env::canonical_environment_from_environment()
+            .map(|manifest| manifest.locale().map(str::to_owned))
+            .ok()
+            .flatten();
+        if let Some(locale) = pinned_locale {
+            vars.insert("LANG".into(), locale);
+        }
+
         Self { vars }
     }
 }
@@ -192,6 +204,8 @@ pub fn build_wide_block() -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
+    use serial_test::serial;
+
     use super::*;
 
     fn fresh_store() -> EnvStore {
@@ -206,6 +220,42 @@ mod tests {
         assert!(s.vars.contains_key("TEMP"));
         assert!(s.vars.contains_key("OS"));
         assert_eq!(s.vars.get("OS").unwrap(), "Windows_NT");
+    }
+
+    // SAFETY of the `set_var`/`remove_var` calls: the locale knob is read
+    // only by these tests and the seeding store, never concurrently.
+    #[test]
+    #[serial(canonical_locale_knob)]
+    fn no_canonical_locale_knobs_seed_no_lang_variable() {
+        unsafe { std::env::remove_var(rine_types::canonical_env::ENV_CANONICAL_LOCALE) };
+        let s = fresh_store();
+        assert!(
+            !s.vars.contains_key("LANG"),
+            "no knob, no variable: today's default, unchanged"
+        );
+    }
+
+    #[test]
+    #[serial(canonical_locale_knob)]
+    fn a_pinned_canonical_locale_seeds_the_guest_lang_variable() {
+        unsafe {
+            std::env::set_var(
+                rine_types::canonical_env::ENV_CANONICAL_LOCALE,
+                "ja_JP.UTF-8",
+            );
+        }
+        let s = fresh_store();
+        unsafe { std::env::remove_var(rine_types::canonical_env::ENV_CANONICAL_LOCALE) };
+        assert_eq!(s.vars.get("LANG").map(String::as_str), Some("ja-JP"));
+    }
+
+    #[test]
+    #[serial(canonical_locale_knob)]
+    fn a_malformed_canonical_locale_knob_keeps_todays_default() {
+        unsafe { std::env::set_var(rine_types::canonical_env::ENV_CANONICAL_LOCALE, "!@#") };
+        let s = fresh_store();
+        unsafe { std::env::remove_var(rine_types::canonical_env::ENV_CANONICAL_LOCALE) };
+        assert!(!s.vars.contains_key("LANG"));
     }
 
     #[test]
