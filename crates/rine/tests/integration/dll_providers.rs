@@ -13,6 +13,11 @@
 //! `role: Override` entry wins one named export ahead of every provider,
 //! the `override_provider` guest telling the override answer from the
 //! built-in answer for its other import.
+//!
+//! The issue #60 lane: an ABI v2 provider's `role: CallThrough` entries
+//! wrap one export while the DLL's own implementation still answers, the
+//! `spy_provider` guest printing the supplier's answer behind the spy and
+//! the spy's own log naming the arguments it watched.
 
 use std::fs;
 use std::path::Path;
@@ -421,4 +426,143 @@ fn the_override_guest_keeps_builtin_answers_without_the_provider_config() {
         );
     }
     assert!(stdout.contains(BUILTIN_SLOT_ANSWER));
+}
+
+// The issue #60 lane: an ABI v2 provider's `role: CallThrough` entry
+// wraps one export of a DLL while that DLL's own implementation still
+// answers through the original-function slot the entry carries. The spy
+// provider observes one more export through the built-in's copy, and the
+// guest's answers prove observation without replacement.
+
+/// The marker the `spy_provider` guest prints when its `GetVersion` slot
+// — wrapped by a call-through entry — hands it the v1 fixture provider's
+// `PROVIDER_VERSION`, the value only the DLL's own supplier implementation
+// produces.
+const SPY_ORIGINAL_ANSWER: &str = "spy-original";
+
+/// The marker the guest prints for its untouched `GetCurrentProcessId`
+/// import: the spies touch only the slots their entries name.
+const SPY_GUEST_PID_ANSWER: &str = "pid";
+
+/// The marker the guest prints after `Sleep`, the argument-carrying
+/// export the second call-through entry wraps ahead of the built-ins.
+const SLEPT_ANSWER: &str = "slept";
+
+/// The fixture spy provider `.so` this arch's launcher dlopens.
+fn spy_provider_library() -> PathBuf {
+    let path = if fixture_arch() == "x86" {
+        workspace_root().join("target/i686-unknown-linux-gnu/debug/libfixture_spy_provider.so")
+    } else {
+        workspace_root().join("target/debug/libfixture_spy_provider.so")
+    };
+    assert!(
+        path.exists(),
+        "fixture spy provider library not found: {}\nRun \
+         `scripts/build-integration-prereqs.sh` to build fixtures.",
+        path.display()
+    );
+    path
+}
+
+/// Stages a `--config` file that stacks the v1 fixture provider and the
+/// call-through spy provider behind the built-ins for `kernel32.dll`: the
+/// v1 provider's `GetVersion` is the first-resolved winner the spy
+/// tail-calls, and the built-ins supply `Sleep` behind the second spy.
+fn stage_spy_provider_config(dir: &Path) -> PathBuf {
+    let v1_so = provider_library();
+    let v1_so = v1_so.to_str().expect("a temp path that is plain UTF-8");
+    let spy_so = spy_provider_library();
+    let spy_so = spy_so.to_str().expect("a temp path that is plain UTF-8");
+    let body = format!(
+        "[dll]\nsearch_order = [\"kernel32.dll\"]\n\n[[dll.providers]]\nso = \"{v1_so}\"\ndll_names = [\"kernel32.dll\"]\n\n[[dll.providers]]\nso = \"{spy_so}\"\ndll_names = [\"kernel32.dll\"]\n"
+    );
+    let path = dir.join("spy_provider_config.toml");
+    fs::write(&path, body).expect("the spy provider config is writable");
+    path
+}
+
+#[test]
+fn a_call_through_spy_watches_one_export_and_hands_the_guest_the_dlls_own_answer() {
+    // The guest's `GetVersion` answers the v1 provider's packed version —
+    // the value only the real implementation produces — while its
+    // untouched import keeps the built-in's answer. The spy's own log
+    // names the argument it watched reach the built-in `Sleep` and the
+    // version the original handed back.
+    require_x86_helper();
+    let guest = fixture("spy_provider");
+
+    let home = unique_temp_dir("spy-home");
+    let scratch = unique_temp_dir("spy-scratch");
+    let record = unique_temp_dir("spy-record").join("run.json");
+    let observe = unique_temp_dir("spy-observe").join("calls.txt");
+    let config_dir = unique_temp_dir("spy-config");
+    let config = stage_spy_provider_config(&config_dir);
+    let config_arg = config.to_str().expect("a temp path that is plain UTF-8");
+    let observe_arg = observe.to_str().expect("a temp path that is plain UTF-8");
+
+    let base_envs = hermetic_envs(&home, &scratch, &record);
+    let mut envs = base_envs.to_vec();
+    envs.push(("RINE_SPY_OBSERVE", observe_arg));
+
+    let output = run_rine_with_env(&guest, &["--config", config_arg], &envs);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the spy-backed run must reach its guest, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains(SPY_ORIGINAL_ANSWER),
+        "the spy must tail-call the DLL's own implementation and hand the guest its answer, got: {stdout}"
+    );
+    for marker in [SPY_GUEST_PID_ANSWER, SLEPT_ANSWER] {
+        assert!(
+            stdout.contains(marker),
+            "the spy must leave the DLL's remaining exports to their supplier (missing {marker}), got: {stdout}"
+        );
+    }
+
+    let observations = fs::read_to_string(&observe)
+        .expect("the spy provider must write its observation log when the run names one");
+    assert!(
+        observations.contains("get-version original=present answer=0x12223322"),
+        "the spy's original slot must hold the v1 provider's export, and its answer \
+         crosses the spy untouched, got: {observations}"
+    );
+    assert!(
+        observations.contains("sleep original=present ms=7"),
+        "the second spy must see the guest's argument and wrap the built-in's export \
+         beside the v1 provider, got: {observations}"
+    );
+}
+
+#[test]
+fn the_spy_lane_absent_keeps_the_guest_on_the_builtin_version() {
+    // An unconfigured run binds the same guest's imports to the built-ins:
+    // the spy's slots belong to the configured providers alone.
+    require_x86_helper();
+    let guest = fixture("spy_provider");
+
+    let home = unique_temp_dir("spy-home");
+    let scratch = unique_temp_dir("spy-scratch");
+    let record = unique_temp_dir("spy-record").join("run.json");
+    let output = run_rine_with_env(&guest, &[], &hermetic_envs(&home, &scratch, &record));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the unconfigured spy-guest run must reach its guest, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("other-version"),
+        "without the configured providers the guest keeps the built-in's version, got: {stdout}"
+    );
+    for marker in [SPY_GUEST_PID_ANSWER, SLEPT_ANSWER] {
+        assert!(
+            stdout.contains(marker),
+            "the built-ins fill the untouched lanes without the provider config (missing {marker}), got: {stdout}"
+        );
+    }
 }

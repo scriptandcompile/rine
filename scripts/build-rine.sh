@@ -36,6 +36,7 @@ TARGET32_PROVIDER_PACKAGES=(
     # of the same name.
     "fixture-provider"
     "fixture-override-provider"
+    "fixture-spy-provider"
 )
 
 TARGET32_PROVIDER_LIBS=(

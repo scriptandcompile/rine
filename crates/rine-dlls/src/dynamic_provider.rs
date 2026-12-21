@@ -127,10 +127,10 @@ pub enum DynamicProviderExportStatus {
 /// - `Override` replaces the named export ahead of whatever the DLL's own
 ///   providers supply, and the override binds exactly like the export it
 ///   replaces;
-/// - `CallThrough` asks to wrap the slot through the original-function slot
-///   the entry carries. The host leaves that slot unwritten until the
-///   call-through lane lands (issue #60), so today a `CallThrough` entry is
-///   validated at load and then ignored.
+/// - `CallThrough` wraps the slot with a spy: the host writes the winner
+///   that resolved first — built-in or provider — into the
+///   original-function slot the entry carries at resolve time, and the
+///   entry's target owns the slot (issue #60).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum DynamicProviderExportRole {
@@ -153,8 +153,8 @@ pub struct DynamicProviderExport {
 /// One v2 export entry: the v1 fields keep their meaning, and the v2 half
 /// adds the role the entry declares for the DLL slot plus the
 /// original-function slot a call-through spy tail-calls. The host writes
-/// the prior winner into `original_slot` at resolve time once the spy lane
-/// lights it (issue #60); the slot stays unwritten beside #58's overrides.
+/// the winner that resolved first into `original_slot` at resolve time
+/// (issue #60); an override entry carries nothing to tail-call.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct DynamicProviderExportV2 {
@@ -205,8 +205,8 @@ pub struct ResolvedDynamicExport {
     /// The role the entry declares; a v1 entry resolves as `Provider`.
     pub role: DynamicProviderExportRole,
     /// The entry's original-function slot, read from the v2 descriptor; a v1
-    /// entry resolves carrying null, and the host fills it at resolve time
-    /// once the spy lane lights it (issue #60).
+    /// entry resolves carrying null, and the host writes the first-resolved
+    /// winner into a call-through entry's slot at resolve time (issue #60).
     pub original_slot: *mut *const (),
 }
 
@@ -272,6 +272,9 @@ pub enum DynamicProviderLoadError {
         field: &'static str,
         value: u32,
     },
+
+    #[error("dynamic provider library {path} calls through a data export named in {field}")]
+    CallThroughDataExport { path: PathBuf, field: &'static str },
 }
 
 // SAFETY: exported metadata is immutable after construction and points either
@@ -671,6 +674,18 @@ fn resolve_export_v2(
     }
 
     let export_name = named_export_name(path, export.kind, export.export_name)?;
+
+    // A spy tail-calls the DLL's own implementation: a data export carries
+    // a value, not a function to run, so a call-through entry naming one is
+    // malformed at load, named for the mismatched field (issue #60).
+    if export.role == DynamicProviderExportRole::CallThrough
+        && export.kind == DynamicProviderExportKind::NamedData
+    {
+        return Err(DynamicProviderLoadError::CallThroughDataExport {
+            path: path.to_path_buf(),
+            field: "export.kind",
+        });
+    }
 
     // A call-through entry without the original-function slot it would
     // tail-call is malformed at load, named for the missing field.
@@ -1075,6 +1090,35 @@ mod tests {
                     if field == "export.original_slot"
             ),
             "a call-through entry without its original slot must name the field, got: {result:?}",
+        );
+    }
+
+    #[test]
+    fn resolve_descriptor_v2_rejects_call_through_on_a_data_export() {
+        // A spy tail-calls the DLL's own implementation: a data export has
+        // no implementation to run, so the pair of fields is malformed and
+        // the load must name the mismatched one.
+        let entry = DynamicProviderExportV2 {
+            kind: DynamicProviderExportKind::NamedData,
+            ..v2_entry(
+                c"kernel32.dll".as_ptr(),
+                c"version_data".as_ptr(),
+                DynamicProviderExportRole::CallThrough,
+                std::ptr::null_mut(),
+            )
+        };
+        let entries = [entry];
+        let descriptor =
+            make_minimal_v2_descriptor(DYNAMIC_PROVIDER_ABI_VERSION_V2, entries.as_ptr(), 1);
+
+        let result = unsafe { resolve_descriptor_v2(Path::new("fake-v2.so"), &descriptor) };
+        assert!(
+            matches!(
+                result,
+                Err(DynamicProviderLoadError::CallThroughDataExport { field, .. })
+                    if field == "export.kind"
+            ),
+            "a call-through entry on a data export must name the field, got: {result:?}",
         );
     }
 

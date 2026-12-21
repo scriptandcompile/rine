@@ -570,17 +570,48 @@ impl DllRegistry {
                     insert_export_in_module(module, export);
                 }
                 DynamicProviderExportRole::CallThrough => {
-                    // A call-through entry is validated at load and then left
-                    // alone: the spy wiring — the host writing the prior
-                    // winner into the entry's original slot at resolve time —
-                    // lands with the next lane (issue #60).
-                    tracing::debug!(
-                        dll = normalized_dll_name,
-                        provider = provider.provider_name.as_str(),
-                        "call-through entry awaits its spy lane"
-                    );
+                    // A call-through entry lands in the second pass below:
+                    // the host first writes the prior winner into the
+                    // entry's original-function slot, then the entry's spy
+                    // takes the slot.
                 }
             }
+        }
+
+        // The second pass for `role: CallThrough` entries (issue #60): the
+        // host writes into the entry's original-function slot the winner
+        // the registry resolves first — built-in or provider, the same
+        // provider's own entries included — and then the entry's spy takes
+        // the slot in the DLL's own table, binding like the export it
+        // replaces.
+        for export in provider
+            .exports
+            .iter()
+            .filter(|export| export.role == DynamicProviderExportRole::CallThrough)
+        {
+            let normalized_dll_name = normalize_dll_name(&export.dll_name);
+            let winner = self.first_resolved_winner(
+                &normalized_dll_name,
+                export,
+                &override_modules,
+                &modules,
+            );
+            if !export.original_slot.is_null() {
+                // The slot is a function-pointer cell in the provider's own
+                // image, and the provider library stays open beside the
+                // registry for as long as the slot may be read. Where the
+                // registry never resolved the slot, the host writes null,
+                // and the spy tail-calls nothing.
+                let original: *const () = winner.map_or_else(std::ptr::null, |f| f as *const ());
+                // SAFETY: `resolve_descriptor_v2` rejects a call-through
+                // entry whose slot pointer is null, and the entry passes
+                // that check before its resolution reaches this table.
+                unsafe { *export.original_slot = original };
+            }
+            let module = modules
+                .entry(normalized_dll_name)
+                .or_insert_with(DllModule::new);
+            insert_export_in_module(module, export);
         }
 
         if !override_modules.is_empty() {
@@ -752,6 +783,70 @@ impl DllRegistry {
             .read()
             .expect("dll registry read lock poisoned consulting provider overrides");
         overrides.get(key).and_then(lookup)
+    }
+
+    /// The answer the registry had already resolved for the slot a
+    /// `CallThrough` entry names, in one lane — the lane the entry is
+    /// keyed on. The lookup order follows the tables' precedence: this
+    /// provider's own `Override` entries, then the committed override
+    /// table, then the same provider's entries that landed ahead of the
+    /// spy in the same call, then the DLL's committed module. A later spy
+    /// chains onto the earlier one, since the earlier spy's target answers
+    /// this lookup like any other entry (issue #60).
+    fn first_resolved_winner(
+        &self,
+        key: &str,
+        export: &ResolvedDynamicExport,
+        local_overrides: &HashMap<String, DllModule>,
+        local_modules: &HashMap<String, DllModule>,
+    ) -> Option<WinApiFunc> {
+        // A self-contained provider that supplies an export and spies on
+        // it hands its spy its own implementation, not the built-in
+        // behind it: the provider's entry answers the lookup because the
+        // spy lands in the same module table on top of it (issue #60).
+        if let Some(winner) = winner_in_module(local_overrides.get(key), export) {
+            return Some(winner);
+        }
+
+        {
+            let overrides = self
+                .overrides
+                .read()
+                .expect("dll registry read lock poisoned consulting overrides for a spy");
+            if let Some(winner) = winner_in_module(overrides.get(key), export) {
+                return Some(winner);
+            }
+        }
+
+        if let Some(winner) = winner_in_module(local_modules.get(key), export) {
+            return Some(winner);
+        }
+
+        let dlls = self
+            .dlls
+            .read()
+            .expect("dll registry read lock poisoned consulting a spy's dll");
+        winner_in_module(dlls.get(key), export)
+    }
+}
+
+/// The one slot a `CallThrough` entry names inside a module table, keyed on
+/// the entry's lane alone: the name or the number, never both (issue #60).
+/// A call-through entry naming a data export never reaches this lookup:
+/// `resolve_descriptor_v2` rejects the pair at load.
+fn winner_in_module(
+    module: Option<&DllModule>,
+    export: &ResolvedDynamicExport,
+) -> Option<WinApiFunc> {
+    let module = module?;
+    match export.kind {
+        DynamicProviderExportKind::NamedFunction => {
+            module.by_name.get(export.export_name.as_deref()?).copied()
+        }
+        DynamicProviderExportKind::NamedData => None,
+        DynamicProviderExportKind::OrdinalFunction => {
+            module.by_ordinal.get(&export.ordinal).copied()
+        }
     }
 }
 
@@ -1512,8 +1607,11 @@ mod tests {
         );
 
         // A `Provider`-role entry from the same v2 provider still stacks into
-        // the DLL's module table ahead of the built-ins, and a `CallThrough`
-        // entry takes no slot until the spy lane lights it (issue #60).
+        // the DLL's module table ahead of the built-ins, and the
+        // `CallThrough` entry now answers its slot through the spy lane
+        // (issue #60): the entry's target owns the slot, and the host
+        // skipped its write because this entry carries no original-function
+        // slot.
         let slot = reg.resolve_by_name("overlapped.dll", "Stacked").as_ptr();
         unsafe { slot() };
         assert_eq!(STACKED_CALLED.load(Ordering::SeqCst), 1);
@@ -1521,10 +1619,14 @@ mod tests {
         unsafe { slot() };
         assert_eq!(
             SPIED_CALLED.load(Ordering::SeqCst),
-            0,
-            "a call-through entry answers from the DLL's own export until issue #60"
+            1,
+            "the call-through entry owns its slot once the spy lane lands"
         );
-        assert_eq!(BASE_SPIED_CALLED.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            BASE_SPIED_CALLED.load(Ordering::SeqCst),
+            0,
+            "the DLL's own copy of the spied export stays behind the spy"
+        );
     }
 
     // The ordinal lane issue #59 pins at the registry seam: an export's
@@ -1685,6 +1787,404 @@ mod tests {
             BASE_ORD_ONLY_CALLED.load(Ordering::SeqCst),
             1,
             "an ordinal-keyed entry never names the export"
+        );
+    }
+
+    // The issue #60 lane at the registry seam: a `CallThrough` entry
+    // answers its export ahead of the DLL's own supplier, and the
+    // original-function slot the entry carries holds the winner that
+    // resolved first at resolve time, built-in or provider.
+
+    /// Written sentinel: an original-function slot no resolve touched. The
+    /// host writes null where nothing had resolved, so a slot still holding
+    /// the sentinel says the entry was skipped, not filled with null.
+    const SPY_SLOT_UNTOUCHED: usize = 0xffff_dead;
+
+    static SPY_BASE_NAMED_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static SPY_BASE_ORD79_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static SPY_BASE_UNTOUCHED_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static SPY_NAMED_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static SPY_ORD79_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static SPY_SECOND_NAMED_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static PROVIDER_NAMED_CALLED: AtomicUsize = AtomicUsize::new(0);
+
+    static SPY_NAMED_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+    static SPY_ORD79_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+    static SPY_MISSING_ORIGINAL: AtomicUsize = AtomicUsize::new(SPY_SLOT_UNTOUCHED);
+    static SPY_SECOND_NAMED_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+    counting_slot!(spy_base_named_slot, SPY_BASE_NAMED_CALLED);
+    counting_slot!(spy_base_ord79_slot, SPY_BASE_ORD79_CALLED);
+    counting_slot!(spy_base_untouched_slot, SPY_BASE_UNTOUCHED_CALLED);
+    counting_slot!(spy_named_slot, SPY_NAMED_CALLED);
+    counting_slot!(spy_ord79_slot, SPY_ORD79_CALLED);
+    counting_slot!(spy_second_named_slot, SPY_SECOND_NAMED_CALLED);
+    counting_slot!(provider_named_slot, PROVIDER_NAMED_CALLED);
+
+    struct SpyBasePlugin;
+
+    impl DllPlugin for SpyBasePlugin {
+        fn dll_names(&self) -> &[&str] {
+            &["spied.dll"]
+        }
+
+        fn exports(&self) -> Vec<Export> {
+            vec![
+                Export::Func("Named", spy_base_named_slot),
+                Export::Func("Untouched", spy_base_untouched_slot),
+                Export::Ordinal(79, spy_base_ord79_slot),
+            ]
+        }
+    }
+
+    // Statics for the two lanes below, one pair of suppliers per lane so
+    // concurrent tests sharing this file's process never trip over each
+    // other's counters.
+
+    static OVER_BASE_NAMED_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static OVERIDDEN_NAMED_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static SPY_ON_OVER_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static SPY_ON_OVER_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+    static PAIR_BASE_NAMED_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static PAIR_PROVIDER_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static PAIR_SPY_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static PAIR_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+    counting_slot!(over_base_named_slot, OVER_BASE_NAMED_CALLED);
+    counting_slot!(over_hidden_named_slot, OVERIDDEN_NAMED_CALLED);
+    counting_slot!(spy_on_over_slot, SPY_ON_OVER_CALLED);
+    counting_slot!(pair_base_named_slot, PAIR_BASE_NAMED_CALLED);
+    counting_slot!(pair_provider_slot, PAIR_PROVIDER_CALLED);
+    counting_slot!(pair_spy_slot, PAIR_SPY_CALLED);
+
+    struct OverBasePlugin;
+
+    impl DllPlugin for OverBasePlugin {
+        fn dll_names(&self) -> &[&str] {
+            &["overspy.dll"]
+        }
+
+        fn exports(&self) -> Vec<Export> {
+            vec![Export::Func("Named", over_base_named_slot)]
+        }
+    }
+
+    struct PairBasePlugin;
+
+    impl DllPlugin for PairBasePlugin {
+        fn dll_names(&self) -> &[&str] {
+            &["selfspied.dll"]
+        }
+
+        fn exports(&self) -> Vec<Export> {
+            vec![Export::Func("Named", pair_base_named_slot)]
+        }
+    }
+
+    #[test]
+    fn a_call_through_entry_answers_its_slot_and_fills_the_original_it_carries() {
+        let mut reg = DllRegistry::new_lazy();
+        reg.register_plugin_factory(|| Box::new(SpyBasePlugin));
+        // Resolve once before the provider arrives, the way a config-file
+        // provider's library opens after the DLL already resolved its own
+        // exports (issue #58's warm-up, kept).
+        let warm = reg.resolve_by_name("spied.dll", "Named").as_ptr();
+        unsafe { warm() };
+
+        let provider = ResolvedDynamicProvider {
+            provider_name: "spy-fixture".to_owned(),
+            dll_names: vec!["spied.dll".to_owned()],
+            exports: vec![
+                ResolvedDynamicExport {
+                    dll_name: "spied.dll".to_owned(),
+                    export_name: Some("Named".to_owned()),
+                    ordinal: 0,
+                    kind: DynamicProviderExportKind::NamedFunction,
+                    status: DynamicProviderExportStatus::Implemented,
+                    target: spy_named_slot as *const (),
+                    role: DynamicProviderExportRole::CallThrough,
+                    original_slot: &SPY_NAMED_ORIGINAL as *const _ as *mut *const (),
+                },
+                // The number lane: the ordinal-keyed entry wraps the export
+                // the built-in pair declares beside the name.
+                ResolvedDynamicExport {
+                    dll_name: "spied.dll".to_owned(),
+                    export_name: None,
+                    ordinal: 79,
+                    kind: DynamicProviderExportKind::OrdinalFunction,
+                    status: DynamicProviderExportStatus::Implemented,
+                    target: spy_ord79_slot as *const (),
+                    role: DynamicProviderExportRole::CallThrough,
+                    original_slot: &SPY_ORD79_ORIGINAL as *const _ as *mut *const (),
+                },
+                // A stub-marked spy on an export no supplier has answered
+                // yet: the spy still owns the slot, and its status mark
+                // rides. Nothing resolved first, so its slot reads null.
+                ResolvedDynamicExport {
+                    dll_name: "spied.dll".to_owned(),
+                    export_name: Some("NeverSupplied".to_owned()),
+                    ordinal: 0,
+                    kind: DynamicProviderExportKind::NamedFunction,
+                    status: DynamicProviderExportStatus::Stub,
+                    target: spy_named_slot as *const (),
+                    role: DynamicProviderExportRole::CallThrough,
+                    original_slot: &SPY_MISSING_ORIGINAL as *const _ as *mut *const (),
+                },
+            ],
+        };
+        reg.insert_dynamic_provider(&provider);
+
+        // The slots the entries carry hold the DLL's own exports: the
+        // winner the registry resolved first, built-in at this resolve
+        // time (issue #60).
+        assert_eq!(
+            SPY_NAMED_ORIGINAL.load(Ordering::SeqCst),
+            spy_base_named_slot as *const () as usize,
+            "the original slot holds the built-in export the spy wraps",
+        );
+        assert_eq!(
+            SPY_ORD79_ORIGINAL.load(Ordering::SeqCst),
+            spy_base_ord79_slot as *const () as usize,
+            "the ordinal lane's original slot holds the built-in's pair too",
+        );
+        assert_eq!(
+            SPY_MISSING_ORIGINAL.load(Ordering::SeqCst),
+            0,
+            "an export nothing resolved yet leaves the original slot written null",
+        );
+
+        // The spy owns its slot now: resolving calls it, and the DLL's own
+        // copy stays behind the spy for the spy to tail-call.
+        SPY_NAMED_CALLED.store(0, Ordering::SeqCst);
+        SPY_BASE_NAMED_CALLED.store(0, Ordering::SeqCst);
+        let slot = reg.resolve_by_name("spied.dll", "Named").as_ptr();
+        unsafe { slot() };
+        assert_eq!(
+            SPY_NAMED_CALLED.load(Ordering::SeqCst),
+            1,
+            "the call-through entry owns the named slot ahead of the DLL's own export",
+        );
+        assert_eq!(
+            SPY_BASE_NAMED_CALLED.load(Ordering::SeqCst),
+            0,
+            "the wrapped export waits behind the spy, not gone",
+        );
+
+        let slot = reg.resolve_by_ordinal("spied.dll", 79).as_ptr();
+        unsafe { slot() };
+        assert_eq!(
+            SPY_ORD79_CALLED.load(Ordering::SeqCst),
+            1,
+            "the call-through entry owns the ordinal slot too",
+        );
+        assert_eq!(
+            SPY_BASE_ORD79_CALLED.load(Ordering::SeqCst),
+            0,
+            "the wrapped ordinal waits behind the spy",
+        );
+
+        // The DLL's remaining exports keep coming from their supplier, and
+        // the spy's own status mark rides its slot.
+        let slot = reg.resolve_by_name("spied.dll", "Untouched").as_ptr();
+        unsafe { slot() };
+        assert_eq!(
+            SPY_BASE_UNTOUCHED_CALLED.load(Ordering::SeqCst),
+            1,
+            "a DLL's remaining exports keep coming from their supplier",
+        );
+        assert!(
+            matches!(
+                reg.resolve_by_name("spied.dll", "NeverSupplied"),
+                LookupResult::Stub(_)
+            ),
+            "the spy entry's own status mark rides the slot",
+        );
+    }
+
+    #[test]
+    fn the_original_slot_holds_the_provider_that_resolved_first_and_a_later_spy_wraps_the_first() {
+        let reg = DllRegistry::new_lazy();
+
+        // A config-file provider answers `Named` first, so the
+        // first-resolved winner is that provider's export: the built-ins
+        // stay behind the provider either way, and no built-in export
+        // answers in this test's registry.
+        let first_provider = ResolvedDynamicProvider {
+            provider_name: "stacked-provider".to_owned(),
+            dll_names: vec!["spied.dll".to_owned()],
+            exports: vec![ResolvedDynamicExport {
+                dll_name: "spied.dll".to_owned(),
+                export_name: Some("Named".to_owned()),
+                ordinal: 0,
+                kind: DynamicProviderExportKind::NamedFunction,
+                status: DynamicProviderExportStatus::Implemented,
+                target: provider_named_slot as *const (),
+                role: DynamicProviderExportRole::Provider,
+                original_slot: std::ptr::null_mut(),
+            }],
+        };
+        reg.insert_dynamic_provider(&first_provider);
+
+        // Then a spy arrives: its original slot holds the provider that
+        // resolved first, not the built-in behind it.
+        let spy = ResolvedDynamicProvider {
+            provider_name: "first-spy".to_owned(),
+            dll_names: vec!["spied.dll".to_owned()],
+            exports: vec![ResolvedDynamicExport {
+                dll_name: "spied.dll".to_owned(),
+                export_name: Some("Named".to_owned()),
+                ordinal: 0,
+                kind: DynamicProviderExportKind::NamedFunction,
+                status: DynamicProviderExportStatus::Implemented,
+                target: spy_named_slot as *const (),
+                role: DynamicProviderExportRole::CallThrough,
+                original_slot: &SPY_SECOND_NAMED_ORIGINAL as *const _ as *mut *const (),
+            }],
+        };
+        reg.insert_dynamic_provider(&spy);
+        assert_eq!(
+            SPY_SECOND_NAMED_ORIGINAL.load(Ordering::SeqCst),
+            provider_named_slot as *const () as usize,
+            "the original slot holds the first-resolved winner, the provider's export",
+        );
+
+        // A later spy wraps the first spy: whatever the registry resolves
+        // first is the winner, however it was supplied.
+        let second_spy = ResolvedDynamicProvider {
+            provider_name: "second-spy".to_owned(),
+            dll_names: vec!["spied.dll".to_owned()],
+            exports: vec![ResolvedDynamicExport {
+                dll_name: "spied.dll".to_owned(),
+                export_name: Some("Named".to_owned()),
+                ordinal: 0,
+                kind: DynamicProviderExportKind::NamedFunction,
+                status: DynamicProviderExportStatus::Implemented,
+                role: DynamicProviderExportRole::CallThrough,
+                // Reusing the slot: a second write shows what it saw.
+                original_slot: &SPY_SECOND_NAMED_ORIGINAL as *const _ as *mut *const (),
+                target: spy_second_named_slot as *const (),
+            }],
+        };
+        reg.insert_dynamic_provider(&second_spy);
+        assert_eq!(
+            SPY_SECOND_NAMED_ORIGINAL.load(Ordering::SeqCst),
+            spy_named_slot as *const () as usize,
+            "a later call-through entry wraps the spy that resolved first",
+        );
+    }
+
+    #[test]
+    fn the_original_slot_holds_the_override_tables_export_ahead_of_the_dlls_own() {
+        let mut reg = DllRegistry::new_lazy();
+        reg.register_plugin_factory(|| Box::new(OverBasePlugin));
+        let warm = reg.resolve_by_name("overspy.dll", "Named").as_ptr();
+        unsafe { warm() };
+
+        // An override entry answers `Named` ahead of every supplier, and a
+        // later call-through entry's original slot holds that override:
+        // the first-resolved lookup consults the override table first.
+        let override_provider = ResolvedDynamicProvider {
+            provider_name: "overriding-provider".to_owned(),
+            dll_names: vec!["overspy.dll".to_owned()],
+            exports: vec![ResolvedDynamicExport {
+                dll_name: "overspy.dll".to_owned(),
+                export_name: Some("Named".to_owned()),
+                ordinal: 0,
+                kind: DynamicProviderExportKind::NamedFunction,
+                status: DynamicProviderExportStatus::Implemented,
+                target: over_hidden_named_slot as *const (),
+                role: DynamicProviderExportRole::Override,
+                original_slot: std::ptr::null_mut(),
+            }],
+        };
+        reg.insert_dynamic_provider(&override_provider);
+
+        let spy_provider = ResolvedDynamicProvider {
+            provider_name: "spy-over-override".to_owned(),
+            dll_names: vec!["overspy.dll".to_owned()],
+            exports: vec![ResolvedDynamicExport {
+                dll_name: "overspy.dll".to_owned(),
+                export_name: Some("Named".to_owned()),
+                ordinal: 0,
+                kind: DynamicProviderExportKind::NamedFunction,
+                status: DynamicProviderExportStatus::Implemented,
+                target: spy_on_over_slot as *const (),
+                role: DynamicProviderExportRole::CallThrough,
+                original_slot: &SPY_ON_OVER_ORIGINAL as *const _ as *mut *const (),
+            }],
+        };
+        reg.insert_dynamic_provider(&spy_provider);
+
+        assert_eq!(
+            SPY_ON_OVER_ORIGINAL.load(Ordering::SeqCst),
+            over_hidden_named_slot as *const () as usize,
+            "the original slot holds the override table's export, not the built-in behind it",
+        );
+    }
+
+    #[test]
+    fn one_v2_provider_supplying_an_export_hands_its_own_spy_the_implementation() {
+        let mut reg = DllRegistry::new_lazy();
+        reg.register_plugin_factory(|| Box::new(PairBasePlugin));
+        let warm = reg.resolve_by_name("selfspied.dll", "Named").as_ptr();
+        unsafe { warm() };
+
+        // One descriptor supplies `Named` and spies on it. The host must
+        // neither lose the provider's own entry from the DLL's table nor
+        // leave the spy to tail-call the built-in behind it (issue #60).
+        let pair = ResolvedDynamicProvider {
+            provider_name: "self-contained-pair".to_owned(),
+            dll_names: vec!["selfspied.dll".to_owned()],
+            exports: vec![
+                ResolvedDynamicExport {
+                    dll_name: "selfspied.dll".to_owned(),
+                    export_name: Some("Named".to_owned()),
+                    ordinal: 0,
+                    kind: DynamicProviderExportKind::NamedFunction,
+                    status: DynamicProviderExportStatus::Implemented,
+                    target: pair_provider_slot as *const (),
+                    role: DynamicProviderExportRole::Provider,
+                    original_slot: std::ptr::null_mut(),
+                },
+                ResolvedDynamicExport {
+                    dll_name: "selfspied.dll".to_owned(),
+                    export_name: Some("Named".to_owned()),
+                    ordinal: 0,
+                    kind: DynamicProviderExportKind::NamedFunction,
+                    status: DynamicProviderExportStatus::Implemented,
+                    target: pair_spy_slot as *const (),
+                    role: DynamicProviderExportRole::CallThrough,
+                    original_slot: &PAIR_ORIGINAL as *const _ as *mut *const (),
+                },
+            ],
+        };
+        reg.insert_dynamic_provider(&pair);
+
+        assert_eq!(
+            PAIR_ORIGINAL.load(Ordering::SeqCst),
+            pair_provider_slot as *const () as usize,
+            "the original slot hands the spy the same provider's export, not the built-in",
+        );
+
+        PAIR_SPY_CALLED.store(0, Ordering::SeqCst);
+        PAIR_PROVIDER_CALLED.store(0, Ordering::SeqCst);
+        PAIR_BASE_NAMED_CALLED.store(0, Ordering::SeqCst);
+        let slot = reg.resolve_by_name("selfspied.dll", "Named").as_ptr();
+        unsafe { slot() };
+        assert_eq!(
+            PAIR_SPY_CALLED.load(Ordering::SeqCst),
+            1,
+            "the call-through entry owns the slot its own provider supplied",
+        );
+        assert_eq!(
+            PAIR_PROVIDER_CALLED.load(Ordering::SeqCst),
+            0,
+            "the spy answers the slot, tail-calling through its original cell",
+        );
+        assert_eq!(
+            PAIR_BASE_NAMED_CALLED.load(Ordering::SeqCst),
+            0,
+            "the built-in export waits behind the pair",
         );
     }
 

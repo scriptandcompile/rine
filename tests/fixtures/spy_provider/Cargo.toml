@@ -1,0 +1,12 @@
+[package]
+name = "fixture-spy-provider"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "test-only ABI v2 provider whose call-through entries spy on one named kernel32.dll export and one argument-taking one (issue #60)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rine-dlls = { workspace = true }
