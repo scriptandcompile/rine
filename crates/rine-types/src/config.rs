@@ -271,6 +271,31 @@ pub struct DllConfig {
 
     /// DLLs that should always be stubbed (never loaded from disk).
     pub force_stub: Vec<String>,
+
+    /// Provider entries registering a provider `.so` and the DLL names it
+    /// supplies (issue #57). A DLL named in `search_order` binds from its
+    /// config-file provider before the built-ins supply it.
+    pub providers: Vec<ProviderEntry>,
+}
+
+/// An entry in the config file's `[[dll.providers]]` list: the path to a
+/// provider library to register, plus the DLL names it supplies. The
+/// launchers register the entries before resolving the guest's imports, so
+/// every provider for a DLL is stacked before any of its slots resolve;
+/// `search_order` gates which provider-backed DLLs bind from the
+/// config-file providers ahead of the built-ins (issue #57).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderEntry {
+    /// The provider library to register, spelled as the host filesystem
+    /// holds it. A provider that supplies no DLL the guest imports answers
+    /// no slot; when the launcher cannot open a provider library it logs an
+    /// error, and the DLL keeps whichever providers did load.
+    pub so: PathBuf,
+
+    /// The DLL names this provider supplies. They match the registry's
+    /// own DLL names: case-insensitive, `.dll` added when missing.
+    pub dll_names: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -687,6 +712,42 @@ mod tests {
             assert_eq!(StubDisposition::from_u8(byte), disposition);
         }
         assert_eq!(StubDisposition::from_u8(9), StubDisposition::Terminate);
+    }
+
+    #[test]
+    fn provider_entries_register_a_so_with_the_dll_names_it_supplies() {
+        // Issue #57: the config file's `dll` section gains provider entries —
+        // a provider `.so` path plus the DLL names it supplies.
+        let cfg: AppConfig = toml::from_str(
+            "[dll]\nsearch_order = [\"kernel32.dll\"]\n\n[[dll.providers]]\nso = \"/opt/fixtures/libfixture_provider.so\"\ndll_names = [\"kernel32.dll\", \"custom.dll\"]\n",
+        )
+        .expect("the provider entry parses");
+        assert_eq!(cfg.dll.search_order, vec!["kernel32.dll"]);
+        assert_eq!(
+            cfg.dll.providers,
+            vec![ProviderEntry {
+                so: PathBuf::from("/opt/fixtures/libfixture_provider.so"),
+                dll_names: vec!["kernel32.dll".to_owned(), "custom.dll".to_owned()],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_run_with_no_provider_entries_keeps_the_list_empty() {
+        // Runs without the new config keep working: an absent provider
+        // section answers no entries, and a written config round-trips.
+        let cfg: AppConfig = toml::from_str("[dll]\nsearch_order = [\"mfc.dll\"]\n")
+            .expect("the section parses without entries");
+        assert!(cfg.dll.providers.is_empty());
+
+        let mut cfg = AppConfig::default();
+        cfg.dll.providers.push(ProviderEntry {
+            so: PathBuf::from("/opt/libprovider.so"),
+            dll_names: vec!["kernel32.dll".to_owned()],
+        });
+        let written = toml::to_string_pretty(&cfg).expect("the entry serializes");
+        let parsed: AppConfig = toml::from_str(&written).expect("the written entry parses");
+        assert_eq!(parsed.dll.providers, cfg.dll.providers);
     }
 
     #[test]

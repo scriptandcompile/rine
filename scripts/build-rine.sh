@@ -30,6 +30,10 @@ TARGET32_PROVIDER_PACKAGES=(
     "rine32-shell32"
     "rine32-user32"
     "rine32-ws2_32"
+    # The i686 copy of the config-file fixture provider (issue #57) is built
+    # but never staged beside rine32: the test config names its path, and
+    # staging it would collide with the x64 build of the same name.
+    "fixture-provider"
 )
 
 TARGET32_PROVIDER_LIBS=(

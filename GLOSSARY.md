@@ -48,6 +48,7 @@ repeated here.
 | common crate | `rine-common-<dll>`: the bitness-neutral, safe-Rust implementation of one DLL's behavior. |
 | maturity | An export's declared state: `implemented`, `partial`, or `stubbed`. Declared with an attribute and parsed by codegen. |
 | dynamic provider | The C-ABI seam a DLL plugin `.so` exposes so the loader can load it at runtime. |
+| config-file provider | A dynamic provider the config file's `dll.providers` entries register, supplying a DLL's exports. The config file's `dll.search_order` names the DLLs whose slots the config-file provider wins over the built-ins (issue #57). |
 | forwarder | An export that resolves to a function in another DLL. `GetProcAddress` follows it through the module table or the DLL registry, chains included; a chain rine cannot complete answers `ERROR_PROC_NOT_FOUND`. |
 | ordinal lookup | An export asked for by number instead of name: `GetProcAddress`'s `MAKEINTRESOURCE` integer argument, or an import table entry carrying the number. The export table's own base counts the number into its function table. |
 | ordinal export | The number a `#[ordinal]` attribute declares for an implemented export, registered beside the export's name so the DLL registry answers either one with the same function. |

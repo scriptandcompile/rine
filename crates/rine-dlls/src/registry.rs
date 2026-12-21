@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
-use rine_types::config::StubDisposition;
+use rine_types::config::{DllConfig, StubDisposition};
 use rine_types::fault_record::{
     EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, FaultRecord, RINE_UNIMPLEMENTED_EXPORT,
 };
@@ -147,8 +147,12 @@ fn synthesized_fault_record() -> FaultRecord {
 pub struct DllRegistry {
     /// Map from lowercase DLL name → per-DLL function table.
     dlls: RwLock<HashMap<String, DllModule>>,
-    /// Map from lowercase DLL name -> lazy provider factory.
-    factories: HashMap<String, ProviderFactory>,
+    /// Map from lowercase DLL name -> lazy provider factories, in the order
+    /// they registered. The registry applies each factory over the previous
+    /// ones' slots, so the factory registered last for one DLL owns its
+    /// overlapping exports while earlier providers keep exports the later
+    /// ones lack (issue #57).
+    factories: HashMap<String, Vec<ProviderFactory>>,
     dynamic_libraries: RwLock<Vec<LoadedDynamicProviderLibrary>>,
     metrics: RegistryCounters,
 }
@@ -271,7 +275,9 @@ impl DllRegistry {
 
         for name in names {
             self.factories
-                .insert(name, ProviderFactory::Static(Arc::clone(&factory)));
+                .entry(name)
+                .or_default()
+                .push(ProviderFactory::Static(Arc::clone(&factory)));
         }
     }
 
@@ -282,10 +288,10 @@ impl DllRegistry {
     {
         let library_path = Arc::new(library_path.as_ref().to_path_buf());
         for dll_name in dll_names {
-            self.factories.insert(
-                normalize_dll_name(dll_name),
-                ProviderFactory::Dynamic(Arc::clone(&library_path)),
-            );
+            self.factories
+                .entry(normalize_dll_name(dll_name))
+                .or_default()
+                .push(ProviderFactory::Dynamic(Arc::clone(&library_path)));
         }
     }
 
@@ -318,6 +324,52 @@ impl DllRegistry {
         }
 
         reg
+    }
+
+    /// Register the config file's provider entries for the DLL names the
+    /// built-ins may still supply: every supplied name the config file's
+    /// `search_order` leaves unnamed (issue #57). Call this before the
+    /// built-in providers register, so a slot both providers carry stays
+    /// with the built-in and the config provider only adds the DLLs the
+    /// built-ins lack.
+    pub fn register_extending_config_providers(&mut self, dll: &DllConfig) {
+        self.register_config_providers(dll, |gated, name| !gated.contains(name));
+    }
+
+    /// Register the config file's provider entries for the DLL names the
+    /// config file's `search_order` names (issue #57). Call this after the
+    /// built-in providers register, so the config-file provider wins every
+    /// slot both carry.
+    pub fn register_stacking_config_providers(&mut self, dll: &DllConfig) {
+        self.register_config_providers(dll, |gated, name| gated.contains(name));
+    }
+
+    fn register_config_providers(
+        &mut self,
+        dll: &DllConfig,
+        supplies: impl Fn(&std::collections::HashSet<String>, &str) -> bool,
+    ) {
+        let gated = dll
+            .search_order
+            .iter()
+            .map(|name| normalize_dll_name(name))
+            .collect::<std::collections::HashSet<_>>();
+        for entry in &dll.providers {
+            // The names a provider entry supplies match the search order
+            // the way the registry spells DLL names: aliased by
+            // `normalize_dll_name` so `KERNEL32`, `kernel32` and
+            // `kernel32.dll` are all one name.
+            let supplied: Vec<String> = entry
+                .dll_names
+                .iter()
+                .map(|name| normalize_dll_name(name))
+                .filter(|name| supplies(&gated, name))
+                .collect();
+            if !supplied.is_empty() {
+                let supplied: Vec<&str> = supplied.iter().map(String::as_str).collect();
+                self.register_dynamic_provider_library(&supplied, &entry.so);
+            }
+        }
     }
 
     /// Look up a function by DLL name and function name.
@@ -392,7 +444,11 @@ impl DllRegistry {
     /// Returns true if the registry has any implementation for the given DLL.
     pub fn has_dll(&self, dll: &str) -> bool {
         let key = normalize_dll_name(dll);
-        if self.factories.contains_key(key.as_str()) {
+        if self
+            .factories
+            .get(key.as_str())
+            .is_some_and(|factories| !factories.is_empty())
+        {
             return true;
         }
 
@@ -443,7 +499,10 @@ impl DllRegistry {
             .dlls
             .write()
             .expect("dll registry write lock poisoned while inserting module");
-        dlls.insert(key, module);
+        // A later provider for the same DLL overlays its slots over the
+        // earlier module's, so stacking one provider over another never
+        // drops the earlier exports behind (issue #57).
+        overlay_or_insert_module(&mut dlls, key, module);
     }
 
     fn insert_dynamic_provider(&self, provider: &ResolvedDynamicProvider) {
@@ -488,7 +547,7 @@ impl DllRegistry {
             .write()
             .expect("dll registry write lock poisoned while inserting dynamic provider modules");
         for (dll_name, module) in modules {
-            dlls.insert(dll_name, module);
+            overlay_or_insert_module(&mut dlls, dll_name, module);
         }
     }
 
@@ -504,58 +563,64 @@ impl DllRegistry {
             }
         }
 
-        let Some(factory) = self.factories.get(normalized_dll_name).cloned() else {
+        let Some(factories) = self.factories.get(normalized_dll_name).cloned() else {
             return;
         };
 
-        match factory {
-            ProviderFactory::Static(factory) => {
-                let plugin = factory();
-                let exports = plugin.exports();
-                let stubs = plugin.stubs();
-                let partials = plugin.partials();
+        // The registry applies every provider registered for this DLL, each
+        // overlaid over the previous ones' slots: the provider registered
+        // last owns the overlapping exports, and the earlier providers keep
+        // serving exports the later ones lack (issue #57).
+        for factory in factories {
+            match factory {
+                ProviderFactory::Static(factory) => {
+                    let plugin = factory();
+                    let exports = plugin.exports();
+                    let stubs = plugin.stubs();
+                    let partials = plugin.partials();
 
-                self.insert_module_for_dll(normalized_dll_name, &exports, &stubs, &partials);
-                self.metrics.lazy_loads.fetch_add(1, Ordering::Relaxed);
+                    self.insert_module_for_dll(normalized_dll_name, &exports, &stubs, &partials);
+                    self.metrics.lazy_loads.fetch_add(1, Ordering::Relaxed);
 
-                tracing::debug!(
-                    dll = normalized_dll_name,
-                    exports = exports.len(),
-                    stubs = stubs.len(),
-                    partials = partials.len(),
-                    "loaded DLL plugin on demand"
-                );
-            }
-            ProviderFactory::Dynamic(path) => {
-                let result = unsafe { LoadedDynamicProviderLibrary::open(path.as_ref()) };
-                match result {
-                    Ok(provider) => {
-                        let provider_name = provider.resolved.provider_name.clone();
-                        let export_count = provider.resolved.exports.len();
-                        self.insert_dynamic_provider(&provider.resolved);
-                        self.dynamic_libraries
-                            .write()
-                            .expect(
-                                "dll registry write lock poisoned while storing dynamic library",
-                            )
-                            .push(provider);
-                        self.metrics.lazy_loads.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(
+                        dll = normalized_dll_name,
+                        exports = exports.len(),
+                        stubs = stubs.len(),
+                        partials = partials.len(),
+                        "loaded DLL plugin on demand"
+                    );
+                }
+                ProviderFactory::Dynamic(path) => {
+                    let result = unsafe { LoadedDynamicProviderLibrary::open(path.as_ref()) };
+                    match result {
+                        Ok(provider) => {
+                            let provider_name = provider.resolved.provider_name.clone();
+                            let export_count = provider.resolved.exports.len();
+                            self.insert_dynamic_provider(&provider.resolved);
+                            self.dynamic_libraries
+                                .write()
+                                .expect(
+                                    "dll registry write lock poisoned while storing dynamic library",
+                                )
+                                .push(provider);
+                            self.metrics.lazy_loads.fetch_add(1, Ordering::Relaxed);
 
-                        tracing::debug!(
-                            dll = normalized_dll_name,
-                            provider = provider_name,
-                            path = %path.display(),
-                            exports = export_count,
-                            "loaded dynamic DLL provider on demand"
-                        );
-                    }
-                    Err(error) => {
-                        tracing::error!(
-                            dll = normalized_dll_name,
-                            path = %path.display(),
-                            error = %error,
-                            "failed to load dynamic DLL provider"
-                        );
+                            tracing::debug!(
+                                dll = normalized_dll_name,
+                                provider = provider_name,
+                                path = %path.display(),
+                                exports = export_count,
+                                "loaded dynamic DLL provider on demand"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::error!(
+                                dll = normalized_dll_name,
+                                path = %path.display(),
+                                error = %error,
+                                "failed to load dynamic DLL provider"
+                            );
+                        }
                     }
                 }
             }
@@ -574,13 +639,52 @@ fn dynamic_export_target(export: &ResolvedDynamicExport) -> WinApiFunc {
     }
 }
 
+/// Overlay a provider's module onto the DLL's earlier modules, or install
+/// it where the DLL has none yet.
+fn overlay_or_insert_module(
+    dlls: &mut HashMap<String, DllModule>,
+    dll_name: String,
+    module: DllModule,
+) {
+    if let Some(existing) = dlls.get_mut(&dll_name) {
+        merge_modules(existing, module);
+    } else {
+        dlls.insert(dll_name, module);
+    }
+}
+
+/// Overlay one provider's module over the same DLL's earlier providers: the
+/// later provider wins its overlapping name and ordinal slots, its maturity
+/// marks follow its own, and slots only the earlier provider carries stay
+/// with it (issue #57).
+fn merge_modules(existing: &mut DllModule, provider: DllModule) {
+    for (name, func) in provider.by_name {
+        existing.by_name.insert(name, func);
+        if provider.stub_names.contains(name) {
+            existing.partial_names.remove(name);
+            existing.stub_names.insert(name);
+        } else if provider.partial_names.contains(name) {
+            existing.stub_names.remove(name);
+            existing.partial_names.insert(name);
+        } else {
+            existing.stub_names.remove(name);
+            existing.partial_names.remove(name);
+        }
+    }
+    for (ordinal, func) in provider.by_ordinal {
+        existing.by_ordinal.insert(ordinal, func);
+    }
+}
+
 fn populate_module(
     module: &mut DllModule,
     exports: &[Export],
     stubs: &[StubExport],
     partials: &[PartialExport],
 ) {
-    // Register fully-implemented exports.
+    // Register fully-implemented exports. Maturity precedence across
+    // providers lives in `merge_modules`, not here: this populates a
+    // module one provider owns.
     for export in exports {
         match export {
             Export::Func(name, func) => {
@@ -697,6 +801,7 @@ mod tests {
 
     use super::*;
     use crate::Export;
+    use rine_types::config::ProviderEntry;
 
     struct TestPlugin;
 
@@ -927,5 +1032,231 @@ mod tests {
             reg.resolve_by_name("dynamic-missing.dll", "Anything"),
             LookupResult::Unimplemented(_)
         ));
+    }
+
+    // The stacking lane issue #57 drives: a config-file provider registers
+    // beside the built-ins for the DLL names it supplies, and whichever
+    // provider registered last for one DLL wins its overlapping slots while
+    // the earlier providers keep serving exports the later one lacks.
+    static STACKER_SHARED_SLOT_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static BASE_SHARED_SLOT_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static ONLY_BASE_SLOT_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static BASE_ORDINAL_CALLED: AtomicUsize = AtomicUsize::new(0);
+    static STACKER_ORDINAL_CALLED: AtomicUsize = AtomicUsize::new(0);
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe extern "win64" fn base_shared_slot() {
+        BASE_SHARED_SLOT_CALLED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe extern "C" fn base_shared_slot() {
+        BASE_SHARED_SLOT_CALLED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe extern "win64" fn only_base_slot() {
+        ONLY_BASE_SLOT_CALLED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe extern "C" fn only_base_slot() {
+        ONLY_BASE_SLOT_CALLED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe extern "win64" fn stacking_shared_slot() {
+        STACKER_SHARED_SLOT_CALLED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe extern "C" fn stacking_shared_slot() {
+        STACKER_SHARED_SLOT_CALLED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe extern "win64" fn base_ordinal_slot() {
+        BASE_ORDINAL_CALLED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe extern "C" fn base_ordinal_slot() {
+        BASE_ORDINAL_CALLED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe extern "win64" fn stacking_ordinal_slot() {
+        STACKER_ORDINAL_CALLED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe extern "C" fn stacking_ordinal_slot() {
+        STACKER_ORDINAL_CALLED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe extern "win64" fn mark_base_slot() {}
+
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe extern "C" fn mark_base_slot() {}
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe extern "win64" fn ignored_slot() {}
+
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe extern "C" fn ignored_slot() {}
+
+    struct BaseStackPlugin;
+
+    impl DllPlugin for BaseStackPlugin {
+        fn dll_names(&self) -> &[&str] {
+            &["stacked.dll"]
+        }
+
+        fn exports(&self) -> Vec<Export> {
+            vec![
+                Export::Func("SharedSlot", base_shared_slot),
+                Export::Func("OnlyBase", only_base_slot),
+                Export::Func("Marked", mark_base_slot),
+                Export::Ordinal(71, base_ordinal_slot),
+            ]
+        }
+    }
+
+    struct StackingPlugin;
+
+    impl DllPlugin for StackingPlugin {
+        fn dll_names(&self) -> &[&str] {
+            &["stacked.dll"]
+        }
+
+        fn exports(&self) -> Vec<Export> {
+            vec![
+                Export::Func("SharedSlot", stacking_shared_slot),
+                Export::Ordinal(71, stacking_ordinal_slot),
+            ]
+        }
+
+        fn stubs(&self) -> Vec<StubExport> {
+            vec![StubExport {
+                name: "Marked",
+                func: ignored_slot,
+            }]
+        }
+    }
+
+    #[test]
+    fn the_last_provider_registered_for_a_dll_wins_its_overlapping_slots() {
+        // One DLL can carry several providers, each stacked over the
+        // earlier ones' overlapping slots. Exports the later provider
+        // lacks stay with the provider that first carried them, so
+        // stacking one DLL's exports over another's never drops the
+        // earlier exports behind. Ordinal slots and maturity marks follow
+        // the same precedence: the later provider owns the shared ordinal,
+        // and a slot it stubs is answered as a stub. This precedence rule
+        // is what puts a config-file provider ahead of the built-ins for
+        // the DLLs `search_order` names, and it is the single rule issue
+        // #56's override entries ride.
+        let mut reg = DllRegistry::new_lazy();
+        reg.register_plugin_factory(|| Box::new(BaseStackPlugin));
+        reg.register_plugin_factory(|| Box::new(StackingPlugin));
+
+        STACKER_SHARED_SLOT_CALLED.store(0, Ordering::SeqCst);
+        BASE_SHARED_SLOT_CALLED.store(0, Ordering::SeqCst);
+        ONLY_BASE_SLOT_CALLED.store(0, Ordering::SeqCst);
+        BASE_ORDINAL_CALLED.store(0, Ordering::SeqCst);
+        STACKER_ORDINAL_CALLED.store(0, Ordering::SeqCst);
+
+        let slot = reg.resolve_by_name("stacked.dll", "SharedSlot").as_ptr();
+        unsafe { slot() };
+        assert_eq!(
+            STACKER_SHARED_SLOT_CALLED.load(Ordering::SeqCst),
+            1,
+            "the later provider owns the shared slot"
+        );
+        assert_eq!(
+            BASE_SHARED_SLOT_CALLED.load(Ordering::SeqCst),
+            0,
+            "the earlier provider's copy of the shared slot lost"
+        );
+
+        let slot = reg.resolve_by_name("stacked.dll", "OnlyBase").as_ptr();
+        unsafe { slot() };
+        assert_eq!(
+            ONLY_BASE_SLOT_CALLED.load(Ordering::SeqCst),
+            1,
+            "an export only the earlier provider supplies stays with it"
+        );
+
+        let slot = reg.resolve_by_ordinal("stacked.dll", 71).as_ptr();
+        unsafe { slot() };
+        assert_eq!(
+            STACKER_ORDINAL_CALLED.load(Ordering::SeqCst),
+            1,
+            "the later provider owns the shared ordinal slot"
+        );
+        assert_eq!(
+            BASE_ORDINAL_CALLED.load(Ordering::SeqCst),
+            0,
+            "the earlier provider's copy of the shared ordinal lost"
+        );
+
+        assert!(
+            matches!(
+                reg.resolve_by_name("stacked.dll", "Marked"),
+                LookupResult::Stub(_)
+            ),
+            "a slot the later provider stubs follows its stub mark"
+        );
+    }
+
+    #[test]
+    fn search_order_gates_the_config_provider_dlls_that_stack_ahead_of_the_builtins() {
+        // The config file's `search_order` names the provider-backed DLLs
+        // that bind from the config-file providers before the built-ins
+        // supply them, aliased case-insensitively and without the `.dll`
+        // suffix. A provider DLL the search order leaves unnamed registers
+        // as an extension of the built-ins instead, so the built-ins keep
+        // their slots.
+        let dll_config = rine_types::config::DllConfig {
+            search_order: vec!["Gated".to_owned(), "Kernel32".to_owned()],
+            providers: vec![ProviderEntry {
+                so: PathBuf::from("/unused/libgate_fixture.so"),
+                dll_names: vec![
+                    "gated.dll".to_owned(),
+                    "ungated.dll".to_owned(),
+                    // Spelled differently from the search order's entry:
+                    // the gate compares the names as the registry spells
+                    // DLL names, so this one is gated too (issue #57).
+                    "kernel32".to_owned(),
+                ],
+            }],
+            ..Default::default()
+        };
+        let mut reg = DllRegistry::new_lazy();
+
+        reg.register_extending_config_providers(&dll_config);
+        assert!(
+            reg.has_dll("ungated.dll"),
+            "a DLL the search order leaves unnamed registers beside the built-ins"
+        );
+        assert!(
+            !reg.has_dll("gated.dll"),
+            "a DLL the search order names stacks only after the built-ins"
+        );
+        assert!(
+            !reg.has_dll("kernel32.dll"),
+            "the search order gates a provider name spelled differently"
+        );
+
+        reg.register_stacking_config_providers(&dll_config);
+        assert!(
+            reg.has_dll("gated.dll"),
+            "the search-ordered provider stacks after the built-ins register"
+        );
+        assert!(
+            reg.has_dll("kernel32.dll"),
+            "the aliased gate stacks the differently spelled provider name"
+        );
     }
 }

@@ -497,8 +497,13 @@ fn run(
         &config_file,
     );
 
+    // Config-file providers for DLLs the built-ins may still supply register
+    // first, so the built-ins win slots both carry; the `search_order`-named
+    // providers register last and win every slot (issue #57).
     let mut registry = DllRegistry::new_lazy();
+    registry.register_extending_config_providers(&app_config.dll);
     register_required_dynamic_providers(&mut registry, &parsed)?;
+    registry.register_stacking_config_providers(&app_config.dll);
     emit_registry_metrics(&registry);
 
     info!(

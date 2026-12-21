@@ -16,6 +16,8 @@ mod core;
 mod dispatch;
 #[path = "integration/disposition.rs"]
 mod disposition;
+#[path = "integration/dll_providers.rs"]
+mod dll_providers;
 #[path = "integration/errors.rs"]
 mod errors;
 #[path = "integration/fault_record.rs"]

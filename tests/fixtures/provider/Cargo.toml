@@ -1,0 +1,12 @@
+[package]
+name = "fixture-provider"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "test-only dynamic provider a config file registers, answering one kernel32.dll slot (issue #57)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rine-dlls = { workspace = true }
