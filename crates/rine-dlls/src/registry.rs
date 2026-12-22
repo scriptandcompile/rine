@@ -2418,7 +2418,6 @@ mod tests {
                 dll_names: vec!["forced".to_owned()],
             }],
             force_stub: vec!["forced.dll".to_owned()],
-            ..Default::default()
         };
         let mut reg = DllRegistry::new_lazy();
         reg.apply_force_stub(&dll_config);
