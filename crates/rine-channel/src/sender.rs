@@ -1,14 +1,23 @@
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::DevEvent;
+use serde::Serialize;
+
+use crate::frame;
+use crate::{DevEvent, QueryAnswer, StateAnswer, StateQuery};
 
 /// Sends DevEvents to the rine-dev dashboard over a Unix domain socket.
 pub struct DevSender {
     stream: UnixStream,
 }
+
+/// What a run answers an inbound query frame with: the typed answer, or a
+/// typed refusal naming why the run cannot answer (issue #73, roadmap
+/// R8b).
+pub type QueryHandler = Arc<dyn Fn(StateQuery) -> Result<StateAnswer, String> + Send + Sync>;
 
 impl DevSender {
     /// Connect to a listening rine-dev socket.
@@ -39,15 +48,161 @@ impl DevSender {
     pub fn send(&mut self, event: &DevEvent) -> io::Result<()> {
         let json =
             serde_json::to_vec(event).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let len = (json.len() as u32).to_le_bytes();
-        self.stream.write_all(&len)?;
-        self.stream.write_all(&json)?;
+        frame::write_frame(&mut self.stream, &json)?;
         self.stream.flush()
+    }
+
+    /// Send one frame of any kind (length-prefixed JSON): the answer
+    /// half of the query lane rides the very socket the events stream on,
+    /// so an answer frame lands between the event rows around it.
+    fn send_frame(&mut self, frame: &impl Serialize) -> io::Result<()> {
+        let json =
+            serde_json::to_vec(frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        frame::write_frame(&mut self.stream, &json)?;
+        self.stream.flush()
+    }
+
+    /// Grows a query reader beside a sender the run shares: every query
+    /// frame the peer writes becomes an answer frame written back through
+    /// `outbound`, interleaved with the events other threads send it
+    /// (issue #73, roadmap R8b). The reader ends with the connection, so
+    /// the answers end where the run's write-half shutdown closes them.
+    pub fn spawn_query_reader(
+        outbound: &Arc<Mutex<DevSender>>,
+        handler: QueryHandler,
+    ) -> io::Result<()> {
+        let mut read = {
+            let sender = outbound
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sender.stream.try_clone()?
+        };
+        let outbound = Arc::clone(outbound);
+        std::thread::Builder::new()
+            .name("rine-dev-query-reader".to_owned())
+            .spawn(move || {
+                while let Ok(bytes) = frame::read_frame(&mut read) {
+                    let Some(answer) = answer_query(&bytes, &handler) else {
+                        continue;
+                    };
+                    let mut sender = outbound
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if sender.send_frame(&answer).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(())
     }
 
     /// Shut down the write half of the socket so the receiver sees a
     /// clean EOF after reading all buffered data.
     pub fn shutdown(&mut self) {
         let _ = self.stream.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+/// Turn one query frame's bytes into its answer frame: a query the wire
+/// cannot parse comes back typed-refused, naming its kind, and a handler
+/// that cannot answer a parsed query comes back the same way — never a
+/// dropped connection or a hang (issue #73, roadmap R8b). A frame without
+/// an identity to answer carries no answer at all.
+fn answer_query(bytes: &[u8], handler: &QueryHandler) -> Option<QueryAnswer> {
+    let frame: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let id = frame.get("id").and_then(serde_json::Value::as_u64)?;
+    let query = frame.get("query")?.clone();
+    let kind = query
+        .get("query")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    Some(match serde_json::from_value::<StateQuery>(query) {
+        Ok(query) => match handler(query) {
+            Ok(answer) => QueryAnswer::Answer { id, answer },
+            Err(reason) => QueryAnswer::Refused {
+                id,
+                query: kind,
+                reason,
+            },
+        },
+        Err(e) => QueryAnswer::Refused {
+            id,
+            query: kind,
+            reason: e.to_string(),
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{QueryFrame, RegionMapAnswer, RegionRow};
+
+    fn region_map_handler(query: StateQuery) -> Result<StateAnswer, String> {
+        match query {
+            StateQuery::RegionMap { max_rows } => {
+                Ok(StateAnswer::RegionMap(RegionMapAnswer::capped(
+                    vec![RegionRow {
+                        address: 0x1000,
+                        size: 4096,
+                        source: "VirtualAlloc".to_owned(),
+                    }],
+                    max_rows,
+                )))
+            }
+        }
+    }
+
+    fn handler() -> QueryHandler {
+        Arc::new(region_map_handler)
+    }
+
+    #[test]
+    fn a_query_frame_gets_the_handlers_typed_answer_back() {
+        let frame = serde_json::to_vec(&QueryFrame {
+            id: 7,
+            query: StateQuery::RegionMap { max_rows: 4 },
+        })
+        .expect("the frame serializes");
+        let answer =
+            answer_query(&frame, &handler()).expect("the answer frame lands beside the events");
+        match answer {
+            QueryAnswer::Answer {
+                id: 7,
+                answer: StateAnswer::RegionMap(ref map),
+            } => {
+                assert_eq!(map.cap, 4, "the answer obeys the budget the query declared");
+                assert_eq!(map.rows.len(), 1);
+            }
+            other => panic!("the query answers: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_query_the_run_cannot_answer_comes_back_typed_refused_not_dropped() {
+        let frame = serde_json::json!({ "id": 3, "query": { "query": "handle-table" } });
+        let answer = answer_query(&serde_json::to_vec(&frame).unwrap(), &handler())
+            .expect("the refusal lands without closing the connection");
+        match answer {
+            QueryAnswer::Refused {
+                id: 3,
+                ref query,
+                ref reason,
+            } => {
+                assert_eq!(query, "handle-table", "the refusal names the query");
+                assert!(!reason.is_empty(), "and says why the run cannot answer");
+            }
+            other => panic!("an unknown query comes back refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_frame_with_no_identity_to_answer_carries_no_answer() {
+        let frame = serde_json::json!({ "query": { "query": "RegionMap", "max_rows": 4 } });
+        assert!(
+            answer_query(&serde_json::to_vec(&frame).unwrap(), &handler()).is_none(),
+            "a frame nobody can match an answer to is left on the wire"
+        );
     }
 }

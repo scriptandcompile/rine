@@ -10,5 +10,7 @@ rine-channel = { workspace = true }
 rine-dlls = { workspace = true }
 rine-runtime-core = { workspace = true }
 rine-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 tracing = { workspace = true }
 libc = { workspace = true }

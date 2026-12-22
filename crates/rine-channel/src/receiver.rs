@@ -1,9 +1,19 @@
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::DevEvent;
+use crate::frame;
+use crate::{DevEvent, QueryAnswer, QueryFrame, StateQuery};
+
+/// One frame on the dev connection: an event row, or a query's answer
+/// beside them (issue #73, roadmap R8b). Answer frames are additive: every
+/// event frame keeps its shape.
+#[derive(Debug)]
+pub enum DevFrame {
+    Event(DevEvent),
+    Answer(QueryAnswer),
+}
 
 /// Receives DevEvents from the rine process over a Unix domain socket.
 pub struct DevReceiver {
@@ -29,22 +39,79 @@ impl DevReceiver {
     }
 
     /// Read a single event (length-prefixed JSON).
+    ///
+    /// A query's answer frame, if one lands mid-read, is skipped: a
+    /// consumer that asks queries reads with `recv_frame` (issue #73,
+    /// roadmap R8b).
     pub fn recv(&mut self) -> io::Result<DevEvent> {
-        let mut len_buf = [0u8; 4];
-        self.stream.read_exact(&mut len_buf)?;
-        let len = u32::from_le_bytes(len_buf) as usize;
-
-        if len > 16 * 1024 * 1024 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("message too large: {len} bytes"),
-            ));
+        loop {
+            match self.recv_frame()? {
+                DevFrame::Event(event) => return Ok(event),
+                DevFrame::Answer(_) => continue,
+            }
         }
+    }
 
-        let mut buf = vec![0u8; len];
-        self.stream.read_exact(&mut buf)?;
+    /// Read a single frame: an event row, or a query's answer beside them
+    /// (issue #73, roadmap R8b).
+    pub fn recv_frame(&mut self) -> io::Result<DevFrame> {
+        loop {
+            let bytes = match self.read_frame() {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    match self.accept_followup_stream()? {
+                        Some(stream) => {
+                            self.stream = stream;
+                            continue;
+                        }
+                        None => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "connection closed",
+                            ));
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            };
 
-        serde_json::from_slice(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            let value: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let frame = match value.get("type").and_then(|tag| tag.as_str()) {
+                Some("query_answer") | Some("query_refused") => {
+                    serde_json::from_value(value).map(DevFrame::Answer)
+                }
+                _ => serde_json::from_value(value).map(DevFrame::Event),
+            }
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            return Ok(frame);
+        }
+    }
+
+    /// Write one query frame on the connection the events ride, asking the
+    /// run the typed `query`; its answer frame lands between the event
+    /// rows, readable with `recv_frame` (issue #73, roadmap R8b).
+    pub fn send_query(&mut self, id: u64, query: &StateQuery) -> io::Result<()> {
+        self.send_raw(
+            &serde_json::to_value(&QueryFrame {
+                id,
+                query: query.clone(),
+            })
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+        )
+    }
+
+    /// Write one already-encoded frame on the connection: a consumer that
+    /// forges its query spells the frame here and watches the run refuse
+    /// it typed, on the very connection that refused (issue #73).
+    pub fn send_raw(&mut self, frame: &serde_json::Value) -> io::Result<()> {
+        let json =
+            serde_json::to_vec(frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        frame::write_frame(&mut self.stream, &json)
+    }
+
+    fn read_frame(&mut self) -> io::Result<Vec<u8>> {
+        frame::read_frame(&mut self.stream)
     }
 
     /// Consume self into an iterator of events, ending when the connection drops.

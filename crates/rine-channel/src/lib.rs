@@ -1,9 +1,18 @@
+//! The dev connection between a rine run and whoever consumes it: the
+//! typed events a run streams, the query frames that ride beside them,
+//! and the host-window lane.
+//!
+//! Modules: `frame` (the frame shape every end shares), `receiver` (the
+//! consumer end), `sender` (the run end), `window_host` (the run's host
+//! window lane).
+
+mod frame;
 mod receiver;
 mod sender;
 mod window_host;
 
-pub use receiver::DevReceiver;
-pub use sender::DevSender;
+pub use receiver::{DevFrame, DevReceiver};
+pub use sender::{DevSender, QueryHandler};
 pub use window_host::{WindowHostCommand, WindowHostEvent, WindowHostReceiver, WindowHostSender};
 
 use serde::{Deserialize, Serialize};
@@ -177,9 +186,9 @@ pub struct DllSummary {
 // budget the query declared: an answer caps at that budget, and it carries
 // the provider's typed rows, never guest memory bytes.
 
-/// One question asked against the session-side state provider. The session
-/// answers in-process as a typed method today; a later slice answers query
-/// frames on the connection the events ride.
+/// One question asked against the session-side state provider: the
+/// session answers it in-process as a typed method, and the dev socket
+/// answers it as a frame beside the events (issue #73, roadmap R8b).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "query")]
 pub enum StateQuery {
@@ -232,6 +241,44 @@ impl RegionMapAnswer {
             total_rows,
         }
     }
+}
+
+// ── State query frames (issue #73, roadmap R8b) ─────────────────────────
+// The same queries ride the connection the events already stream on,
+// spelled as frames beside them: the consumer writes a query frame,
+// and the run's answer frame lands between the event rows around it.
+
+/// One query frame written on the connection the events ride (issue #73,
+/// roadmap R8b): the query beside the identity its answer carries back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryFrame {
+    pub id: u64,
+    pub query: StateQuery,
+}
+
+/// The typed answer a query frame carries back: the very structs the
+/// embedding lane returns, so a consumer without a socket sees nothing
+/// new (issue #73, roadmap R8b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateAnswer {
+    RegionMap(RegionMapAnswer),
+}
+
+/// One answer frame on the dev connection: either the typed answer, or a
+/// typed refusal for a query the run cannot answer — never a dropped
+/// connection or a hang (issue #73, roadmap R8b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum QueryAnswer {
+    #[serde(rename = "query_answer")]
+    Answer { id: u64, answer: StateAnswer },
+    #[serde(rename = "query_refused")]
+    Refused {
+        id: u64,
+        query: String,
+        reason: String,
+    },
 }
 
 #[cfg(test)]
@@ -295,6 +342,57 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<StateQuery>(&json).expect("the query round-trips"),
             query
+        );
+    }
+
+    #[test]
+    fn a_query_frame_names_its_identity_beside_the_typed_query() {
+        let frame = QueryFrame {
+            id: 7,
+            query: StateQuery::RegionMap { max_rows: 4 },
+        };
+        let json = serde_json::to_value(&frame).expect("the frame serializes");
+        assert_eq!(json["id"], 7, "the answer carries this id back");
+        assert_eq!(
+            json["query"],
+            serde_json::json!({ "query": "RegionMap", "max_rows": 4 }),
+            "the frame carries the very query the embedding lane answers"
+        );
+        assert_eq!(
+            serde_json::from_value::<QueryFrame>(json).expect("the frame round-trips"),
+            frame
+        );
+    }
+
+    #[test]
+    fn answer_and_refusal_frames_answer_the_query_without_opening_the_connection() {
+        let answer = QueryAnswer::Answer {
+            id: 1,
+            answer: StateAnswer::RegionMap(RegionMapAnswer::capped(
+                vec![row(0x1000, 64, "HeapAlloc")],
+                8,
+            )),
+        };
+        let json = serde_json::to_value(&answer).expect("the answer frame serializes");
+        assert_eq!(json["type"], "query_answer");
+        assert_eq!(json["id"], 1);
+        assert_eq!(json["answer"]["region_map"]["format"], "rine-region-map-v1");
+        assert!(
+            json["answer"]["region_map"].get("rows").is_some(),
+            "the answer frame carries the same struct the embedded lane returns"
+        );
+
+        let refusal = QueryAnswer::Refused {
+            id: 2,
+            query: "handle-table".to_owned(),
+            reason: "the run has no handle-table query".to_owned(),
+        };
+        let json = serde_json::to_value(&refusal).expect("the refusal frame serializes");
+        assert_eq!(json["type"], "query_refused");
+        assert_eq!(json["query"], "handle-table");
+        assert_eq!(
+            serde_json::from_value::<QueryAnswer>(json).expect("the refusal round-trips"),
+            refusal
         );
     }
 }

@@ -1,9 +1,23 @@
+//! The dev bridge: the run's side of the dev-event channel, the global
+//! dev hook that streams events over it, and the state provider that
+//! answers query frames beside them.
+//!
+//! Modules: `provider` (the run's region store, exit-time snapshot
+//! writer, and query answers).
+
+mod provider;
+
+pub use provider::{
+    SnapshotObserver, emit_snapshot_at_exit, fold_relayed_event, region_map_answer, track_alloc,
+};
+
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rine_channel::{
-    DevEvent, DevSender, DllSummary, ImportResolution, ImportResolutionKind, SectionInfo,
+    DevEvent, DevSender, DllSummary, ImportResolution, ImportResolutionKind, QueryHandler,
+    SectionInfo, StateAnswer, StateQuery,
 };
 use rine_runtime_core::loader::{memory::LoadedImage, resolver::ResolutionReport};
 use rine_runtime_core::pe::parser::{ParsedPe, PeFormat};
@@ -66,6 +80,19 @@ impl DevEventSink for SocketSender {
     fn shutdown(&self) {
         if let Ok(mut sender) = self.sender.lock() {
             sender.shutdown();
+        }
+    }
+}
+
+/// Answer one inbound query frame from the provider store beside the
+/// channel (issue #73, roadmap R8b): the region map answers with the
+/// live rows this runtime owns, in the very struct the embedding lane
+/// returns. A query this runtime does not know names here its reason,
+/// and the reader writes that refusal back instead of dropping it.
+fn answer_state_query(query: StateQuery) -> Result<StateAnswer, String> {
+    match query {
+        StateQuery::RegionMap { max_rows } => {
+            Ok(StateAnswer::RegionMap(region_map_answer(max_rows)))
         }
     }
 }
@@ -165,11 +192,15 @@ impl DevBridge {
     }
 
     pub fn connect(socket_path: &Path) -> io::Result<Self> {
-        let sender = DevSender::connect(socket_path)?;
+        let sender = Arc::new(Mutex::new(DevSender::connect(socket_path)?));
+        // The socket's query lane (issue #73, roadmap R8b): a reader
+        // beside the connection answers inbound query frames from the
+        // provider store, and the answer frames ride the events'
+        // connection until the run's write-half shutdown closes them.
+        let handler: QueryHandler = Arc::new(answer_state_query);
+        DevSender::spawn_query_reader(&sender, handler)?;
         Ok(Self {
-            sink: Arc::new(SocketSender {
-                sender: Arc::new(Mutex::new(sender)),
-            }),
+            sink: Arc::new(SocketSender { sender }),
         })
     }
 

@@ -373,7 +373,11 @@ fn run(
     exe_args: &[String],
     named_config: Option<&Path>,
 ) -> Result<i32, Run32Error> {
-    let dev_bridge = DevBridge::init_from_env("rine32");
+    // The helper's bridge folds the guest's alloc rows into its own
+    // provider store (issue #73, roadmap R8b): a query frame written on
+    // the connection the helper's events ride answers from these rows.
+    let dev_bridge =
+        DevBridge::init_from_env_with_observer("rine32", rine_dev_bridge::SnapshotObserver);
 
     // The canonical-environment manifest (issue #54) validates at startup:
     // a malformed or contradictory knob fails the run here, before any

@@ -3900,6 +3900,8 @@ dependencies = [
  "rine-dlls",
  "rine-runtime-core",
  "rine-types",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 
