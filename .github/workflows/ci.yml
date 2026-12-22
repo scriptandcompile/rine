@@ -76,13 +76,15 @@ jobs:
 
       # The helper runtime the x86 record tests dispatch to is the one built
       # by `build-integration-prereqs.sh`, which this job runs first; without
-      # it those tests fail loudly.
+      # it those tests fail loudly. The forced-stub lanes join this filter:
+      # the published disposition now reaches the x86 provider images that
+      # answer the forced slots (issue #70).
       - name: Integration tests (x86 fixture dispatch and run record)
         env:
           RINE_FIXTURE_ARCH: x86
         run: |
           xvfb-run -a env WINIT_UNIX_BACKEND=x11 cargo test -p rine --test integration -- \
-            dispatch::x86_ run_record::an_x86_ api_call::an_x86_
+            dispatch::x86_ run_record::an_x86_ api_call::an_x86_ dll_force_stub::
 
   test-rine32:
     runs-on: ubuntu-latest

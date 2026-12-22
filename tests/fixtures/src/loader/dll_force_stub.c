@@ -41,9 +41,10 @@ int main(void) {
     // A load of the DLL answers the module registry, not the file search
     // order: a forced DLL never maps a PE from disk. Its module handle's
     // later `GetProcAddress` reads the plugin image's registry, which
-    // answers a forced DLL with the fallback stub's address; the fixture
-    // stops at the address, because the disposition that stub answers is
-    // the plugin image's own lane (issue #32), not this run's.
+    // answers a forced DLL with the fallback stub's address. The fixture
+    // stops at the address: the import-slot call above is what carries the
+    // run through its disposition lane, and that lane reaches the plugin
+    // image's own stub as well (issue #70).
     HMODULE gdi = LoadLibraryA("gdi32.dll");
     marker(gdi != NULL ? "gdi32_module_answered: ok\n" : "gdi32_module_answered: FAILED\n");
 

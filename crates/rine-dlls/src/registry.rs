@@ -77,7 +77,7 @@ pub fn install_unimplemented_export_fault(handler: UnimplementedExportFault) {
     UNIMPLEMENTED_EXPORT_FAULT.store(handler as usize, Ordering::Release);
 }
 
-fn unimplemented_export_fault() -> Option<UnimplementedExportFault> {
+pub(crate) fn unimplemented_export_fault() -> Option<UnimplementedExportFault> {
     let value = UNIMPLEMENTED_EXPORT_FAULT.load(Ordering::Acquire);
     if value == 0 {
         None
@@ -87,6 +87,44 @@ fn unimplemented_export_fault() -> Option<UnimplementedExportFault> {
         // only writes to this slot come from that installer.
         Some(unsafe { std::mem::transmute::<usize, UnimplementedExportFault>(value) })
     }
+}
+
+/// The export name a host looks up to install the published disposition
+/// into every provider image it opens.
+pub const RINE_HOST_STUB_DISPOSITION_EXPORT: &[u8] = b"rine_install_host_stub_disposition\0";
+
+/// Hand a provider image's copy of this crate the published disposition and
+/// the chain head a `raise` walks. The x86 run answers DLLs out of provider
+/// images that each link their own copy of this crate, and the fallback
+/// slots answered there read the provider copy's published disposition and
+/// chain-head slots — which the launcher's own publish never reaches
+/// (issue #70). Every provider library opened through `dynamic_provider`
+/// installs this alongside the config-file providers (issue #59's pattern).
+///
+/// The installer always answers 1: the disposition names the one run, so a
+/// repeat install — one library opened twice — keeps the later value. A
+/// `chain_head` of zero leaves this copy's chain-head slot as it stands:
+/// without a chain head this registry answers `raise` like `terminate`.
+///
+/// # Safety
+///
+/// `chain_head` must be an [`UnimplementedExportFault`] the host keeps
+/// valid for the process's lifetime; the only writes to this slot come
+/// from that installer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rine_install_host_stub_disposition(
+    disposition: u32,
+    chain_head: usize,
+) -> std::ffi::c_int {
+    set_stub_disposition(StubDisposition::from_u8(disposition as u8));
+    if chain_head != 0 {
+        // SAFETY: per the contract above, the host keeps the chain head
+        // alive for the process's lifetime.
+        install_unimplemented_export_fault(unsafe {
+            std::mem::transmute::<usize, UnimplementedExportFault>(chain_head)
+        });
+    }
+    1
 }
 
 /// The DLL and export the registry last served with its unimplemented
@@ -1257,6 +1295,38 @@ mod tests {
         assert_eq!(stub_disposition(), StubDisposition::ReturnZero);
         set_stub_disposition(StubDisposition::Raise);
         assert_eq!(stub_disposition(), StubDisposition::Raise);
+        set_stub_disposition(StubDisposition::Terminate);
+    }
+
+    #[test]
+    fn installing_the_host_stub_disposition_lands_both_halves() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        // The install export is what carries the published disposition
+        // into a provider image's copy of this crate (issue #70): it lands
+        // the disposition the fallback answers and the chain head a
+        // `raise` fault walks, so a slot served there obeys the run.
+        unsafe extern "C" fn stub_chain_head(_record: &FaultRecord) -> i32 {
+            EXCEPTION_CONTINUE_EXECUTION
+        }
+        let chain_head: UnimplementedExportFault = stub_chain_head;
+        let answered = unsafe {
+            rine_install_host_stub_disposition(
+                StubDisposition::Raise.to_u8() as u32,
+                chain_head as usize,
+            )
+        };
+        assert_eq!(answered, 1, "the install names the accepted value");
+        assert_eq!(
+            stub_disposition(),
+            StubDisposition::Raise,
+            "the installed disposition is the one the fallback answers"
+        );
+        assert!(
+            unimplemented_export_fault().is_some(),
+            "the installed chain head is the one a `raise` walks"
+        );
+        // The disposition ends as the neighbouring lane found it; the
+        // installed chain head stays, and no lane reads for its absence.
         set_stub_disposition(StubDisposition::Terminate);
     }
 

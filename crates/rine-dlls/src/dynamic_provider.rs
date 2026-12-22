@@ -84,6 +84,12 @@ const DLL_PROVIDER_CONFIG_INSTALL: &[u8] =
 static HOST_DLL_PROVIDER_CONFIG: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// The plugin export every loaded provider carries the published stub
+/// disposition and the `raise` chain head through — the name the install
+/// export itself declares, so a rename can't leave one side of the pair
+/// behind (issue #70).
+const STUB_DISPOSITION_INSTALL: &[u8] = crate::registry::RINE_HOST_STUB_DISPOSITION_EXPORT;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum DynamicProviderArch {
@@ -458,6 +464,22 @@ impl LoadedDynamicProviderLibrary {
         if dll_providers != 0 {
             unsafe { install_dll_provider_config(&library, dll_providers) };
         }
+        // The published disposition and the chain head a `raise` fault
+        // walks (issue #70): the fallback slots a provider image answers
+        // read its own copy of the disposition and chain-head slots, and
+        // the launcher's publish lands on the launcher's copy, never on
+        // the provider's. Both halves travel together: a half-published
+        // provider image answers `raise` like `terminate`. The pair is
+        // read from this image's own slots. A plugin image propagates
+        // what the host installed here, so the published disposition
+        // reaches every image down the chain.
+        let chain_head = crate::registry::unimplemented_export_fault()
+            .map(|head| head as usize)
+            .unwrap_or(0);
+        if chain_head != 0 {
+            let disposition = crate::registry::stub_disposition().to_u8() as u32;
+            unsafe { install_stub_disposition(&library, disposition, chain_head) };
+        }
         Ok(Self {
             resolved,
             _library: library,
@@ -538,6 +560,33 @@ unsafe fn install_dll_provider_config(library: &Library, config: usize) {
         }
         Err(_) => {
             tracing::debug!("dll: provider carries no dll-provider config install symbol");
+        }
+    }
+}
+
+/// Hand a provider image's copy of the registry the disposition its
+/// fallback slots answer and the chain head a `raise` fault walks, so a
+/// forced DLL or unimplemented slot served from the plugin image obeys the
+/// run's config instead of the defaults this copy shipped with (issue #70).
+/// A provider whose image predates this export keeps the default
+/// disposition and an unset chain head, which is all a copy the launcher
+/// never reached can do.
+///
+/// # Safety
+///
+/// `chain_head` must be the `UnimplementedExportFault` this image's
+/// launcher published, kept valid for the process's lifetime.
+unsafe fn install_stub_disposition(library: &Library, disposition: u32, chain_head: usize) {
+    let installer: Result<Symbol<'_, unsafe extern "C" fn(_, _) -> i32>, _> =
+        unsafe { library.get(STUB_DISPOSITION_INSTALL) };
+    match installer {
+        // The installer's doc names no rejection: this host installs only
+        // with a chain head, and the disposition accepts every value.
+        Ok(installer) => {
+            unsafe { installer(disposition, chain_head) };
+        }
+        Err(_) => {
+            tracing::debug!("stub: provider carries no stub-disposition install symbol");
         }
     }
 }
