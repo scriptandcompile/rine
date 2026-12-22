@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, ExitCode};
 #[cfg(feature = "dev")]
 use std::{
     collections::HashMap,
@@ -7,6 +7,10 @@ use std::{
     sync::{LazyLock, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+use clap::CommandFactory;
+
+use crate::commands::{show_config, show_config_dashboard};
 
 #[cfg(feature = "dev")]
 use rine_dev_bridge::{
@@ -898,6 +902,98 @@ fn spawn_rine32(
         command.env(key, value);
     }
     command.spawn()
+}
+
+/// The run path the binary hands to the lib after it dispatches the
+/// installer commands (issue #65): the drag-and-drop `--config` and `--dev`
+/// dashboard lanes, the help fallback, the `--config` show and `--dev` child
+/// lanes, and the loader run itself.
+pub fn run_command(cli: &Cli) -> ExitCode {
+    // A `--config` that names no exe, with or without a path, opens the
+    // drag-and-drop config editor.
+    if cli.config.is_some() && cli.exe_path.is_none() {
+        return show_config_dashboard();
+    }
+
+    // Warn if --dev is used without the dev feature.
+    #[cfg(not(feature = "dev"))]
+    if cli.dev {
+        eprintln!(
+            "--dev requires rine to be built with the `dev` feature: cargo build --features dev"
+        );
+        return ExitCode::FAILURE;
+    }
+
+    // --dev without EXE: open the developer dashboard in drag-and-drop mode.
+    #[cfg(feature = "dev")]
+    if cli.dev && cli.exe_path.is_none() && std::env::var_os("RINE_DEV_SOCKET").is_none() {
+        return launch_dev_dashboard(None);
+    }
+
+    let Some(exe_path) = cli.exe_path.as_deref() else {
+        let _ = Cli::command().print_help();
+        return ExitCode::FAILURE;
+    };
+
+    // `--config` with no path prints/creates the per-app config and exits.
+    // With a path it falls through to the run: that file is the whole
+    // AppConfig, and the run never consults the per-app file (issue #49).
+    if cli.shows_config() {
+        return show_config(exe_path);
+    }
+
+    // --dev: launch rine-dev which will spawn us back as a child with
+    // piped stdout/stderr for output capture.
+    #[cfg(feature = "dev")]
+    if cli.dev && std::env::var_os("RINE_DEV_SOCKET").is_none() {
+        return launch_dev_dashboard(Some(exe_path));
+    }
+
+    match run(exe_path, cli) {
+        Ok(infallible) => match infallible {},
+        Err(e) => {
+            // The failed run answers with a user-facing report, not a log
+            // line. It stays on stderr whatever `RUST_LOG` says (issue #9).
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Launches the `rine-dev` dashboard binary, passing the guest path as an
+/// `--exe` argument when the lane has one, and reports the child's exit.
+#[cfg(feature = "dev")]
+fn launch_dev_dashboard(exe: Option<&Path>) -> ExitCode {
+    let dev_bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| {
+            let sibling = p.with_file_name("rine-dev");
+            sibling.is_file().then_some(sibling)
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("rine-dev"));
+
+    let mut command = std::process::Command::new(&dev_bin);
+    if let Some(exe_path) = exe {
+        command.arg("--exe").arg(exe_path);
+    }
+
+    match command.status() {
+        Ok(status) => {
+            if status.success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "failed to launch rine-dev ({}): {e}\n\
+                 hint: make sure rine-dev is built (`cargo build -p rine-dev`)",
+                dev_bin.display()
+            );
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]

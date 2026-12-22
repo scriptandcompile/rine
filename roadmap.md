@@ -157,6 +157,15 @@ allowlist, hermetic opts, dev-event callback, provenance out, exit code
 in); driver code is typed Rust, no stdin/stdout wire protocol needed; keep
 process-per-guest as the isolation boundary.
 
+Picked up as #64, sliced into sub-issues #65–#69 in dependency order (lib
+target first, then the typed session, the event callback, the environment
+lane, and the x86 helper bridge). Two seams pin it: the CLI process seam, where the binary
+delegates to the session so today's integration lanes exercise the engine for
+free, and one new self-re-exec seam driving the typed embedding API in-process
+(callback, provenance out, env control) with no dev socket. The session is the
+GLOSSARY's planned session object: one session per process until R10 moves the
+registries inside it.
+
 ### R8 — State snapshots + queries
 
 Generalize `rine-memory-snapshot-v1` into a query format over the dev

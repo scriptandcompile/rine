@@ -11,4 +11,4 @@ pub use self::context_menu::{
     context_menu_status_cmd, install_context_menu_cmd, uninstall_context_menu_cmd,
 };
 pub use self::desktop::{desktop_status_cmd, install_desktop_cmd, uninstall_desktop_cmd};
-pub use self::run::run;
+pub use self::run::{run, run_command};

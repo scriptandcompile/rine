@@ -28,6 +28,8 @@ mod fault_record;
 mod filesystem;
 #[path = "integration/hang_budget.rs"]
 mod hang_budget;
+#[path = "integration/host_seam.rs"]
+mod host_seam;
 #[path = "integration/loader.rs"]
 mod loader;
 #[path = "integration/logging.rs"]
