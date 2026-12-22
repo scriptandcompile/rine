@@ -70,6 +70,20 @@ fn region_query() {
     );
 }
 
+// The handle-table query lane's fixture (issue #74, roadmap R8c): the
+// guest opens an event and a mutex handle, keeps them live across a
+// sleep, then closes the event mid-run.
+#[test]
+fn handle_query() {
+    assert_run(
+        "handle_query",
+        0,
+        "handle_query: handles live\n\
+         handle_query: event closed\n\
+         handle_query: done",
+    );
+}
+
 /// Issue #73 (roadmap R8b): the dev socket answers the query beside its
 /// events. A consumer writes a length-prefixed query frame on the
 /// accepted connection and reads its answer frame back: the answer lands
@@ -246,6 +260,139 @@ fn region_map_query_answers_over_the_dev_socket() {
     assert!(
         answer_at < refusal_at && refusal_at < exit_at,
         "the refusal rides beside the answer, before the run's last row: {order:?}"
+    );
+}
+
+/// Issue #74 (roadmap R8c): the dev socket answers the handle-table query
+/// beside its events. The fixture's open handles answer with the kind and
+/// the detail the handle traffic spelled; a query issued after the guest's
+/// `CloseHandle` shows the handle gone; and both answers carry their
+/// format version. The bridge's socket side is the answerer on the run's
+/// own arch: the launcher's own bridge on x64, the helper runtime's for
+/// the x86 guest.
+#[test]
+fn handle_table_query_answers_over_the_dev_socket() {
+    let lane = unique_temp_dir("handle-socket-lane");
+    let socket = lane.join("dev.sock");
+    let socket_path = socket.to_str().expect("a plain socket path").to_owned();
+    let reader = std::thread::spawn({
+        let socket = socket.clone();
+        move || {
+            let mut receiver =
+                rine_channel::DevReceiver::bind(&socket).expect("a bound dev socket");
+            let mut asked_while_live = false;
+            let mut asked_at_the_close = false;
+            let mut answers: Vec<rine_channel::QueryAnswer> = Vec::new();
+            loop {
+                match receiver.recv_frame() {
+                    Ok(rine_channel::DevFrame::Event(event)) => {
+                        // Mid-run, while the fixture sleeps on its open
+                        // handles, the consumer asks the handle table; and
+                        // once more the moment the event's close lands. The
+                        // ask waits for the mutex's row, the fixture's
+                        // second creation: the bridge folds a row before it
+                        // streams, so that frame guarantees the store already
+                        // holds both handles.
+                        match &event {
+                            rine_channel::DevEvent::HandleCreated { kind, .. }
+                                if kind == "Mutex" && !asked_while_live =>
+                            {
+                                asked_while_live = true;
+                                receiver
+                                    .send_query(
+                                        1,
+                                        &rine_channel::StateQuery::HandleTable { max_rows: 8 },
+                                    )
+                                    .expect("the live query lands on the connection");
+                            }
+                            rine_channel::DevEvent::HandleClosed { .. } if !asked_at_the_close => {
+                                asked_at_the_close = true;
+                                receiver
+                                    .send_query(
+                                        2,
+                                        &rine_channel::StateQuery::HandleTable { max_rows: 8 },
+                                    )
+                                    .expect("the post-close query lands on the connection");
+                            }
+                            _ => {}
+                        }
+                        if matches!(event, rine_channel::DevEvent::ProcessExited { .. }) {
+                            break;
+                        }
+                    }
+                    Ok(rine_channel::DevFrame::Answer(answer)) => answers.push(answer),
+                    Err(e) => panic!("the dev connection lived until the run ended: {e}"),
+                }
+            }
+            answers
+        }
+    });
+    while !socket.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = run_rine_with_env(
+        &fixture("handle_query"),
+        &[],
+        &[("RINE_DEV_SOCKET", socket_path.as_str())],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the handle-query run over the socket keeps its exit code, stderr:\n{stderr}"
+    );
+    let answers = reader
+        .join()
+        .expect("the dev socket reader stayed live to the exit");
+
+    let table = |id: u64| {
+        answers
+            .iter()
+            .find_map(|answer| match answer {
+                rine_channel::QueryAnswer::Answer {
+                    id: answer_id,
+                    answer: rine_channel::StateAnswer::HandleTable(table),
+                } if *answer_id == id => Some(table.clone()),
+                _ => None,
+            })
+            .expect("the consumer's query reads its answer frame back")
+    };
+    let live = table(1);
+    let after_close = table(2);
+
+    for answer in [&live, &after_close] {
+        assert_eq!(
+            answer.format,
+            rine_channel::HandleTableAnswer::FORMAT,
+            "the socket answer names its format version"
+        );
+        assert_eq!(
+            answer.cap, 8,
+            "the answer names the row budget the query declared"
+        );
+    }
+
+    let carries = |answer: &rine_channel::HandleTableAnswer, kind: &str, detail: &str| {
+        answer
+            .rows
+            .iter()
+            .any(|row| row.kind == kind && row.detail == detail)
+    };
+    assert!(
+        carries(&live, "Event", "manual-reset"),
+        "the open event answers with the kind and detail the traffic spelled: {live:?}"
+    );
+    assert!(
+        carries(&live, "Mutex", "(unnamed)"),
+        "the open mutex answers too: {live:?}"
+    );
+    assert!(
+        !carries(&after_close, "Event", "manual-reset"),
+        "a query issued after the fixture's CloseHandle shows the handle gone: {after_close:?}"
+    );
+    assert!(
+        carries(&after_close, "Mutex", "(unnamed)"),
+        "and the still-open handle answers on: {after_close:?}"
     );
 }
 

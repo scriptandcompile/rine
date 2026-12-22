@@ -1182,3 +1182,231 @@ fn a_region_map_query_answers_the_live_region_rows_mid_run() {
         "the guest's regions join the store it mapped with"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────
+// Issue #74 (roadmap R8c): the session's state provider answers the
+// handle-table query in-process, from a driver thread, while the run is
+// in flight: open handles as live rows, and a closed handle gone the
+// moment the guest closes it.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// The child test's name for the handle-query re-exec lane.
+const HANDLE_CHILD_TEST: &str = "embedded_handle_query_child_run";
+
+/// The child side: one embedded session whose guest keeps an event and a
+/// mutex handle live across a sleep, closes the event, and whose driver
+/// thread answers handle-table queries from the session's state provider
+/// while the run is in flight. The answers the driver thread took land in
+/// the lane's JSON, where the parent reads them.
+#[test]
+fn embedded_handle_query_child_run() {
+    // The interim global-state rule, as for every in-process embed test.
+    let _lane = SESSION_PROCESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let Some(guest) = std::env::var_os("RINE_EMBED_HANDLE_GUEST") else {
+        // The harness ran this lane helper on its own: no parent asked for
+        // a child run, so there is nothing to run.
+        return;
+    };
+    let record =
+        std::env::var_os("RINE_EMBED_HANDLE_RECORD").expect("the parent names the record's place");
+    let answers_file =
+        std::env::var_os("RINE_EMBED_HANDLE_ANSWERS").expect("the parent names the answers lane");
+    let answers_file = PathBuf::from(answers_file);
+
+    // A typed config keeps the run hermetic (issue #50), and the dev sink
+    // is what arms the global dev hook: its rows — the launcher's own
+    // handle traffic, or the x86 helper's rows as the session relays them
+    // — fold into the run's state provider. The sink itself drops rows:
+    // the handle-table answers, not the event stream, pin this lane.
+    let session = std::sync::Arc::new(
+        GuestSession::new(guest)
+            .with_config(AppConfig::default())
+            .with_run_record_destination(Destination::File(PathBuf::from(record)))
+            .with_dev_event_sink(|_event: DevEvent| {}),
+    );
+
+    // The driver thread: the handle-table query is a typed method on the
+    // session, callable while the run is in flight. Poll until the
+    // fixture's two handles answer as live rows, ask once more once the
+    // event's close has dropped it, and hand every answer to the lane.
+    let driver = std::thread::spawn({
+        let session = session.clone();
+        move || {
+            let query = |session: &GuestSession, max_rows: usize| {
+                session.query_handle_table(StateQuery::HandleTable { max_rows })
+            };
+            let started = std::time::Instant::now();
+            let live = loop {
+                let live = query(&session, usize::MAX);
+                if live.rows.iter().any(|row| row.kind == "Event")
+                    && live.rows.iter().any(|row| row.kind == "Mutex")
+                {
+                    break live;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "the fixture's handles never answered as live rows"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            let after_close = loop {
+                let after = query(&session, usize::MAX);
+                if !after.rows.iter().any(|row| row.kind == "Event") {
+                    break after;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "the fold never dropped the handle the fixture closed"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            let capped = query(&session, 1);
+            let file = std::fs::File::create(&answers_file).expect("the answers lane is writable");
+            serde_json::to_writer(
+                std::io::BufWriter::new(file),
+                &serde_json::json!({ "live": live, "after_close": after_close, "capped": capped }),
+            )
+            .expect("the answers serialize");
+        }
+    });
+    drop(driver);
+
+    let error = session.run().expect_err("the run diverges into the guest");
+    panic!("the run returned before the guest's exit ended it: {error}");
+}
+
+/// One embedded handle-query session per re-exec: the child is this same
+/// test binary, asked for the handle child by name.
+fn spawn_handle_child(
+    guest: &Path,
+    record: &Path,
+    answers_file: &Path,
+    home: &Path,
+) -> std::process::Output {
+    let mut child = std::process::Command::new(
+        std::env::current_exe().expect("the test binary re-execs itself"),
+    );
+    child
+        .arg("--exact")
+        .arg(HANDLE_CHILD_TEST)
+        .arg("--nocapture")
+        .env("HOME", home)
+        .env("RINE_PLUGIN_DIR", plugin_dir_for_arch())
+        .env("RINE_EMBED_HANDLE_GUEST", guest)
+        .env("RINE_EMBED_HANDLE_RECORD", record)
+        .env("RINE_EMBED_HANDLE_ANSWERS", answers_file)
+        .env_remove("RINE_DEV_SOCKET")
+        .env_remove("RINE_RUN_RECORD")
+        .env_remove("RINE_STATE_DIR")
+        .env_remove("RINE_CANONICAL_OS_BUILD")
+        .env_remove("RINE_CANONICAL_LOCALE")
+        .env_remove("RINE_CANONICAL_CODE_PAGE");
+    // An x86 guest inside an embedded session routes to the helper
+    // runtime, whose rows the session relays into its state provider.
+    if let Some(helper) = x86_helper() {
+        child.env("RINE_RINE32_HELPER", helper);
+    }
+    child
+        .output()
+        .expect("re-exec the test binary for one handle-query session")
+}
+
+/// The parent side: an embedded session on the lane's arch, asked for the
+/// handle table by a driver thread while the run is in flight. The answer
+/// names its format version, enumerates every live handle with the kind
+/// and detail the traffic spelled, and drops a closed handle the moment
+/// the guest closes it — a query issued after the fixture's `CloseHandle`
+/// answers without the handle, while the still-open one answers on.
+#[test]
+fn a_handle_table_query_answers_the_live_handle_set_mid_run() {
+    // The lane drives both arches: the x64 launcher folds its own handle
+    // traffic into the provider store, and an x86 session relays the
+    // helper runtime's rows into the same store.
+    if fixture_arch() == "x86" && x86_helper().is_none() {
+        panic!(
+            "the x86 handle-query lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    }
+
+    let lane = unique_temp_dir("embed-handle-lane");
+    let home = lane.join("home");
+    std::fs::create_dir_all(&home).expect("a lane home");
+    let guest = fixture_path("handle_query");
+    let record = lane.join("handle-run.json");
+    let answers_file = lane.join("handle-answers.json");
+
+    let child = spawn_handle_child(&guest, &record, &answers_file, &home);
+    let stderr = String::from_utf8_lossy(&child.stderr).into_owned();
+    assert_eq!(
+        child.status.code(),
+        Some(0),
+        "the handle-query run keeps the guest's exit code, stderr:\n{stderr}"
+    );
+
+    let answers: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&answers_file)
+            .expect("the driver thread answered the handle-table query mid-run"),
+    )
+    .expect("the answers lane carries JSON");
+
+    let live = &answers["live"];
+    assert_eq!(
+        live["format"], "rine-handle-table-v1",
+        "the answer names the handle-table format version, stderr:\n{stderr}"
+    );
+
+    let rows = live["rows"].as_array().expect("the answer's rows");
+    let row_for = |want: &str| rows.iter().find(|row| row["kind"] == want);
+    let event =
+        row_for("Event").expect("the open event answers as a live row while the run is in flight");
+    assert_eq!(
+        event["detail"], "manual-reset",
+        "the row carries the detail the handle traffic spelled"
+    );
+    let mutex = row_for("Mutex").expect("the open mutex answers as a live row too");
+    assert_eq!(mutex["detail"], "(unnamed)");
+
+    // A row's fields are its typed state alone: the handle, its kind, and
+    // its detail. No field carries guest bytes.
+    let mut keys: Vec<&str> = rows[0]
+        .as_object()
+        .expect("a row object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["detail", "handle", "kind"]);
+
+    // The fold drops a handle the moment the guest closes it: the query
+    // issued after the fixture's `CloseHandle` shows the handle gone,
+    // while the handle the fixture kept open answers on.
+    let after_close = &answers["after_close"];
+    let after_rows = after_close["rows"].as_array().expect("the rows answer on");
+    assert!(
+        after_rows.iter().all(|row| row["kind"] != "Event"),
+        "the closed event handle is gone from the answer the moment its close landed"
+    );
+    assert!(
+        after_rows.iter().any(|row| row["kind"] == "Mutex"),
+        "the mutex the guest did not close answers on"
+    );
+    assert_eq!(after_close["format"], "rine-handle-table-v1");
+
+    // The cap: the row budget a query declares caps its answer's rows,
+    // and the answer names the cap beside the rows it kept.
+    let capped = &answers["capped"];
+    assert_eq!(capped["cap"], 1, "the capped query named its budget");
+    assert_eq!(
+        capped["rows"].as_array().expect("the capped rows").len(),
+        1,
+        "the answer caps at the declared budget"
+    );
+    assert_eq!(
+        capped["total_rows"], after_close["total_rows"],
+        "a capped answer still names the rows before the cap"
+    );
+}
