@@ -167,10 +167,16 @@ registries inside it.
 
 ### R8 — State snapshots + queries
 
-Generalize `rine-memory-snapshot-v1` into a query format over the dev
-socket / embedding API: handle table, virtual-region map, window/GDI
+Picked up as #71. Generalize `rine-memory-snapshot-v1` into a query format over
+the dev socket / embedding API: handle table, virtual-region map, window/GDI
 registries, TEB/PEB; session-scoped enumeration of guest threads/child
-processes (so consumers stop sniffing `/proc`).
+processes (so consumers stop sniffing `/proc`). One session-side state
+provider folds the global dev hook's rows into typed answers — the socket
+lane answers query frames on the connection the events ride, and the session
+answers in-process for drivers with no socket. First slice: the query schema
+plus the region-map answer; then handles, threads and children (the `/proc`
+sniff replacement), then TLS/TEB scalars, then window/GDI once the traffic
+reports those registries. Plugin-image registry ownership stays R10's.
 
 ### R9 — Differential conformance runner
 
