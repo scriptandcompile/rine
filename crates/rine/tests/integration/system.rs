@@ -396,6 +396,318 @@ fn handle_table_query_answers_over_the_dev_socket() {
     );
 }
 
+// The threads and children answers over the dev socket (issue #75,
+// roadmap R8d): the run's thread traffic folds into the threads table and
+// the CreateProcess handle traffic — beside the exit code `reap_child`
+// streams — into the children table.
+#[test]
+fn threads_and_children_answer_over_the_dev_socket() {
+    let lane = unique_temp_dir("state-socket-lane");
+    let socket = lane.join("dev.sock");
+    let socket_path = socket.to_str().expect("a plain socket path").to_owned();
+    // The fixture's child exe arrives through the config's injected
+    // environment: the guest env store hides the host's names unless a
+    // session injects one (issue #68).
+    let config = lane.join("state-child.toml");
+    let child_exe = fixture("exit_code");
+    std::fs::write(
+        &config,
+        format!(
+            "[environment]\nRINE_STATE_CHILD = \"{}\"\n",
+            child_exe.display()
+        ),
+    )
+    .expect("a config that injects the child path");
+    let reader = std::thread::spawn({
+        let socket = socket.clone();
+        move || {
+            let mut receiver =
+                rine_channel::DevReceiver::bind(&socket).expect("a bound dev socket");
+            let mut asked_at_create = false;
+            let mut asked_at_child_exit = false;
+            let mut asked_at_thread_exit = false;
+            let mut asked_at_close = false;
+            let mut answers: Vec<rine_channel::QueryAnswer> = Vec::new();
+            let mut events: Vec<rine_channel::DevEvent> = Vec::new();
+            // The worker thread and the child handles, as the run's own
+            // traffic named them: the answers must carry the same ids.
+            let mut worker: Option<(u32, i64)> = None;
+            let mut child_handles: Vec<i64> = Vec::new();
+            let mut closed_child_handles = 0;
+            loop {
+                match receiver.recv_frame() {
+                    Ok(rine_channel::DevFrame::Event(event)) => {
+                        match &event {
+                            rine_channel::DevEvent::ThreadCreated {
+                                handle,
+                                thread_id,
+                                entry_point,
+                            } => {
+                                // The main thread answers with the run's
+                                // no-handle spelling; only the fixture's
+                                // CreateThread lands a handle row.
+                                if *handle != -2 {
+                                    assert!(
+                                        worker.is_none(),
+                                        "the fixture creates exactly one worker thread"
+                                    );
+                                    assert_ne!(
+                                        *entry_point, 0,
+                                        "the traffic names the worker's entry point"
+                                    );
+                                    worker = Some((*thread_id, *handle));
+                                }
+                            }
+                            rine_channel::DevEvent::HandleCreated {
+                                handle,
+                                detail,
+                                kind,
+                            } if *kind == "Process" => {
+                                child_handles.push(*handle);
+                                assert!(
+                                    detail.starts_with("pid="),
+                                    "the CreateProcess detail names the child's host pid: {detail}"
+                                );
+                                if !asked_at_create {
+                                    asked_at_create = true;
+                                    receiver
+                                        .send_query(
+                                            1,
+                                            &rine_channel::StateQuery::Children { max_rows: 8 },
+                                        )
+                                        .expect("the live children query lands");
+                                    receiver
+                                        .send_query(
+                                            2,
+                                            &rine_channel::StateQuery::Threads { max_rows: 8 },
+                                        )
+                                        .expect("the live threads query lands");
+                                }
+                            }
+                            rine_channel::DevEvent::ChildExited { .. } if !asked_at_child_exit => {
+                                asked_at_child_exit = true;
+                                receiver
+                                    .send_query(
+                                        3,
+                                        &rine_channel::StateQuery::Children { max_rows: 8 },
+                                    )
+                                    .expect("the reaped children query lands");
+                            }
+                            rine_channel::DevEvent::ThreadExited { thread_id, .. }
+                                if !asked_at_thread_exit
+                                    && worker.is_some_and(|(id, _)| id == *thread_id) =>
+                            {
+                                asked_at_thread_exit = true;
+                                receiver
+                                    .send_query(
+                                        4,
+                                        &rine_channel::StateQuery::Threads { max_rows: 8 },
+                                    )
+                                    .expect("the exited threads query lands");
+                            }
+                            rine_channel::DevEvent::HandleClosed { handle }
+                                if child_handles.contains(handle) =>
+                            {
+                                closed_child_handles += 1;
+                                if closed_child_handles == child_handles.len() && !asked_at_close {
+                                    asked_at_close = true;
+                                    receiver
+                                        .send_query(
+                                            5,
+                                            &rine_channel::StateQuery::Children { max_rows: 8 },
+                                        )
+                                        .expect("the post-close children query lands");
+                                    receiver
+                                        .send_query(
+                                            6,
+                                            &rine_channel::StateQuery::Threads { max_rows: 8 },
+                                        )
+                                        .expect("the post-close threads query lands");
+                                }
+                            }
+                            _ => {}
+                        }
+                        events.push(event.clone());
+                        if matches!(event, rine_channel::DevEvent::ProcessExited { .. }) {
+                            break;
+                        }
+                    }
+                    Ok(rine_channel::DevFrame::Answer(answer)) => answers.push(answer),
+                    Err(e) => panic!("the dev connection lived until the run ended: {e}"),
+                }
+            }
+            (answers, events, worker, child_handles)
+        }
+    });
+    while !socket.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = run_rine_with_env(
+        &fixture("state_query"),
+        &["--config", config.to_str().expect("a plain config path")],
+        &[
+            ("RINE_DEV_SOCKET", socket_path.as_str()),
+            (
+                "RINE_RUN_RECORD",
+                lane.join("run-record.json")
+                    .to_str()
+                    .expect("a plain record path"),
+            ),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the state-query run over the socket keeps its exit code, stderr:\n{stderr}"
+    );
+    for line in [
+        "state_query: thread and child live",
+        "state_query: thread joined",
+        "state_query: child handles closed",
+        "state_query: done",
+    ] {
+        assert!(
+            stdout.contains(line),
+            "the state-query run printed {line} on stdout, stdout:\n{stdout}"
+        );
+    }
+    let (answers, events, worker, child_handles) = reader
+        .join()
+        .expect("the dev socket reader stayed live to the exit");
+    let (worker_tid, worker_handle) = worker.expect("the fixture's worker thread named itself");
+
+    let answer = |id: u64| {
+        answers
+            .iter()
+            .find_map(|answer| match answer {
+                rine_channel::QueryAnswer::Answer {
+                    id: answer_id,
+                    answer,
+                } if *answer_id == id => Some(answer.clone()),
+                _ => None,
+            })
+            .expect("the consumer's query reads its answer frame back")
+    };
+    let children = |id: u64| -> rine_channel::ChildrenAnswer {
+        match answer(id) {
+            rine_channel::StateAnswer::Children(children) => children,
+            other => panic!("query {id} answered a children answer: {other:?}"),
+        }
+    };
+    let threads = |id: u64| -> rine_channel::ThreadsAnswer {
+        match answer(id) {
+            rine_channel::StateAnswer::Threads(threads) => threads,
+            other => panic!("query {id} answered a threads answer: {other:?}"),
+        }
+    };
+
+    // The children answer mid-run: the child's host pid and both handles
+    // the run was handed answer as live rows.
+    let live_children = children(1);
+    assert_eq!(
+        live_children.format,
+        rine_channel::ChildrenAnswer::FORMAT,
+        "the socket answer names the children format version"
+    );
+    assert_eq!(live_children.cap, 8, "the answer names the row budget");
+    let child_pid = events
+        .iter()
+        .find_map(|event| match event {
+            rine_channel::DevEvent::ChildExited { pid, .. } => Some(*pid),
+            _ => None,
+        })
+        .expect("the run streamed a child-exited event");
+    for handle in &child_handles {
+        assert!(
+            live_children
+                .rows
+                .iter()
+                .any(|row| row.handle == *handle && row.pid == child_pid),
+            "the child handle {handle} answers mid-run with the host pid: {live_children:?}"
+        );
+    }
+
+    // The threads answer mid-run: the worker row carries the very id the
+    // run's ApiCall rows stamp beside their rows.
+    let live_threads = threads(2);
+    assert_eq!(
+        live_threads.format,
+        rine_channel::ThreadsAnswer::FORMAT,
+        "the socket answer names the threads format version"
+    );
+    assert!(
+        live_threads
+            .rows
+            .iter()
+            .any(|row| row.thread_id == worker_tid && row.handle == worker_handle),
+        "the worker thread answers with the id and handle its traffic named: {live_threads:?}"
+    );
+    let stamped: Vec<u32> = events
+        .iter()
+        .filter_map(|event| match event {
+            rine_channel::DevEvent::ApiCall { thread_id, .. } => Some(*thread_id),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        stamped.contains(&worker_tid),
+        "the run stamped an ApiCall row with the worker's id — the threads answer enumerates the same id"
+    );
+
+    // The reaped child: the exit code `reap_child` streamed lands on the
+    // child rows while the handles still answer.
+    let reaped = children(3);
+    let exit_traffic = events.iter().find_map(|event| match event {
+        rine_channel::DevEvent::ChildExited { exit_code, .. } => Some(*exit_code),
+        _ => None,
+    });
+    let child_rows: Vec<&rine_channel::ChildRow> = reaped
+        .rows
+        .iter()
+        .filter(|row| row.pid == child_pid)
+        .collect();
+    assert!(
+        !child_rows.is_empty() && child_rows.iter().all(|row| row.exit_code == exit_traffic),
+        "the reaped child's exit code lands on its rows: {reaped:?}"
+    );
+
+    // The exited thread keeps its row, exit code stamped.
+    let exited = threads(4);
+    assert!(
+        exited
+            .rows
+            .iter()
+            .any(|row| row.thread_id == worker_tid && row.exit_code == Some(43)),
+        "the worker's exit code lands on its row and the row answers on: {exited:?}"
+    );
+
+    // The closes drop the child rows, while the thread rows answer on.
+    let after_close = children(5);
+    assert!(
+        !after_close
+            .rows
+            .iter()
+            .any(|row| child_handles.contains(&row.handle)),
+        "the closed child handles drop their rows: {after_close:?}"
+    );
+    let threads_after = threads(6);
+    assert!(
+        threads_after
+            .rows
+            .iter()
+            .any(|row| row.thread_id == worker_tid && row.exit_code == Some(43)),
+        "the thread row answers after the child handles closed: {threads_after:?}"
+    );
+    for id in &stamped {
+        assert!(
+            threads_after.rows.iter().any(|row| row.thread_id == *id),
+            "every id an ApiCall row stamped names a thread the threads answer enumerates: {threads_after:?}"
+        );
+    }
+}
+
 #[test]
 fn virtual_query() {
     assert_run(

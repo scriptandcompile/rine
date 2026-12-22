@@ -1410,3 +1410,401 @@ fn a_handle_table_query_answers_the_live_handle_set_mid_run() {
         "a capped answer still names the rows before the cap"
     );
 }
+
+/// The child test's name for the threads-and-children re-exec lane.
+const STATE_CHILD_TEST: &str = "embedded_state_query_child_run";
+
+/// The child side: one embedded session whose guest makes a worker thread
+/// and a child process, and whose driver thread answers the threads and
+/// children queries from the session's state provider while the run is in
+/// flight. The answers the driver thread took — beside the `ApiCall` rows'
+/// thread ids, which the run's event sink collected — land in the lane's
+/// JSON, where the parent reads them.
+#[test]
+fn embedded_state_query_child_run() {
+    // The interim global-state rule, as for every in-process embed test.
+    let _lane = SESSION_PROCESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let Some(guest) = std::env::var_os("RINE_EMBED_STATE_GUEST") else {
+        // The harness ran this lane helper on its own: no parent asked for
+        // a child run, so there is nothing to run.
+        return;
+    };
+    let record =
+        std::env::var_os("RINE_EMBED_STATE_RECORD").expect("the parent names the record's place");
+    let answers_file =
+        std::env::var_os("RINE_EMBED_STATE_ANSWERS").expect("the parent names the answers lane");
+    let answers_file = PathBuf::from(answers_file);
+    let child_exe =
+        std::env::var_os("RINE_EMBED_STATE_CHILD").expect("the parent names the guest's child exe");
+
+    // A typed config keeps the run hermetic (issue #50), and its injected
+    // environment names the fixture's child exe: the guest env store hides
+    // host names unless a session injects them (issue #68). The dev sink
+    // arms the global dev hook and collects the thread ids the `ApiCall`
+    // rows stamp; the provider answers, not the event stream, pin the lane.
+    let config = AppConfig {
+        environment: std::collections::HashMap::from([(
+            "RINE_STATE_CHILD".to_owned(),
+            child_exe.into_string().expect("a plain child path"),
+        )]),
+        ..AppConfig::default()
+    };
+    let api_ids: std::sync::Arc<Mutex<Vec<u32>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let api_ids = api_ids.clone();
+        move |event: DevEvent| {
+            if let DevEvent::ApiCall { thread_id, .. } = event {
+                api_ids.lock().unwrap().push(thread_id);
+            }
+        }
+    };
+    let session = std::sync::Arc::new(
+        GuestSession::new(guest)
+            .with_config(config)
+            .with_run_record_destination(Destination::File(PathBuf::from(record)))
+            .with_dev_event_sink(sink),
+    );
+
+    // The driver thread: the threads and children queries are typed
+    // methods on the session, callable while the run is in flight. Poll
+    // for each state transition the fixture drives, and hand every answer
+    // — beside the run's stamped thread ids — to the lane.
+    let driver = std::thread::spawn({
+        let session = session.clone();
+        let api_ids = api_ids.clone();
+        move || {
+            let started = std::time::Instant::now();
+            let live_threads = loop {
+                let live = session.query_threads(StateQuery::Threads {
+                    max_rows: usize::MAX,
+                });
+                if live.rows.iter().any(|row| row.handle != -2) {
+                    break live;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "the run's worker thread never answered as a row"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            let live_children = loop {
+                let live = session.query_children(StateQuery::Children {
+                    max_rows: usize::MAX,
+                });
+                if !live.rows.is_empty() {
+                    break live;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "the child handles never answered as live rows"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            let child_exit = loop {
+                let reaped = session.query_children(StateQuery::Children {
+                    max_rows: usize::MAX,
+                });
+                if !reaped.rows.is_empty() && reaped.rows.iter().all(|row| row.exit_code.is_some())
+                {
+                    break reaped;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "the reaped child's exit code never landed on its rows"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            let thread_exit = loop {
+                let exited = session.query_threads(StateQuery::Threads {
+                    max_rows: usize::MAX,
+                });
+                if exited
+                    .rows
+                    .iter()
+                    .any(|row| row.handle != -2 && row.exit_code.is_some())
+                {
+                    break exited;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "the worker thread's exit code never landed on its row"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            let after_close_children = loop {
+                let after = session.query_children(StateQuery::Children {
+                    max_rows: usize::MAX,
+                });
+                if after.rows.is_empty() {
+                    break after;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "the closed child handles never dropped from the answer"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            let after_close_threads = session.query_threads(StateQuery::Threads {
+                max_rows: usize::MAX,
+            });
+            let capped = session.query_threads(StateQuery::Threads { max_rows: 1 });
+            let stamped = api_ids.lock().unwrap().clone();
+            let file = std::fs::File::create(&answers_file).expect("the answers lane is writable");
+            serde_json::to_writer(
+                std::io::BufWriter::new(file),
+                &serde_json::json!({
+                    "live_threads": live_threads,
+                    "live_children": live_children,
+                    "child_exit": child_exit,
+                    "thread_exit": thread_exit,
+                    "after_close_children": after_close_children,
+                    "after_close_threads": after_close_threads,
+                    "capped": capped,
+                    "api_ids": stamped,
+                }),
+            )
+            .expect("the answers serialize");
+        }
+    });
+    drop(driver);
+
+    let error = session.run().expect_err("the run diverges into the guest");
+    panic!("the run returned before the guest's exit ended it: {error}");
+}
+
+/// The state lane's child: this same test binary, asked for the state
+/// child by name.
+fn spawn_state_child(
+    guest: &Path,
+    child_exe: &Path,
+    record: &Path,
+    answers_file: &Path,
+    home: &Path,
+) -> std::process::Output {
+    let mut child = std::process::Command::new(
+        std::env::current_exe().expect("the test binary re-execs itself"),
+    );
+    child
+        .arg("--exact")
+        .arg(STATE_CHILD_TEST)
+        .arg("--nocapture")
+        .env("HOME", home)
+        .env("RINE_PLUGIN_DIR", plugin_dir_for_arch())
+        .env("RINE_EMBED_STATE_GUEST", guest)
+        .env("RINE_EMBED_STATE_RECORD", record)
+        .env("RINE_EMBED_STATE_ANSWERS", answers_file)
+        .env("RINE_EMBED_STATE_CHILD", child_exe)
+        .env_remove("RINE_DEV_SOCKET")
+        .env_remove("RINE_RUN_RECORD")
+        .env_remove("RINE_STATE_DIR")
+        .env_remove("RINE_CANONICAL_OS_BUILD")
+        .env_remove("RINE_CANONICAL_LOCALE")
+        .env_remove("RINE_CANONICAL_CODE_PAGE");
+    // An x86 guest inside an embedded session routes to the helper
+    // runtime, whose rows the session relays into its state provider.
+    if let Some(helper) = x86_helper() {
+        child.env("RINE_RINE32_HELPER", helper);
+    }
+    child
+        .output()
+        .expect("re-exec the test binary for one state-query session")
+}
+
+/// The parent side: an embedded session on the lane's arch, asked for the
+/// threads and the children by a driver thread while the run is in
+/// flight. The threads answer enumerates the worker beside the ids the
+/// run's `ApiCall` rows stamp; the children answer enumerates the child's
+/// host pid and both handles mid-run, stamps the exit code once the child
+/// has one, and drops the rows the moment the guest closes the handles —
+/// while the thread rows answer on.
+#[test]
+fn threads_and_children_answer_the_run_state_mid_run() {
+    // The lane drives both arches: the x64 launcher folds its own thread
+    // and CreateProcess traffic into the provider store, and an x86
+    // session relays the helper runtime's rows into the same store.
+    if fixture_arch() == "x86" && x86_helper().is_none() {
+        panic!(
+            "the x86 state-query lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    }
+
+    let lane = unique_temp_dir("embed-state-lane");
+    let home = lane.join("home");
+    std::fs::create_dir_all(&home).expect("a lane home");
+    let guest = fixture_path("state_query");
+    let child_exe = fixture_path("exit_code");
+    let record = lane.join("state-run.json");
+    let answers_file = lane.join("state-answers.json");
+
+    let child = spawn_state_child(&guest, &child_exe, &record, &answers_file, &home);
+    let stderr = String::from_utf8_lossy(&child.stderr).into_owned();
+    let stdout = String::from_utf8_lossy(&child.stdout).into_owned();
+    assert_eq!(
+        child.status.code(),
+        Some(0),
+        "the state-query run keeps the guest's exit code, stderr:\n{stderr}"
+    );
+    for line in [
+        "state_query: thread and child live",
+        "state_query: thread joined",
+        "state_query: child handles closed",
+        "state_query: done",
+    ] {
+        assert!(
+            stdout.contains(line),
+            "the state-query run printed {line} on stdout, stdout:\n{stdout}"
+        );
+    }
+
+    let answers: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&answers_file)
+            .expect("the driver thread answered the threads and children queries mid-run"),
+    )
+    .expect("the answers lane carries JSON");
+
+    // The threads answer mid-run: the worker row, with the id the run's
+    // ApiCall rows stamp beside their rows.
+    let live_threads = &answers["live_threads"];
+    assert_eq!(
+        live_threads["format"], "rine-threads-v1",
+        "the answer names the threads format version, stderr:\n{stderr}"
+    );
+    let rows = live_threads["rows"].as_array().expect("the answer's rows");
+    let worker = rows
+        .iter()
+        .find(|row| row["handle"] != serde_json::json!(-2))
+        .expect("the worker thread answers with its handle while the run is in flight");
+    assert_ne!(
+        worker["entry_point"], 0,
+        "the thread traffic named the worker's entry point"
+    );
+    let mut keys: Vec<&str> = rows[0]
+        .as_object()
+        .expect("a row object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["entry_point", "exit_code", "handle", "thread_id"]);
+    let ids: Vec<u64> = rows
+        .iter()
+        .map(|row| row["thread_id"].as_u64().expect("a numeric thread id"))
+        .collect();
+    let worker_id = worker["thread_id"].as_u64().expect("a numeric id");
+    assert_ne!(
+        worker_id, ids[0],
+        "the worker answers beside the run's main threads"
+    );
+
+    // The children answer mid-run: the host pid the handle traffic
+    // spelled, and the two handles the run was handed.
+    let live_children = &answers["live_children"];
+    assert_eq!(
+        live_children["format"], "rine-children-v1",
+        "the answer names the children format version"
+    );
+    let crows = live_children["rows"].as_array().expect("the rows");
+    assert_eq!(crows.len(), 2, "both child handles answer as live rows");
+    let pid = crows[0]["pid"]
+        .as_u64()
+        .expect("the host pid the detail spelled");
+    assert_ne!(pid, 0, "the child row names a real host pid");
+    assert!(
+        crows.iter().all(|row| row["pid"] == serde_json::json!(pid)),
+        "both child rows name the same host pid"
+    );
+    let mut ckeys: Vec<&str> = crows[0]
+        .as_object()
+        .expect("a row object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    ckeys.sort();
+    assert_eq!(ckeys, ["exit_code", "handle", "pid"]);
+
+    // The reaped child: the exit code `reap_child` streamed lands on the
+    // child rows while the handles still answer. Inside an embedded
+    // session the kernel32 image spawns children through `current_exe`,
+    // the test binary, so the exit code is the spawn's whatever it exits
+    // with — the stamping is what's pinned here; the fixture child's own
+    // exit code 42 is pinned in the dev-socket lane, where the child is
+    // spawned under the rine binary itself.
+    let child_exit = &answers["child_exit"];
+    let child_exit_rows = child_exit["rows"].as_array().expect("the reaped rows");
+    assert!(
+        !child_exit_rows.is_empty(),
+        "the reaped answer carried the child's live rows"
+    );
+    assert!(
+        child_exit_rows
+            .iter()
+            .all(|row| row["exit_code"] != serde_json::Value::Null),
+        "the reaped child's exit code landed on its rows: {child_exit_rows:?}"
+    );
+
+    // The exited worker keeps its row, exit code stamped.
+    assert!(
+        answers["thread_exit"]["rows"]
+            .as_array()
+            .expect("the exited rows")
+            .iter()
+            .any(|row| row["handle"] != serde_json::json!(-2)
+                && row["exit_code"].as_u64() == Some(43)),
+        "the worker's exit code landed on its row and the row answers on"
+    );
+
+    // The closes drop the child rows, while the thread rows answer on.
+    let after_close = &answers["after_close_children"];
+    assert!(
+        after_close["rows"]
+            .as_array()
+            .expect("the post-close rows")
+            .is_empty(),
+        "the closed child handles dropped their rows"
+    );
+    assert!(
+        answers["after_close_threads"]["rows"]
+            .as_array()
+            .expect("the post-close thread rows")
+            .iter()
+            .any(|row| row["thread_id"] == serde_json::json!(worker_id)
+                && row["exit_code"].as_u64() == Some(43)),
+        "the worker's row keeps answering after the child handles closed"
+    );
+
+    // The cap: the row budget a query declares caps its answer's rows,
+    // and the answer names the cap beside the rows it kept.
+    let capped = &answers["capped"];
+    assert_eq!(capped["cap"], 1, "the capped query named its budget");
+    assert_eq!(
+        capped["rows"].as_array().expect("the capped rows").len(),
+        1,
+        "the answer caps at the declared budget"
+    );
+    assert!(
+        capped["total_rows"].as_u64().expect("the total") > 1,
+        "a capped answer still names every row before the cap"
+    );
+
+    // The join the issue names: the threads answer enumerates the very
+    // ids the run's ApiCall rows stamped — and the worker's Sleep on its
+    // own id.
+    let stamped: Vec<u64> = answers["api_ids"]
+        .as_array()
+        .expect("the run stamped ApiCall rows")
+        .iter()
+        .map(|id| id.as_u64().expect("a numeric thread id"))
+        .collect();
+    assert!(
+        stamped.contains(&worker_id),
+        "an ApiCall row stamped the worker's id beside the threads answer's row for it"
+    );
+    assert!(
+        stamped.iter().all(|id| ids.contains(id)),
+        "every stamped ApiCall id names a thread the answer enumerated"
+    );
+}

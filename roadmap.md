@@ -39,7 +39,7 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
-| R8 | **State snapshots + queries** — handles, regions and registries become answers on the dev socket | `rine-runtime-core`, `rine-types`, `rine-channel` | R4 | define the query schema; region-map dump first |
+| R8 | **State snapshots + queries** — handles, regions and registries become answers on the dev socket | `rine-runtime-core`, `rine-types`, `rine-channel` | R4 | answer TLS/TEB scalars, then window/GDI registries once the traffic reports them |
 | R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | license check + port of `kernel32` thread tests |
 | R10 | **Per-session context** — the global registries move behind a session struct | `rine-types`, `rine-common-*`, `rine-runtime-core` | R7, R8 | inventory of the singletons with owners (audit-only PR) |
 
@@ -177,6 +177,10 @@ answers in-process for drivers with no socket. First slice: the query schema
 plus the region-map answer; then handles, threads and children (the `/proc`
 sniff replacement), then TLS/TEB scalars, then window/GDI once the traffic
 reports those registries. Plugin-image registry ownership stays R10's.
+
+Landed so far: the region-map answer (#72, #73 — R8a, R8b), the handle-table
+answer (#74 — R8c) and the threads and children answers (#75 — R8d), each on
+both consumer lanes for both guest arches.
 
 ### R9 — Differential conformance runner
 
