@@ -206,7 +206,7 @@ pub fn stage_mapped_image(loaded: LoadedRun) {
 /// launcher routes once, at the stage: a guest that rewrites the variable
 /// afterwards cannot move a record already staged.
 pub fn route_destination(app_state_dir: &Path) -> Destination {
-    explicit_destination_value(&std::env::var_os(DESTINATION_ENV).unwrap_or_default())
+    destination_from_value(&std::env::var_os(DESTINATION_ENV).unwrap_or_default())
         .unwrap_or_else(|| Destination::File(app_state_dir.join(RECORD_FILE_NAME)))
 }
 
@@ -216,7 +216,7 @@ pub fn route_destination(app_state_dir: &Path) -> Destination {
 /// a file, a directory, or `-` for standard output. `None` is the refusal
 /// the run fails on, with the text from [`no_destination_diagnostic`].
 pub fn require_explicit_destination() -> Option<Destination> {
-    explicit_destination_value(&std::env::var_os(DESTINATION_ENV).unwrap_or_default())
+    destination_from_value(&std::env::var_os(DESTINATION_ENV).unwrap_or_default())
 }
 
 /// The one refusal text both launchers print when a run whose config
@@ -229,10 +229,14 @@ pub fn no_destination_diagnostic() -> String {
     )
 }
 
-/// The routing rules on one value, so a unit test can name each destination
-/// without a process to set the environment for. The empty value names
-/// nothing; every other value names a destination outright.
-fn explicit_destination_value(value: &std::ffi::OsStr) -> Option<Destination> {
+/// Routes one value of the destination spelling — a value of
+/// [`DESTINATION_ENV`], or the run input the CLI folds into one — to a
+/// destination, applying the schema's rules: `-` names standard output, an
+/// existing directory or a value with a trailing separator names a directory
+/// that takes [`RECORD_FILE_NAME`], and any other value names the file it
+/// paths to. An empty value, or no value at all, names nothing: `None` says
+/// the caller routes by its own fallback.
+pub fn destination_from_value(value: &std::ffi::OsStr) -> Option<Destination> {
     if value.is_empty() {
         return None;
     }
@@ -449,30 +453,30 @@ mod tests {
         // No variable (or an empty one): the value names no destination, so
         // a plain run keeps the record beside its app state, and a hermetic
         // run refuses it (issue #50).
-        assert_eq!(explicit_destination_value(std::ffi::OsStr::new("")), None);
+        assert_eq!(destination_from_value(std::ffi::OsStr::new("")), None);
         // `-` names standard output.
         assert_eq!(
-            explicit_destination_value(std::ffi::OsStr::new("-")),
+            destination_from_value(std::ffi::OsStr::new("-")),
             Some(Destination::Stdout)
         );
         // A directory takes the record inside it, under the fixed name: an
         // existing one by what it is …
         assert_eq!(
-            explicit_destination_value(std::ffi::OsStr::new("/tmp")),
+            destination_from_value(std::ffi::OsStr::new("/tmp")),
             Some(Destination::File(
                 PathBuf::from("/tmp").join(RECORD_FILE_NAME)
             ))
         );
         // … and a trailing separator names one before it exists on disk.
         assert_eq!(
-            explicit_destination_value(std::ffi::OsStr::new("/tmp/lane/")),
+            destination_from_value(std::ffi::OsStr::new("/tmp/lane/")),
             Some(Destination::File(
                 PathBuf::from("/tmp/lane").join(RECORD_FILE_NAME)
             ))
         );
         // Any other value is a file path of its own.
         assert_eq!(
-            explicit_destination_value(std::ffi::OsStr::new("/tmp/capture.json")),
+            destination_from_value(std::ffi::OsStr::new("/tmp/capture.json")),
             Some(Destination::File(PathBuf::from("/tmp/capture.json")))
         );
     }

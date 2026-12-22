@@ -70,7 +70,7 @@ repeated here.
 | handle | An opaque id from an allocator, never a host pointer. Each handle space documents its base and its owner. |
 | handle space | One allocator's range of handles: kernel objects, HWNDs, GDI objects, device contexts. |
 | registry | A table mapping handles to records. Process-wide today; per-session per roadmap R10. |
-| session | The planned per-run bundle of registries (roadmap R10). Not implemented; the Device Context module takes received state as its first step. |
+| session | `GuestSession`: the one typed entry point a driver calls to run a guest, holding the run inputs (roadmap R7b). The planned per-run bundle of registries (roadmap R10) still waits inside it: one session per process, and a process that ran a guest rejects a second run attempt by name. The Device Context module takes received state as its first step. |
 | state tree | The whole state directory and everything under it: per-app state directories, the per-app and per-version registry JSON, the filesystem drive root, and each run's default record destination. |
 | state root | The directory that roots the state tree: `~/.rine` by default, or the scratch root when one names it. |
 | scratch root | The directory `RINE_STATE_DIR` names in place of `~/.rine`, holding the whole state tree. Unset, resolution is today's `~/.rine` byte for byte. |

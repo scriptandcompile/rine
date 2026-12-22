@@ -6,10 +6,14 @@
 //! the build identity. `main` is the first consumer: it parses the CLI and
 //! opts into logging, then hands the run to [`commands::run_command`] so the
 //! process-seam integration suite exercises the embedded engine unchanged.
+//!
+//! Issue #66 (roadmap R7b) adds the session: [`session::GuestSession`] is
+//! the one typed entry point a driver calls, holding the run inputs the CLI
+//! spells as flags and env. The binary's run command builds one.
 
-// The binary's first consumer sees the `cli` surface and the `commands` run
-// path; the rest stay crate-internal, exactly as they were while `main`
-// declared them.
+// The binary's first consumer sees the `cli` surface, the `commands` run
+// path, and the typed `session`; the rest stay crate-internal, exactly as
+// they were while `main` declared them.
 mod build_identity;
 pub mod cli;
 pub mod commands;
@@ -17,6 +21,7 @@ mod compat;
 mod config;
 mod integration;
 mod pe;
+pub mod session;
 mod subsys;
 
 /// Accessor for the one device-context state (issue #2).
