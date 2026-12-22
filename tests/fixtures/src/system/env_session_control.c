@@ -1,9 +1,9 @@
-// Issue #68 (roadmap R7d): the session's guest-environment control answers
+// Issue #68 (roadmap R7d): the session's environment control answers
 // the kernel32 environment implementations. The lane pins what the guest
 // reads, never what the launcher keeps: an entry the session injected and a
-// host variable the session allowlisted both answer the GetEnvironmentVariable
-// lane and ride the cached GetEnvironmentStringsW block, an allowlisted-out
-// host variable hides from both, and the store's seeded Windows variables
+// host variable the session names both answer the GetEnvironmentVariable
+// lane and ride the cached GetEnvironmentStringsW block; a host variable the
+// session leaves out hides from both; the store's seeded Windows variables
 // still answer. Values print through kernel32 WriteFile, never CRT stdio (the
 // lesson from issue #52's fixtures), so the wide-sourced values stay plain.
 #include <windows.h>
@@ -145,8 +145,9 @@ int main(void) {
     write_all(value);
     write_all("\n");
 
-    // The cached block carries the injected entry and the allowlisted host
-    // variable, and hides the allowlisted-out one from the guest's view.
+    // The cached block carries the injected entry and the host variable the
+    // session names, and hides the host variable the session leaves out from
+    // the guest's view.
     write_all("block_injected: ");
     write_count(block_count(L"RINE_GUEST_INJECTED"));
     write_all("\n");
