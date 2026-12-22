@@ -20,7 +20,13 @@
 //! on the event-sink seam with `with_dev_event_sink`, and the session
 //! installs the global dev hooks to reach it, so an embedded consumer sees
 //! what the dashboard sees — with no dev socket in the picture, and beside
-//! the socket whenever the environment spells one.
+//! the socket whenever the environment spells one. Issue #69 (roadmap R7e)
+//! completes the x86 leg: an embedded x86 session keeps its dispatch to the
+//! helper runtime. Beside the callback the session owns a private dev
+//! socket, hands it to the helper as the rine-dev dashboard socket is
+//! handed today, and forwards the helper's rows into the callback. The
+//! guest's exit code and the helper's run record land at the session's
+//! seams as always.
 //!
 //! Running the session diverges into the guest: entry-onward, the guest's
 //! own exit ends the process with the guest's exit code through the exit
@@ -208,7 +214,12 @@ impl GuestSession {
     /// dlopen'd DLL plugin reach it too. No dev socket is asked for. A
     /// `RINE_DEV_SOCKET` in the environment adds its dashboard sink
     /// beside this one, so a driver registering both gets each event on
-    /// both. Requires the `dev` feature.
+    /// both. An embedded x86 session keeps its dispatch to the helper
+    /// runtime. Beside the callback it owns a private dev socket, hands
+    /// that socket to the helper as the rine-dev dashboard socket is
+    /// handed today, and forwards the helper's rows — `ConfigLoaded`,
+    /// `ImportsResolved`, `ApiCall` — into `sink` (issue #69, roadmap
+    /// R7e). Requires the `dev` feature.
     #[cfg(feature = "dev")]
     pub fn with_dev_event_sink(
         mut self,
@@ -719,6 +730,65 @@ impl GuestSession {
         };
         let helper = helper_path.display().to_string();
 
+        // Issue #69 (roadmap R7e): an embedded session that registered a
+        // dev-event callback owns a private dev socket, hands it to the
+        // helper as the rine-dev dashboard socket is handed today, and
+        // forwards the helper's rows through the run's own fan-out — the
+        // driver's callback, plus the dashboard socket whenever the
+        // environment spells one, each event landing on every sink.
+        // The CLI `--dev` lane keeps its own stream: with no callback
+        // the session registers no socket and the helper reuses the
+        // environment's dashboard socket, as always.
+        #[cfg(feature = "dev")]
+        let dev_relay = match (self.dev_sink.is_some(), dev_bridge.cloned()) {
+            (true, Some(bridge)) => {
+                let socket_path = std::env::temp_dir().join(format!(
+                    "rine-session-{}-{}-dev.sock",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|elapsed| elapsed.as_nanos())
+                        .unwrap_or_default(),
+                ));
+                // `DevReceiver::bind` blocks in its accept, so the receiver
+                // lives on its thread beside the child: it forwards every row
+                // the helper streams until the connection closes, then ends.
+                // The channel answers the dispatch side, which would join a
+                // relay parked in its accept beside a socket the helper never
+                // connects to.
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let relay_path = socket_path.clone();
+                let relay = std::thread::spawn(move || {
+                    // A bind failure keeps the run, as always telemetry never
+                    // sinks a run: the helper's sender retries its connect
+                    // beside the socket, gives up, and the run streams no
+                    // events beyond the launcher's in-process ones.
+                    if let Ok(mut receiver) = rine_channel::DevReceiver::bind(&relay_path) {
+                        while let Ok(event) = receiver.recv() {
+                            bridge.send(&event);
+                        }
+                    }
+                    let _ = done_tx.send(());
+                });
+                // The helper's sender retries beside its connect, but the
+                // listener should answer before the child starts.
+                for _ in 0..250 {
+                    if socket_path.exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Some((socket_path, relay, done_rx))
+            }
+            _ => None,
+        };
+        #[cfg(not(feature = "dev"))]
+        let dev_relay: Option<(
+            std::path::PathBuf,
+            std::thread::JoinHandle<()>,
+            std::sync::mpsc::Receiver<()>,
+        )> = None;
+
         // The helper's `exe_args` is a trailing catch-all, so its own options
         // must precede the guest path (issue #49). The whole config arrives,
         // and with it the run's hang budget (issue #53): the helper arms the
@@ -738,6 +808,7 @@ impl GuestSession {
             &self.guest_args,
             helper_config.as_deref(),
             self.run_record_env_value(),
+            dev_relay.as_ref().map(|(path, _, _)| path.as_path()),
             window_host
                 .as_ref()
                 .map(|session| (WINDOW_HOST_SOCKET_ENV, session.socket_path())),
@@ -747,6 +818,12 @@ impl GuestSession {
                 if let Some(session) = window_host {
                     session.wait();
                 }
+                // No child will connect to the session's socket: unlink
+                // it, and let the parked relay end with the process —
+                // nothing else joins it, and the run is failing anyway.
+                if let Some((socket_path, _relay, _done_rx)) = dev_relay {
+                    let _ = std::fs::remove_file(socket_path);
+                }
                 return Err(SessionError::Dispatch(DispatchError::Spawn {
                     helper: helper.clone(),
                     source,
@@ -754,13 +831,17 @@ impl GuestSession {
             }
         };
 
+        // Without a relay, the x86 helper reuses the same dashboard
+        // socket. Release the parent connection immediately so rine-dev
+        // can accept the follow-up stream and surface ConfigLoaded/
+        // ImportsResolved before the PE starts running. With a relay
+        // the parent connection instead stays open: the relay ships the
+        // helper's rows through it, one fan-out feeding every sink.
         #[cfg(feature = "dev")]
-        if let Some(bridge) = dev_bridge {
-            // The x86 helper reuses the same dashboard socket. Release the
-            // parent connection immediately so rine-dev can accept the
-            // follow-up stream and surface ConfigLoaded/ImportsResolved
-            // before the PE starts running.
-            bridge.shutdown();
+        if dev_relay.is_none() {
+            if let Some(bridge) = dev_bridge {
+                bridge.shutdown();
+            }
         }
 
         let status = child.wait().map_err(|source| {
@@ -772,6 +853,27 @@ impl GuestSession {
 
         if let Some(session) = window_host {
             session.wait();
+        }
+
+        // The helper closed its dev socket when it exited, so the relay
+        // has already forwarded every row the helper streamed: the
+        // embedded driver's callback sees them before this session ends
+        // the process (issue #69, roadmap R7e). The wait is bounded: a
+        // relay parked beside a connection the helper never made ends
+        // with the process, never hiding the guest's exit code.
+        if let Some((socket_path, relay, done_rx)) = dev_relay {
+            if done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
+                let _ = relay.join();
+            } else {
+                let _ = std::fs::remove_file(socket_path);
+            }
+            // The relay's rows reached the dashboard socket beside the
+            // callback, so the parent connection can close now: that is
+            // also how the dashboard sees the run's stream end.
+            #[cfg(feature = "dev")]
+            if let Some(bridge) = dev_bridge {
+                bridge.shutdown();
+            }
         }
 
         if status.success() {
@@ -1277,6 +1379,7 @@ fn spawn_rine32(
     exe_args: &[String],
     config_file: Option<&std::path::Path>,
     run_record_destination: Option<std::ffi::OsString>,
+    session_dev_socket: Option<&std::path::Path>,
     window_host_socket: Option<(&str, &std::path::Path)>,
 ) -> Result<std::process::Child, std::io::Error> {
     let mut command = std::process::Command::new(helper_path);
@@ -1289,7 +1392,14 @@ fn spawn_rine32(
         command.arg(format!("--config={}", path.display()));
     }
     command.arg(exe_path).args(exe_args);
-    if let Some(socket_path) = std::env::var_os("RINE_DEV_SOCKET") {
+    // The helper's dev socket: the session's own private socket when it
+    // owns one (issue #69, roadmap R7e), and otherwise the dashboard
+    // socket the environment spells — the CLI `--dev` lane, unchanged.
+    let dev_socket = match session_dev_socket {
+        Some(socket_path) => Some(socket_path.to_path_buf()),
+        None => std::env::var_os("RINE_DEV_SOCKET").map(PathBuf::from),
+    };
+    if let Some(socket_path) = dev_socket {
         command.env("RINE_DEV_SOCKET", socket_path);
     }
     // The helper runtime writes the record of an x86 run under the same
@@ -1313,7 +1423,13 @@ mod tests {
         let exe = std::path::Path::new("/tmp/fake-x86.exe");
         let args: Vec<String> = vec!["arg1".to_string()];
 
-        let result = spawn_rine32(helper, exe, &args, None, None, None);
+        let result = spawn_rine32(
+            helper, exe, &args,
+            /* config file: */ None,
+            /* run record destination: */ None,
+            /* session's own dev socket: */ None,
+            /* window host socket: */ None,
+        );
         assert!(result.is_err(), "missing helper should fail to spawn");
     }
 

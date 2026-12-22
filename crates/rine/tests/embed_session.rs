@@ -76,19 +76,6 @@ fn fixture_path(name: &str) -> PathBuf {
     path
 }
 
-/// The v2 override provider `.so` this lane's typed config registers: its
-/// entries ride the recording wrapper across the hook lane (issue #63).
-fn override_provider_library() -> PathBuf {
-    let path = workspace_root().join("target/debug/libfixture_override_provider.so");
-    assert!(
-        path.exists(),
-        "fixture override provider library not found: {}\nRun \
-         `scripts/build-integration-prereqs.sh` to build fixtures.",
-        path.display()
-    );
-    path
-}
-
 /// The plugin .so directory the re-exec'd child's run reads: the launcher
 /// finds its built-in plugin `.so` files from the executable's directory
 /// first, which holds none for a test binary re-exec'd from the deps tree,
@@ -102,6 +89,20 @@ fn plugin_dir_for_arch() -> PathBuf {
     } else {
         workspace_root().join("target/debug")
     }
+}
+
+/// The fixture override provider `.so` for the lane's arch: an x86 session
+/// hands it to the i686 helper runtime, which dlopens it beside its own
+/// plugin copies, and the x64 session registers the host build.
+fn override_provider_library() -> PathBuf {
+    let path = plugin_dir_for_arch().join("libfixture_override_provider.so");
+    assert!(
+        path.exists(),
+        "fixture override provider library not found: {}\nRun \
+         `scripts/build-integration-prereqs.sh` to build fixtures.",
+        path.display()
+    );
+    path
 }
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -322,8 +323,9 @@ fn spawn_embed_child(
         // The launcher finds its built-in plugin `.so` files from the
         // executable's directory first, which holds none for a test binary
         // re-exec'd from the deps tree: point the plugin-dir knob at the
-        // workspace's debug directory instead.
-        .env("RINE_PLUGIN_DIR", workspace_root().join("target/debug"))
+        // architecture's build directory instead. An x86 session's helper
+        // runtime reads its providers from the i686 directory.
+        .env("RINE_PLUGIN_DIR", plugin_dir_for_arch())
         .env("RINE_EMBED_CHILD_GUEST", guest)
         .env("RINE_EMBED_CHILD_PROVIDER", provider)
         .env("RINE_EMBED_CHILD_RECORD", record)
@@ -334,6 +336,12 @@ fn spawn_embed_child(
         .env_remove("RINE_CANONICAL_OS_BUILD")
         .env_remove("RINE_CANONICAL_LOCALE")
         .env_remove("RINE_CANONICAL_CODE_PAGE");
+    // An x86 embedded session dispatches the guest to the helper runtime,
+    // and the test binary's directory holds no `rine32` beside it: name the
+    // helper the way the integration harness names it.
+    if let Some(helper) = x86_helper() {
+        child.env("RINE_RINE32_HELPER", helper);
+    }
     if let Some(socket) = dev_socket {
         child.env("RINE_DEV_SOCKET", socket);
     }
@@ -573,6 +581,209 @@ fn an_embedded_x64_session_streams_its_dev_events_to_a_callback_and_lands_its_re
         api_call_tags(&callback_events, "kernel32.dll", "GetVersion").as_slice(),
         ["override", "override"],
         "the callback received the same override-lane ApiCall rows the socket kept"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Issue #69 (roadmap R7e): the embedded x86 session keeps the helper
+// runtime, owns a private dev socket beside the callback, and forwards the
+// helper's follow-up stream into it.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// The parent side: re-exec this test binary once per embedded x86 session,
+/// then assert the child ends with the guest's own exit code, the helper
+/// wrote its run record to the session's destination, and the callback
+/// received the synthetic `PeLoaded` row the launcher streams beside it
+/// plus the helper's follow-up stream — `ConfigLoaded`, `ImportsResolved`
+/// and the `ApiCall` rows — off the session's private dev socket.
+#[test]
+fn an_embedded_x86_session_keeps_the_helper_runtime_and_bridges_its_events() {
+    // The x64 lane above pins the launcher's own loader stream; this one
+    // routes the guest to the helper runtime.
+    if fixture_arch() != "x86" {
+        return;
+    }
+    if x86_helper().is_none() {
+        panic!(
+            "the x86 embedded-session lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    }
+
+    let lane = unique_temp_dir("embed-x86-lane");
+    let home = lane.join("home");
+    std::fs::create_dir_all(&home).expect("a lane home");
+    let guest = fixture_path("override_provider");
+    let provider = override_provider_library();
+
+    // The plain callback lane, an x86 guest: no `RINE_DEV_SOCKET` in the
+    // child's environment, so the session owns the helper's socket.
+    let record = lane.join("run.json");
+    let events_file = lane.join("events.jsonl");
+    let child = spawn_embed_child(&guest, &provider, &record, &events_file, &home, None);
+    let stderr = String::from_utf8_lossy(&child.stderr).into_owned();
+    assert_eq!(
+        child.status.code(),
+        Some(0),
+        "the dispatch through the helper keeps the guest's exit code, stderr:\n{stderr}"
+    );
+
+    let events = read_events(&events_file);
+    assert!(
+        !events.is_empty(),
+        "the callback received the run's dev events, stderr:\n{stderr}"
+    );
+
+    // The synthetic lifecycle row the launcher streams into the callback
+    // before dispatching, naming the guest the helper will run.
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            DevEvent::PeLoaded { exe_path, architecture, .. }
+                if exe_path == &guest.to_string_lossy().into_owned()
+                    && architecture.contains("rine32 dispatch")
+        )),
+        "the callback received the synthetic PeLoaded row, stderr:\n{stderr}"
+    );
+
+    // The helper's follow-up stream rode the session's private dev socket
+    // into the callback: the rows its own loader run streams.
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, DevEvent::ConfigLoaded { .. })),
+        "the callback received the helper's ConfigLoaded row, stderr:\n{stderr}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, DevEvent::ImportsResolved { .. })),
+        "the callback received the helper's ImportsResolved row, stderr:\n{stderr}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            DevEvent::ApiCall { dll, name, .. }
+                if dll == "kernel32.dll" && name == "GetVersion"
+        )),
+        "the callback received the helper's ApiCall rows, stderr:\n{stderr}"
+    );
+
+    // The run record: the helper runtime wrote it where the session's
+    // destination pointed, naming the guest the session ran and the
+    // machine the helper executed.
+    let landed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record).expect("the record landed"))
+            .expect("the record is JSON");
+    assert_eq!(
+        landed["schema"], SCHEMA_TAG,
+        "the record carries its schema tag"
+    );
+    assert_eq!(
+        landed["guest"]["path"],
+        guest.to_string_lossy().as_ref(),
+        "the record names the guest the session ran"
+    );
+    assert_eq!(
+        landed["guest"]["machine"], "i386",
+        "the helper stamped the record of the run it served"
+    );
+
+    // A second embedded x86 session, this guest leaving by its own exit
+    // code: the session ends the process with the code the guest left,
+    // and the helper still writes its record to the session's place.
+    let exit_guest = fixture_path("exit_code");
+    let exit_record = lane.join("exit-run.json");
+    let exit_events_file = lane.join("exit-events.jsonl");
+    let exit_child = spawn_embed_child(
+        &exit_guest,
+        &provider,
+        &exit_record,
+        &exit_events_file,
+        &home,
+        None,
+    );
+    let exit_stderr = String::from_utf8_lossy(&exit_child.stderr).into_owned();
+    assert_eq!(
+        exit_child.status.code(),
+        Some(42),
+        "the embedded x86 run ends with the guest's own exit code, stderr:\n{exit_stderr}"
+    );
+    let exit_landed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&exit_record).expect("the record landed"))
+            .expect("the record is JSON");
+    assert_eq!(
+        exit_landed["guest"]["path"],
+        exit_guest.to_string_lossy().as_ref(),
+        "the helper wrote the second run's record to the session's destination"
+    );
+    let exit_events = read_events(&exit_events_file);
+    assert!(
+        exit_events
+            .iter()
+            .any(|event| matches!(event, DevEvent::ImportsResolved { .. })),
+        "the second run's callback received the helper's stream too, stderr:\n{exit_stderr}"
+    );
+
+    // Both sinks at once: the dashboard socket beside the callback. The
+    // session still hands its private socket to the helper, and one
+    // fan-out feeds each event the helper streams to both sinks — the
+    // dashboard never sees a follow-up connection, only the rows the
+    // session relays on its own parent connection.
+    let socket = lane.join("dev.sock");
+    let receiver = std::thread::spawn({
+        let socket = socket.clone();
+        move || {
+            let receiver = rine_channel::DevReceiver::bind(&socket).expect("a bound dev socket");
+            receiver
+                .into_stream()
+                .filter_map(|event| event.ok())
+                .collect::<Vec<_>>()
+        }
+    });
+    for _ in 0..250 {
+        if socket.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        socket.exists(),
+        "the lane's receiver thread bound its dev socket before the child ran"
+    );
+    let both_record = lane.join("both-run.json");
+    let both_events_file = lane.join("both-events.jsonl");
+    let both = spawn_embed_child(
+        &guest,
+        &provider,
+        &both_record,
+        &both_events_file,
+        &home,
+        Some(&socket),
+    );
+    let both_stderr = String::from_utf8_lossy(&both.stderr).into_owned();
+    assert_eq!(
+        both.status.code(),
+        Some(0),
+        "the both-sinks x86 run's exit code is the guest's, stderr:\n{both_stderr}"
+    );
+    let socket_events = receiver
+        .join()
+        .expect("the receiver thread's socket events");
+    let helper_rows_arrived = |events: &[DevEvent]| {
+        events.iter().any(|event| matches!(event, DevEvent::ConfigLoaded { .. }))
+            && events
+                .iter()
+                .any(|event| matches!(event, DevEvent::ImportsResolved { .. }))
+    };
+    assert!(
+        helper_rows_arrived(&socket_events),
+        "the dashboard socket received the rows relayed from the helper, stderr:\n{both_stderr}"
+    );
+    let callback_events = read_events(&both_events_file);
+    assert!(
+        helper_rows_arrived(&callback_events),
+        "the callback kept its stream with the socket beside it, stderr:\n{both_stderr}"
     );
 }
 
