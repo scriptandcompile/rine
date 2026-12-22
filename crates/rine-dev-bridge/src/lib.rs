@@ -14,6 +14,20 @@ use tracing::{info, warn};
 
 pub trait DevEventSink: Send + Sync {
     fn send_event(&self, event: DevEvent);
+
+    /// The run finished streaming: a sink still holding transport state
+    /// the run has not flushed — the socket sender, for one — flushes it
+    /// and closes the seam. The default stands: an in-process sink has
+    /// nothing to close.
+    fn shutdown(&self) {}
+}
+
+/// A bare callback is a sink: the shape a session driver hands its
+/// `with_dev_event_sink` (issue #67).
+impl<F: Fn(DevEvent) + Send + Sync> DevEventSink for F {
+    fn send_event(&self, event: DevEvent) {
+        (self)(event)
+    }
 }
 
 pub trait DevBridgeObserver: Send + Sync + 'static {
@@ -36,14 +50,59 @@ pub struct NoopObserver;
 
 impl DevBridgeObserver for NoopObserver {}
 
+/// The socket's sender, spelled as an event sink: the transport behind the
+/// CLI's `--dev` dashboard lane.
+struct SocketSender {
+    sender: Arc<Mutex<DevSender>>,
+}
+
+impl DevEventSink for SocketSender {
+    fn send_event(&self, event: DevEvent) {
+        if let Ok(mut sender) = self.sender.lock() {
+            let _ = sender.send(&event);
+        }
+    }
+
+    fn shutdown(&self) {
+        if let Ok(mut sender) = self.sender.lock() {
+            sender.shutdown();
+        }
+    }
+}
+
+/// One event, every registered sink (issue #67): a session that
+/// registers both the dashboard socket and an in-process callback gets
+/// each row on both, and one global hook feeds this fan-out.
+struct FanOut {
+    sinks: Vec<Arc<dyn DevEventSink>>,
+}
+
+impl DevEventSink for FanOut {
+    fn send_event(&self, event: DevEvent) {
+        for sink in &self.sinks {
+            sink.send_event(event.clone());
+        }
+    }
+
+    fn shutdown(&self) {
+        for sink in &self.sinks {
+            sink.shutdown();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DevBridge {
-    sender: Arc<Mutex<DevSender>>,
+    sink: Arc<dyn DevEventSink>,
 }
 
 impl DevEventSink for DevBridge {
     fn send_event(&self, event: DevEvent) {
-        let _ = self.send(&event);
+        self.sink.send_event(event);
+    }
+
+    fn shutdown(&self) {
+        self.sink.shutdown();
     }
 }
 
@@ -56,24 +115,61 @@ impl DevBridge {
     where
         O: DevBridgeObserver,
     {
-        let socket_path = std::env::var("RINE_DEV_SOCKET").ok()?;
-        match Self::connect(std::path::Path::new(&socket_path)) {
-            Ok(bridge) => {
-                info!(runtime = runtime_name, "connected to rine-dev dashboard");
-                bridge.install_global_hook(observer);
-                Some(bridge)
-            }
-            Err(e) => {
-                warn!(runtime = runtime_name, "failed to connect to rine-dev: {e}");
-                None
-            }
+        Self::init_from_env_with_observer_and_sink(runtime_name, observer, None)
+    }
+
+    /// Build the run's dev channel from both sink seams (issue #67,
+    /// roadmap R7c): the `RINE_DEV_SOCKET` spelling the CLI `--dev` bridge
+    /// still uses, and the in-process sink a session driver registered.
+    /// A channel exists when either names one, and this installs one
+    /// global hook over the fan-out, so `dev_notify!` traffic — thread
+    /// lifecycle, the recording wrapper's ApiCall rows, fault records —
+    /// reaches every sink beside the structured events the channel itself
+    /// sends. A driver registering both gets each event on both.
+    pub fn init_from_env_with_observer_and_sink<O>(
+        runtime_name: &str,
+        observer: O,
+        in_process_sink: Option<Arc<dyn DevEventSink>>,
+    ) -> Option<Self>
+    where
+        O: DevBridgeObserver,
+    {
+        let socket: Option<Arc<dyn DevEventSink>> = match std::env::var("RINE_DEV_SOCKET") {
+            Ok(socket_path) => match Self::connect(std::path::Path::new(&socket_path)) {
+                Ok(bridge) => {
+                    info!(runtime = runtime_name, "connected to rine-dev dashboard");
+                    Some(bridge.sink)
+                }
+                Err(e) => {
+                    warn!(runtime = runtime_name, "failed to connect to rine-dev: {e}");
+                    None
+                }
+            },
+            Err(_) => None,
+        };
+
+        let mut sinks: Vec<Arc<dyn DevEventSink>> = Vec::new();
+        sinks.extend(socket);
+        sinks.extend(in_process_sink);
+        if sinks.is_empty() {
+            return None;
         }
+        let sink: Arc<dyn DevEventSink> = if sinks.len() == 1 {
+            sinks.remove(0)
+        } else {
+            Arc::new(FanOut { sinks })
+        };
+        let bridge = Self { sink };
+        bridge.install_global_hook(observer);
+        Some(bridge)
     }
 
     pub fn connect(socket_path: &Path) -> io::Result<Self> {
         let sender = DevSender::connect(socket_path)?;
         Ok(Self {
-            sender: Arc::new(Mutex::new(sender)),
+            sink: Arc::new(SocketSender {
+                sender: Arc::new(Mutex::new(sender)),
+            }),
         })
     }
 
@@ -93,18 +189,15 @@ impl DevBridge {
         }
     }
 
-    pub fn send(&self, event: &DevEvent) -> io::Result<()> {
-        if let Ok(mut sender) = self.sender.lock() {
-            sender.send(event)
-        } else {
-            Err(io::Error::other("failed to lock dev sender"))
-        }
+    /// Forward one event to every registered sink at once. A sink that
+    /// cannot receive it drops its copy: the dev channel never fails a run
+    /// over telemetry.
+    pub fn send(&self, event: &DevEvent) {
+        self.sink.send_event(event.clone());
     }
 
     pub fn shutdown(&self) {
-        if let Ok(mut sender) = self.sender.lock() {
-            sender.shutdown();
-        }
+        self.sink.shutdown();
     }
 }
 

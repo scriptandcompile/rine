@@ -16,6 +16,12 @@
 //! (issue #49), its registry store lives in memory, and the app state
 //! directory sees no writes (issue #50).
 //!
+//! Issue #67 (roadmap R7c) adds the dev sink: a driver registers a callback
+//! on the event-sink seam with `with_dev_event_sink`, and the session
+//! installs the global dev hooks to reach it, so an embedded consumer sees
+//! what the dashboard sees — with no dev socket in the picture, and beside
+//! the socket whenever the environment spells one.
+//!
 //! Running the session diverges into the guest: entry-onward, the guest's
 //! own exit ends the process with the guest's exit code through the exit
 //! seam. Config, architecture-probe, PE-parse and import-resolution failures
@@ -28,6 +34,8 @@ use std::path::PathBuf;
 
 #[cfg(feature = "dev")]
 use std::io::Write;
+#[cfg(feature = "dev")]
+use std::sync::Arc;
 use std::sync::Mutex;
 
 #[cfg(feature = "dev")]
@@ -50,7 +58,7 @@ macro_rules! dev_emit {
     ($bridge:expr, $event:expr) => {
         #[cfg(feature = "dev")]
         if let Some(bridge) = $bridge.as_ref() {
-            let _ = bridge.send(&$event);
+            bridge.send(&$event);
         }
     };
 }
@@ -75,13 +83,33 @@ pub enum ConfigInput {
 /// One guest run, assembled from run inputs. This is the GLOSSARY's session
 /// object: one session per process until roadmap R10 moves the registries
 /// inside it.
-#[derive(Debug)]
 pub struct GuestSession {
     guest_path: PathBuf,
     guest_args: Vec<String>,
     config: Option<ConfigInput>,
     injected_env: Vec<(String, String)>,
     record_destination: Option<Destination>,
+    /// The in-process dev sink the driver registered (issue #67, roadmap
+    /// R7c). Debug names only whether a sink is registered, not which
+    /// one: what a sink does with the events is the driver's business,
+    /// not the run's.
+    #[cfg(feature = "dev")]
+    dev_sink: Option<Arc<dyn rine_dev_bridge::DevEventSink>>,
+}
+
+impl std::fmt::Debug for GuestSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut fields = f.debug_struct("GuestSession");
+        fields
+            .field("guest_path", &self.guest_path)
+            .field("guest_args", &self.guest_args)
+            .field("config", &self.config)
+            .field("injected_env", &self.injected_env)
+            .field("record_destination", &self.record_destination);
+        #[cfg(feature = "dev")]
+        fields.field("dev_sink", &self.dev_sink.is_some());
+        fields.finish()
+    }
 }
 
 impl GuestSession {
@@ -93,6 +121,8 @@ impl GuestSession {
             config: None,
             injected_env: Vec::new(),
             record_destination: None,
+            #[cfg(feature = "dev")]
+            dev_sink: None,
         }
     }
 
@@ -135,6 +165,24 @@ impl GuestSession {
         self
     }
 
+    /// Give the run the GLOSSARY's event-sink callback (issue #67,
+    /// roadmap R7c): every dev event the run streams — the dashboard's
+    /// rows, the recording wrapper's `ApiCall` rows, fault records, the
+    /// thread lifecycle — arrives at `sink`, and the session installs the
+    /// global dev hook so the run's `dev_notify!` traffic and every
+    /// dlopen'd DLL plugin reach it too. No dev socket is asked for. A
+    /// `RINE_DEV_SOCKET` in the environment adds its dashboard sink
+    /// beside this one, so a driver registering both gets each event on
+    /// both. Requires the `dev` feature.
+    #[cfg(feature = "dev")]
+    pub fn with_dev_event_sink(
+        mut self,
+        sink: impl rine_dev_bridge::DevEventSink + 'static,
+    ) -> Self {
+        self.dev_sink = Some(Arc::new(sink));
+        self
+    }
+
     /// The run's inputs, for a driver that reads them back.
     pub fn guest_path(&self) -> &std::path::Path {
         &self.guest_path
@@ -173,11 +221,21 @@ impl GuestSession {
         }
 
         // ── Dev channel setup ──────────────────────────────────────────
+        // The channel takes both sink seams (issue #67): the socket the
+        // CLI --dev bridge still spells as RINE_DEV_SOCKET, and the
+        // in-process sink the driver registered on the session. Neither,
+        // either, or both: with only the callback sink no socket is
+        // opened, and the global dev hook the channel installs streams
+        // the run's dev_notify! traffic — ApiCall rows, fault records,
+        // thread lifecycle — into the callback as well.
         #[cfg(not(feature = "dev"))]
         let _dev_channel: Option<()> = None;
         #[cfg(feature = "dev")]
-        let _dev_channel =
-            rine_dev_bridge::DevBridge::init_from_env_with_observer("rine", SnapshotObserver);
+        let _dev_channel = rine_dev_bridge::DevBridge::init_from_env_with_observer_and_sink(
+            "rine",
+            SnapshotObserver,
+            self.dev_sink.clone(),
+        );
 
         // Hand every DLL plugin the launcher's exit-code stage, so a plugin's
         // own `TerminateProcess` leaves the run through the staged run record
@@ -529,7 +587,7 @@ impl GuestSession {
         #[cfg(feature = "dev")]
         if let Some(bridge) = _dev_channel.as_ref() {
             emit_memory_snapshot_ready(bridge);
-            let _ = bridge.send(&rine_channel::DevEvent::ProcessExited { exit_code });
+            bridge.send(&rine_channel::DevEvent::ProcessExited { exit_code });
             bridge.shutdown();
         }
 

@@ -218,7 +218,7 @@ const USER_DESC_USEABLE: u32 = 1 << 6;
 macro_rules! dev_emit {
     ($bridge:expr, $event:expr) => {
         if let Some(bridge) = $bridge.as_ref() {
-            let _ = bridge.send(&$event);
+            bridge.send(&$event);
         }
     };
 }
