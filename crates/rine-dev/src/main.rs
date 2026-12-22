@@ -696,5 +696,9 @@ fn apply_event(snap: &mut StateSnapshot, event: &DevEvent) {
             // order the fault stage streamed them.
             snap.fault_records.push(record.clone());
         }
+        DevEvent::ChildExited { .. } => {
+            // The state provider stamps its child rows from this traffic;
+            // the dashboard itself shows no child pane yet.
+        }
     }
 }

@@ -2,9 +2,12 @@
 //! dev bridge so every runtime that owns a dev socket — the launcher and
 //! the x86 helper runtime alike — answers query frames from its own rows
 //! (issue #73, roadmap R8b). A run's dev alloc/free traffic folds into
-//! the region table and its handle-created/closed traffic into the
-//! handle table, and typed state queries answer from those tables (issue
-//! #74, roadmap R8c). The exit-time memory snapshot writes from the
+//! the region table, its handle-created/closed traffic into the handle
+//! table, its thread-created/thread-exited traffic into the threads
+//! table, and its `CreateProcess` handle traffic — beside the child
+//! exit code `reap_child` streams — into the children table; typed state
+//! queries answer from those tables (issue #74, roadmap R8c; issue #75,
+//! roadmap R8d). The exit-time memory snapshot writes from the
 //! region table, and the region-map and handle-table queries answer live
 //! rows. The store is reachable from any thread while the run is in
 //! flight. It stays process-wide until roadmap R10 moves the registries
@@ -14,7 +17,10 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{LazyLock, Mutex};
 
-use rine_channel::{DevEvent, HandleRow, HandleTableAnswer, RegionMapAnswer, RegionRow};
+use rine_channel::{
+    ChildRow, ChildrenAnswer, DevEvent, HandleRow, HandleTableAnswer, RegionMapAnswer, RegionRow,
+    ThreadRow, ThreadsAnswer,
+};
 
 use crate::{DevBridgeObserver, DevEventSink};
 
@@ -92,6 +98,16 @@ pub fn fold_relayed_event(event: &DevEvent) {
             detail,
         } => track_handle(*handle, kind, detail, false),
         DevEvent::HandleClosed { handle } => close_handle(*handle, false),
+        DevEvent::ThreadCreated {
+            handle,
+            thread_id,
+            entry_point,
+        } => track_thread(*handle, *thread_id, *entry_point, false),
+        DevEvent::ThreadExited {
+            thread_id,
+            exit_code,
+        } => note_thread_exit(*thread_id, *exit_code, false),
+        DevEvent::ChildExited { pid, exit_code } => note_child_exit(*pid, *exit_code, false),
         _ => {}
     }
 }
@@ -132,7 +148,10 @@ static HANDLE_TABLE: LazyLock<Mutex<HashMap<(bool, i64), TrackedHandle>>> =
 
 /// Fold one handle-created into its lane's half of the table: the kind
 /// names the handle space the object came from, and the detail is the
-/// free text that traffic spelled beside it.
+/// free text that traffic spelled beside it. A `CreateProcess` child names
+/// its host pid in the detail's `pid=` contract — and every other handle
+/// leaves the detail's rest as free text — so the fold also lands a child
+/// row when a `Process` handle spells one (issue #75, roadmap R8d).
 fn track_handle(handle: i64, kind: &str, detail: &str, host_local: bool) {
     HANDLE_TABLE.lock().unwrap().insert(
         (host_local, handle),
@@ -142,11 +161,33 @@ fn track_handle(handle: i64, kind: &str, detail: &str, host_local: bool) {
             detail: detail.to_owned(),
         },
     );
+    if kind == "Process"
+        && let Some(pid) = child_pid_from_detail(detail)
+    {
+        CHILD_TABLE.lock().unwrap().insert(
+            (host_local, handle),
+            ChildRow {
+                pid,
+                handle,
+                exit_code: None,
+            },
+        );
+    }
 }
 
-/// Drop one handle from its lane's half of the table as its close arrives.
+/// Drop one handle from its lane's half of the table as its close arrives;
+/// the close drops the child row it keyed, too, once the run closes the
+/// child handle it was handed.
 fn close_handle(handle: i64, host_local: bool) {
     HANDLE_TABLE.lock().unwrap().remove(&(host_local, handle));
+    CHILD_TABLE.lock().unwrap().remove(&(host_local, handle));
+}
+
+/// The host pid a `CreateProcess` handle-created detail spells, or `None`
+/// when the free text names no pid contract.
+fn child_pid_from_detail(detail: &str) -> Option<u32> {
+    let pid = detail.strip_prefix("pid=")?.split(',').next()?;
+    pid.parse().ok()
 }
 
 /// Answer the handle-table query: every live handle, ordered by handle
@@ -164,6 +205,90 @@ pub fn handle_table_answer(max_rows: usize) -> HandleTableAnswer {
         })
         .collect();
     HandleTableAnswer::capped(rows, max_rows)
+}
+
+/// The threads table, keyed by (host-local, thread id), holding the run's
+/// thread rows as the run's thread-created/thread-exited traffic records
+/// them (issue #75, roadmap R8d). The ids are the OS numbers the thread
+/// answers `GetCurrentThreadId` with and the `ApiCall` rows stamp beside
+/// their rows. A thread never closes its own row: the exit code lands on
+/// the row the moment the thread-exited traffic names it, and the row
+/// answers on.
+static THREAD_TABLE: LazyLock<Mutex<HashMap<(bool, u32), ThreadRow>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Fold one thread-created into its lane's half of the table. The main
+/// thread arrives with the `CreateThread` seam's no handle (-2): the row
+/// still enumerates, naming no handle a consumer could ask the handle
+/// table about.
+fn track_thread(handle: i64, thread_id: u32, entry_point: u64, host_local: bool) {
+    THREAD_TABLE.lock().unwrap().insert(
+        (host_local, thread_id),
+        ThreadRow {
+            thread_id,
+            handle,
+            entry_point,
+            exit_code: None,
+        },
+    );
+}
+
+/// Stamp the exit code the thread-exited traffic names onto its lane's
+/// row. Traffic naming a thread the run never created stamps no row: the
+/// thread-created row is what joins threads answers to `ApiCall` rows.
+fn note_thread_exit(thread_id: u32, exit_code: u32, host_local: bool) {
+    if let Some(row) = THREAD_TABLE
+        .lock()
+        .unwrap()
+        .get_mut(&(host_local, thread_id))
+    {
+        row.exit_code = Some(exit_code);
+    }
+}
+
+/// Answer the threads query: every thread the run made, its exit code
+/// once it has one, ordered by thread id and capped at the query's
+/// declared row budget, with the cap named beside them (issue #75,
+/// roadmap R8d).
+pub fn threads_answer(max_rows: usize) -> ThreadsAnswer {
+    let rows = THREAD_TABLE.lock().unwrap().values().cloned().collect();
+    ThreadsAnswer::capped(rows, max_rows)
+}
+
+/// The children table, keyed by (host-local, handle), holding the run's
+/// child rows as the run's `CreateProcess` handle-created traffic records
+/// them (issue #75, roadmap R8d): the host pid the handle detail spelled,
+/// and the exit code once `reap_child` streamed one. `CreateProcess` hands
+/// out two process-shaped handles per child, and a handle value is a small
+/// number both lanes and processes reuse. So the fold keeps the lanes
+/// separate (issue #74, roadmap R8c), and closes drop one child handle
+/// without hiding a sibling.
+static CHILD_TABLE: LazyLock<Mutex<HashMap<(bool, i64), ChildRow>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Stamp the exit code the child-exited traffic names onto its lane's
+/// rows: `reap_child` names one pid, and both child handles answer with
+/// it. A host pid a lane recycles while an older child's handles still
+/// answer would stamp both children's rows: the contract names the pid,
+/// not the handle, and a lane reaps only its own children.
+fn note_child_exit(pid: u32, exit_code: u32, host_local: bool) {
+    for (_, child) in CHILD_TABLE
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .filter(|((lane, _), row)| *lane == host_local && row.pid == pid)
+    {
+        child.exit_code = Some(exit_code);
+    }
+}
+
+/// Answer the children query: every live child handle the run was handed,
+/// its exit code once the child has one, ordered by handle value and
+/// capped at the query's declared row budget, with the cap named beside
+/// them (issue #75, roadmap R8d).
+pub fn children_answer(max_rows: usize) -> ChildrenAnswer {
+    let rows = CHILD_TABLE.lock().unwrap().values().cloned().collect();
+    ChildrenAnswer::capped(rows, max_rows)
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -295,6 +420,24 @@ impl DevBridgeObserver for SnapshotObserver {
         close_handle(handle, true);
     }
 
+    fn on_thread_created(
+        &self,
+        _sink: &dyn DevEventSink,
+        handle: i64,
+        thread_id: u32,
+        entry_point: u64,
+    ) {
+        track_thread(handle, thread_id, entry_point, true);
+    }
+
+    fn on_thread_exited(&self, _sink: &dyn DevEventSink, thread_id: u32, exit_code: u32) {
+        note_thread_exit(thread_id, exit_code, true);
+    }
+
+    fn on_child_exited(&self, _sink: &dyn DevEventSink, pid: u32, exit_code: u32) {
+        note_child_exit(pid, exit_code, true);
+    }
+
     fn on_memory_allocated(&self, _sink: &dyn DevEventSink, address: u64, size: u64, source: &str) {
         track_alloc(address, size, source);
     }
@@ -400,6 +543,138 @@ mod tests {
         assert!(
             !live.rows.iter().any(|row| row.handle == 0x7400_0003),
             "the relayed close drops only the relayed row"
+        );
+    }
+
+    #[test]
+    fn the_threads_fold_keeps_rows_and_stamps_exit_codes_as_threads_exit() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_thread_created(&sink, 0x7400_0010, 1234, 0x1400);
+        let live = threads_answer(usize::MAX);
+        assert!(
+            live.rows.iter().any(|row| row.thread_id == 1234
+                && row.handle == 0x7400_0010
+                && row.entry_point == 0x1400
+                && row.exit_code.is_none()),
+            "a live thread answers with its id, handle and entry point"
+        );
+
+        SnapshotObserver.on_thread_exited(&sink, 1234, 7);
+        let live = threads_answer(usize::MAX);
+        assert!(
+            live.rows
+                .iter()
+                .any(|row| row.thread_id == 1234 && row.exit_code == Some(7)),
+            "the fold stamps the exit code the moment the thread exits"
+        );
+    }
+
+    #[test]
+    fn thread_exit_traffic_for_an_unknown_thread_answers_no_row() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        let before = threads_answer(usize::MAX);
+        SnapshotObserver.on_thread_exited(&sink, 9_999, 0);
+        let after = threads_answer(usize::MAX);
+        assert_eq!(
+            after.total_rows, before.total_rows,
+            "a thread nobody created answers as no row"
+        );
+    }
+
+    #[test]
+    fn create_process_handle_traffic_folds_children_and_their_exit_codes_land() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_handle_created(
+            &sink,
+            0x7400_0020,
+            "Process",
+            "pid=1234, exe=guest.exe",
+        );
+        SnapshotObserver.on_handle_created(
+            &sink,
+            0x7400_0021,
+            "Process",
+            "pid=1234, primary thread handle",
+        );
+        let live = children_answer(usize::MAX);
+        assert_eq!(
+            live.rows
+                .iter()
+                .filter(|row| row.pid == 1234 && row.exit_code.is_none())
+                .count(),
+            2,
+            "both handles the child was handed answer with the pid the detail spelled"
+        );
+
+        SnapshotObserver.on_child_exited(&sink, 1234, 42);
+        let live = children_answer(usize::MAX);
+        assert!(
+            live.rows
+                .iter()
+                .filter(|row| row.pid == 1234)
+                .all(|row| row.exit_code == Some(42)),
+            "the reaped child's exit code lands on every child handle's row"
+        );
+
+        SnapshotObserver.on_handle_closed(&sink, 0x7400_0020);
+        let live = children_answer(usize::MAX);
+        assert!(
+            live.rows
+                .iter()
+                .any(|row| row.handle == 0x7400_0021 && row.exit_code == Some(42)),
+            "closing one child handle drops only that handle's row"
+        );
+        assert!(
+            !live.rows.iter().any(|row| row.handle == 0x7400_0020),
+            "and the closed child handle is gone"
+        );
+    }
+
+    #[test]
+    fn a_child_handle_without_a_pid_contract_answers_no_child() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_handle_created(&sink, 0x7400_0022, "Process", "current process");
+        SnapshotObserver.on_handle_created(&sink, 0x7400_0023, "Thread", "tid=7");
+        let live = children_answer(usize::MAX);
+        assert!(
+            !live
+                .rows
+                .iter()
+                .any(|row| row.handle == 0x7400_0022 || row.handle == 0x7400_0023),
+            "handle traffic that names no pid contract folds no child row"
+        );
+    }
+
+    #[test]
+    fn a_relayed_child_exit_stamps_only_the_relayed_lane_of_a_shared_pid() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_handle_created(&sink, 0x7400_0024, "Process", "pid=4321, exe=g.exe");
+        fold_relayed_event(&DevEvent::HandleCreated {
+            handle: 0x7400_0024,
+            kind: "Process".to_owned(),
+            detail: "pid=4321, exe=g.exe".to_owned(),
+        });
+        fold_relayed_event(&DevEvent::ChildExited {
+            pid: 4321,
+            exit_code: 42,
+        });
+
+        let live = children_answer(usize::MAX);
+        let rows: Vec<&rine_channel::ChildRow> = live
+            .rows
+            .iter()
+            .filter(|row| row.handle == 0x7400_0024)
+            .collect();
+        assert_eq!(rows.len(), 2, "both lanes answer the shared handle value");
+        assert!(
+            rows.iter().any(|row| row.exit_code == Some(42))
+                && rows.iter().any(|row| row.exit_code.is_none()),
+            "the relayed exit stamps the relayed lane beside the host's own child"
         );
     }
 }

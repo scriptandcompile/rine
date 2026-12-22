@@ -137,7 +137,10 @@ fn answer_query(bytes: &[u8], handler: &QueryHandler) -> Option<QueryAnswer> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{HandleRow, HandleTableAnswer, QueryFrame, RegionMapAnswer, RegionRow};
+    use crate::{
+        ChildRow, ChildrenAnswer, HandleRow, HandleTableAnswer, QueryFrame, RegionMapAnswer,
+        RegionRow, ThreadRow, ThreadsAnswer,
+    };
 
     fn region_map_handler(query: StateQuery) -> Result<StateAnswer, String> {
         match query {
@@ -161,6 +164,23 @@ mod tests {
                     max_rows,
                 )))
             }
+            StateQuery::Threads { max_rows } => Ok(StateAnswer::Threads(ThreadsAnswer::capped(
+                vec![ThreadRow {
+                    thread_id: 4321,
+                    handle: 0x7400_0001,
+                    entry_point: 0x1400,
+                    exit_code: Some(7),
+                }],
+                max_rows,
+            ))),
+            StateQuery::Children { max_rows } => Ok(StateAnswer::Children(ChildrenAnswer::capped(
+                vec![ChildRow {
+                    pid: 4242,
+                    handle: 0x100,
+                    exit_code: Some(42),
+                }],
+                max_rows,
+            ))),
         }
     }
 
@@ -211,6 +231,72 @@ mod tests {
                 assert_eq!(
                     table.rows[0].kind, "Event",
                     "the row carries the kind the traffic spelled"
+                );
+            }
+            other => panic!("the query answers: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_threads_query_frame_gets_its_typed_answer_back() {
+        let frame = serde_json::to_vec(&QueryFrame {
+            id: 12,
+            query: StateQuery::Threads { max_rows: 4 },
+        })
+        .expect("the frame serializes");
+        let answer =
+            answer_query(&frame, &handler()).expect("the threads answer lands beside the events");
+        match answer {
+            QueryAnswer::Answer {
+                id: 12,
+                answer: StateAnswer::Threads(ref threads),
+            } => {
+                assert_eq!(
+                    threads.cap, 4,
+                    "the answer obeys the budget the query declared"
+                );
+                assert_eq!(threads.rows.len(), 1);
+                assert_eq!(
+                    threads.rows[0].thread_id, 4321,
+                    "the row carries the id the thread traffic named"
+                );
+                assert_eq!(
+                    threads.rows[0].exit_code,
+                    Some(7),
+                    "and the exit code once the thread has one"
+                );
+            }
+            other => panic!("the query answers: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_children_query_frame_gets_its_typed_answer_back() {
+        let frame = serde_json::to_vec(&QueryFrame {
+            id: 13,
+            query: StateQuery::Children { max_rows: 4 },
+        })
+        .expect("the frame serializes");
+        let answer =
+            answer_query(&frame, &handler()).expect("the children answer lands beside the events");
+        match answer {
+            QueryAnswer::Answer {
+                id: 13,
+                answer: StateAnswer::Children(ref children),
+            } => {
+                assert_eq!(
+                    children.cap, 4,
+                    "the answer obeys the budget the query declared"
+                );
+                assert_eq!(children.rows.len(), 1);
+                assert_eq!(
+                    children.rows[0].pid, 4242,
+                    "the row carries the host pid the handle traffic spelled"
+                );
+                assert_eq!(
+                    children.rows[0].exit_code,
+                    Some(42),
+                    "and the exit code once the child has one"
                 );
             }
             other => panic!("the query answers: {other:?}"),

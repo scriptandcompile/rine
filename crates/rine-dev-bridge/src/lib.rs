@@ -8,8 +8,8 @@
 mod provider;
 
 pub use provider::{
-    SnapshotObserver, emit_snapshot_at_exit, fold_relayed_event, handle_table_answer,
-    region_map_answer, track_alloc,
+    SnapshotObserver, children_answer, emit_snapshot_at_exit, fold_relayed_event,
+    handle_table_answer, region_map_answer, threads_answer, track_alloc,
 };
 
 use std::io;
@@ -62,6 +62,27 @@ pub trait DevBridgeObserver: Send + Sync + 'static {
     /// The run closed a handle it had inserted (issue #74, roadmap R8c).
     fn on_handle_closed(&self, _sink: &dyn DevEventSink, _handle: i64) {}
 
+    /// The run created a thread (issue #75, roadmap R8d): the id is the OS
+    /// number the thread answers `GetCurrentThreadId` with and the
+    /// `ApiCall` rows stamp beside their rows.
+    fn on_thread_created(
+        &self,
+        _sink: &dyn DevEventSink,
+        _handle: i64,
+        _thread_id: u32,
+        _entry_point: u64,
+    ) {
+    }
+
+    /// A thread of the run exited, naming its exit code beside the id the
+    /// thread-created traffic named (issue #75, roadmap R8d).
+    fn on_thread_exited(&self, _sink: &dyn DevEventSink, _thread_id: u32, _exit_code: u32) {}
+
+    /// A child process the run `CreateProcess`ed exited (issue #75,
+    /// roadmap R8d): the kernel32 image's `reap_child` names the child's
+    /// host pid beside its exit code.
+    fn on_child_exited(&self, _sink: &dyn DevEventSink, _pid: u32, _exit_code: u32) {}
+
     fn on_memory_allocated(
         &self,
         _sink: &dyn DevEventSink,
@@ -102,11 +123,11 @@ impl DevEventSink for SocketSender {
 }
 
 /// Answer one inbound query frame from the provider store beside the
-/// channel (issue #73, roadmap R8b): the region map and the handle table
-/// answer with the live rows this runtime owns, in the very structs the
-/// embedding lane returns. A query this runtime does not know names here
-/// its reason, and the reader writes that refusal back instead of
-/// dropping it.
+/// channel (issue #73, roadmap R8b): the region map, the handle table,
+/// the threads and the children answer with the live rows this runtime
+/// owns, in the very structs the embedding lane returns. A query this
+/// runtime does not know names here its reason, and the reader writes
+/// that refusal back instead of dropping it.
 fn answer_state_query(query: StateQuery) -> Result<StateAnswer, String> {
     match query {
         StateQuery::RegionMap { max_rows } => {
@@ -115,6 +136,8 @@ fn answer_state_query(query: StateQuery) -> Result<StateAnswer, String> {
         StateQuery::HandleTable { max_rows } => {
             Ok(StateAnswer::HandleTable(handle_table_answer(max_rows)))
         }
+        StateQuery::Threads { max_rows } => Ok(StateAnswer::Threads(threads_answer(max_rows))),
+        StateQuery::Children { max_rows } => Ok(StateAnswer::Children(children_answer(max_rows))),
     }
 }
 
@@ -296,6 +319,8 @@ impl DevHook for ChannelDevHook {
     }
 
     fn on_thread_created(&self, handle: i64, thread_id: u32, entry_point: u64) {
+        self.observer
+            .on_thread_created(&self.bridge, handle, thread_id, entry_point);
         self.bridge.send_event(DevEvent::ThreadCreated {
             handle,
             thread_id,
@@ -304,10 +329,18 @@ impl DevHook for ChannelDevHook {
     }
 
     fn on_thread_exited(&self, thread_id: u32, exit_code: u32) {
+        self.observer
+            .on_thread_exited(&self.bridge, thread_id, exit_code);
         self.bridge.send_event(DevEvent::ThreadExited {
             thread_id,
             exit_code,
         });
+    }
+
+    fn on_child_exited(&self, pid: u32, exit_code: u32) {
+        self.observer.on_child_exited(&self.bridge, pid, exit_code);
+        self.bridge
+            .send_event(DevEvent::ChildExited { pid, exit_code });
     }
 
     fn on_tls_allocated(&self, index: u32) {
@@ -391,6 +424,11 @@ impl DevHook for ChannelDevHook {
 
     fn on_process_exiting(&self, exit_code: i32) {
         let tid = calling_thread_id();
+        // The exit seam names the main thread's exit code even for a run
+        // that never ran a recording `ExitProcess` wrapper: the threads
+        // answer stamps the row the same way `on_thread_exited` would.
+        self.observer
+            .on_thread_exited(&self.bridge, tid, exit_code as u32);
         self.bridge.send_event(DevEvent::ThreadExited {
             thread_id: tid,
             exit_code: exit_code as u32,

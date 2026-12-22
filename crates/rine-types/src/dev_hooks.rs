@@ -69,6 +69,13 @@ pub trait DevHook: Send + Sync {
     fn on_thread_created(&self, handle: i64, thread_id: u32, entry_point: u64);
     /// A thread exited.
     fn on_thread_exited(&self, thread_id: u32, exit_code: u32);
+    /// A child process the run `CreateProcess`ed exited: the kernel32
+    /// image's `reap_child` names the child's host pid beside its exit
+    /// code, so the state provider can stamp the exit code onto the child
+    /// row it folded from the `CreateProcess` handle traffic (issue #75,
+    /// roadmap R8d).
+    /// The default no-op keeps a hook that does not watch child processes.
+    fn on_child_exited(&self, _pid: u32, _exit_code: u32) {}
     /// A TLS slot was allocated.
     fn on_tls_allocated(&self, index: u32);
     /// A TLS slot was freed.

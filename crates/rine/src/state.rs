@@ -5,6 +5,6 @@
 //! keeps the names the session code reaches for.
 
 pub(crate) use rine_dev_bridge::{
-    SnapshotObserver, emit_snapshot_at_exit, fold_relayed_event, handle_table_answer,
-    region_map_answer, track_alloc,
+    SnapshotObserver, children_answer, emit_snapshot_at_exit, fold_relayed_event,
+    handle_table_answer, region_map_answer, threads_answer, track_alloc,
 };

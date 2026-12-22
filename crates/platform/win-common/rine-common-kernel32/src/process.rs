@@ -322,6 +322,7 @@ pub fn reap_child(
     exit_code: Arc<AtomicU32>,
     completed: Arc<(Mutex<bool>, Condvar)>,
 ) {
+    let pid = child.id();
     let code = match child.wait() {
         Ok(s) => s.code().unwrap_or(1) as u32,
         Err(e) => {
@@ -330,6 +331,11 @@ pub fn reap_child(
         }
     };
     exit_code.store(code, Ordering::Release);
+    // The state provider's children rows carry the child's host pid from the
+    // CreateProcess handle traffic: this names the same pid beside the exit
+    // code, so the fold stamps the rows as soon as the child has one
+    // (issue #75, roadmap R8d).
+    rine_types::dev_notify!(on_child_exited(pid, code));
     let (lock, cvar) = &*completed;
     let mut done = lock.lock().unwrap();
     *done = true;

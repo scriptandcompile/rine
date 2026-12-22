@@ -70,6 +70,15 @@ pub enum DevEvent {
         thread_id: u32,
         exit_code: u32,
     },
+    /// A child process the run `CreateProcess`ed exited: the kernel32
+    /// image's `reap_child` names the child's host pid beside its exit
+    /// code, so the state provider can stamp the exit code onto the child
+    /// row it folded from the `CreateProcess` handle traffic (issue #75,
+    /// roadmap R8d).
+    ChildExited {
+        pid: u32,
+        exit_code: u32,
+    },
     TlsAllocated {
         index: u32,
     },
@@ -200,6 +209,14 @@ pub enum StateQuery {
     /// [`HandleTableAnswer`], and `max_rows` declares that answer's row
     /// budget (issue #74, roadmap R8c).
     HandleTable { max_rows: usize },
+    /// Ask for the threads the run made: the provider answers with a
+    /// [`ThreadsAnswer`], and `max_rows` declares that answer's row budget
+    /// (issue #75, roadmap R8d).
+    Threads { max_rows: usize },
+    /// Ask for the child processes the run `CreateProcess`ed: the provider
+    /// answers with a [`ChildrenAnswer`], and `max_rows` declares that
+    /// answer's row budget (issue #75, roadmap R8d).
+    Children { max_rows: usize },
 }
 
 /// One live region of the guest's address space, as the run's alloc/free
@@ -234,10 +251,9 @@ impl RegionMapAnswer {
     /// Build the answer from the provider's live rows: ordered by base
     /// address and capped at the query's `max_rows` budget.
     pub fn capped(rows: Vec<RegionRow>, max_rows: usize) -> Self {
-        let total_rows = rows.len();
         let mut rows = rows;
         rows.sort_by_key(|row| row.address);
-        rows.truncate(max_rows);
+        let (rows, total_rows) = cap_rows(rows, max_rows);
         Self {
             format: Self::FORMAT.to_owned(),
             cap: max_rows,
@@ -245,6 +261,15 @@ impl RegionMapAnswer {
             total_rows,
         }
     }
+}
+
+/// The shape every state answer shares: an answer caps its rows at the
+/// budget the query declared, and names the cap beside how many rows the
+/// provider held before the cap.
+fn cap_rows<Row>(mut rows: Vec<Row>, max_rows: usize) -> (Vec<Row>, usize) {
+    let total_rows = rows.len();
+    rows.truncate(max_rows);
+    (rows, total_rows)
 }
 
 /// One live handle in the run's kernel-object handle space, as the run's
@@ -280,6 +305,101 @@ impl HandleTableAnswer {
     /// Build the answer from the provider's live handles: ordered by
     /// handle value and capped at the query's `max_rows` budget.
     pub fn capped(rows: Vec<HandleRow>, max_rows: usize) -> Self {
+        let mut rows = rows;
+        rows.sort_by_key(|row| row.handle);
+        let (rows, total_rows) = cap_rows(rows, max_rows);
+        Self {
+            format: Self::FORMAT.to_owned(),
+            cap: max_rows,
+            rows,
+            total_rows,
+        }
+    }
+}
+
+/// One thread of the run, as the run's thread-created and thread-exited
+/// traffic recorded it. The thread id is the OS number the thread answers
+/// `GetCurrentThreadId` with, and the same one the `ApiCall` rows stamp
+/// beside their rows. The handle is the one its creation inserted, and the
+/// entry point the one it named; the run's main thread spells its handle
+/// -2. Once the thread has exited, the exit code the traffic named lands
+/// on the row; the fold never drops the row (issue #75, roadmap R8d).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadRow {
+    pub thread_id: u32,
+    pub handle: i64,
+    pub entry_point: u64,
+    pub exit_code: Option<u32>,
+}
+
+/// The threads query's answer: rows ordered by thread id, capped at the
+/// query's declared row budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadsAnswer {
+    /// The format version the threads query names for its answer.
+    pub format: String,
+    /// The row budget the query declared, named by the answer beside it.
+    pub cap: usize,
+    /// The rows that fit into the answer.
+    pub rows: Vec<ThreadRow>,
+    /// How many rows the provider held before the cap: a consumer reads a
+    /// truncated answer when this exceeds `rows.len()`.
+    pub total_rows: usize,
+}
+
+impl ThreadsAnswer {
+    /// The version of the threads answer's format.
+    pub const FORMAT: &'static str = "rine-threads-v1";
+
+    /// Build the answer from the provider's thread rows: ordered by thread
+    /// id and capped at the query's `max_rows` budget.
+    pub fn capped(rows: Vec<ThreadRow>, max_rows: usize) -> Self {
+        let mut rows = rows;
+        rows.sort_by_key(|row| row.thread_id);
+        let (rows, total_rows) = cap_rows(rows, max_rows);
+        Self {
+            format: Self::FORMAT.to_owned(),
+            cap: max_rows,
+            rows,
+            total_rows,
+        }
+    }
+}
+
+/// One live child handle of the run, as the run's `CreateProcess`
+/// handle-created traffic recorded it: the host pid the traffic spelled in
+/// the handle detail, the handle the creation inserted, and — once the child
+/// has one — the exit code the child-exited traffic stamped (issue #75,
+/// roadmap R8d).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildRow {
+    pub pid: u32,
+    pub handle: i64,
+    pub exit_code: Option<u32>,
+}
+
+/// The children query's answer: live rows ordered by handle value, capped at
+/// the query's declared row budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildrenAnswer {
+    /// The format version the children query names for its answer.
+    pub format: String,
+    /// The row budget the query declared, named by the answer beside it.
+    pub cap: usize,
+    /// The rows that fit into the answer.
+    pub rows: Vec<ChildRow>,
+    /// How many live child handles the provider held before the cap: a
+    /// consumer reads a truncated answer when this exceeds `rows.len()`.
+    pub total_rows: usize,
+}
+
+impl ChildrenAnswer {
+    /// The version of the children answer's format.
+    pub const FORMAT: &'static str = "rine-children-v1";
+
+    /// Build the answer from the provider's live child handles: ordered by
+    /// handle value and capped at the query's `max_rows` budget.
+    pub fn capped(rows: Vec<ChildRow>, max_rows: usize) -> Self {
         let total_rows = rows.len();
         let mut rows = rows;
         rows.sort_by_key(|row| row.handle);
@@ -314,6 +434,8 @@ pub struct QueryFrame {
 pub enum StateAnswer {
     RegionMap(RegionMapAnswer),
     HandleTable(HandleTableAnswer),
+    Threads(ThreadsAnswer),
+    Children(ChildrenAnswer),
 }
 
 /// One answer frame on the dev connection: either the typed answer, or a
@@ -350,6 +472,207 @@ mod tests {
             kind: kind.to_owned(),
             detail: detail.to_owned(),
         }
+    }
+
+    fn thread_row(
+        thread_id: u32,
+        handle: i64,
+        entry_point: u64,
+        exit_code: Option<u32>,
+    ) -> ThreadRow {
+        ThreadRow {
+            thread_id,
+            handle,
+            entry_point,
+            exit_code,
+        }
+    }
+
+    fn child_row(pid: u32, handle: i64, exit_code: Option<u32>) -> ChildRow {
+        ChildRow {
+            pid,
+            handle,
+            exit_code,
+        }
+    }
+
+    #[test]
+    fn threads_answer_caps_at_the_query_budget_and_names_the_cap() {
+        let answer = ThreadsAnswer::capped(
+            vec![
+                thread_row(101, 0x7400_0001, 0x1400, None),
+                thread_row(60, -2, 0x1000, None),
+                thread_row(97, 0x7400_0002, 0x1800, Some(7)),
+            ],
+            2,
+        );
+        assert_eq!(answer.cap, 2, "the answer names the budget it obeyed");
+        assert_eq!(answer.total_rows, 3, "the store held three threads");
+        let ids: Vec<u32> = answer.rows.iter().map(|row| row.thread_id).collect();
+        assert_eq!(
+            ids,
+            [60, 97],
+            "rows order by thread id, then the cap keeps the front"
+        );
+    }
+
+    #[test]
+    fn threads_answer_carries_its_format_version_and_names_no_guest_bytes() {
+        let answer = ThreadsAnswer::capped(vec![thread_row(101, 0x7400_0001, 0x1400, Some(7))], 8);
+        let json = serde_json::to_value(&answer).expect("the answer serializes");
+        assert_eq!(
+            json["format"], "rine-threads-v1",
+            "the answer carries its format version"
+        );
+        assert_eq!(json["cap"], 8);
+        assert_eq!(json["total_rows"], 1);
+        // One row's fields are its typed state: the id, its handle, its
+        // entry point, and the exit code once the thread has one. No field
+        // can carry guest bytes.
+        let mut keys: Vec<&str> = json["rows"][0]
+            .as_object()
+            .expect("a row object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["entry_point", "exit_code", "handle", "thread_id"]);
+        assert_eq!(json["rows"][0]["exit_code"], 7);
+    }
+
+    #[test]
+    fn a_thread_row_names_no_exit_code_until_the_thread_exits() {
+        let answer = ThreadsAnswer::capped(vec![thread_row(101, 0x7400_0001, 0x1400, None)], 8);
+        let json = serde_json::to_value(&answer).expect("the answer serializes");
+        assert!(
+            json["rows"][0]["exit_code"].is_null(),
+            "a live thread names no exit code"
+        );
+    }
+
+    #[test]
+    fn threads_query_round_trips_beside_the_dev_events() {
+        let query = StateQuery::Threads { max_rows: 4 };
+        let json = serde_json::to_string(&query).expect("the query serializes");
+        assert_eq!(
+            serde_json::from_str::<StateQuery>(&json).expect("the query round-trips"),
+            query
+        );
+    }
+
+    #[test]
+    fn a_threads_answer_frame_carries_the_typed_answer() {
+        let answer = QueryAnswer::Answer {
+            id: 12,
+            answer: StateAnswer::Threads(ThreadsAnswer::capped(
+                vec![thread_row(101, 0x7400_0001, 0x1400, None)],
+                8,
+            )),
+        };
+        let json = serde_json::to_value(&answer).expect("the answer frame serializes");
+        assert_eq!(json["type"], "query_answer");
+        assert_eq!(json["id"], 12);
+        assert_eq!(
+            json["answer"]["threads"]["format"], "rine-threads-v1",
+            "the socket answer carries the very struct the embedding lane returns"
+        );
+        assert!(json["answer"]["threads"]["rows"].is_array());
+    }
+
+    #[test]
+    fn children_answer_caps_at_the_query_budget_and_names_the_cap() {
+        let answer = ChildrenAnswer::capped(
+            vec![
+                child_row(4242, 0x102, None),
+                child_row(4300, 0x100, Some(42)),
+                child_row(4301, 0x104, None),
+            ],
+            2,
+        );
+        assert_eq!(answer.cap, 2, "the answer names the budget it obeyed");
+        assert_eq!(answer.total_rows, 3, "the store held three child handles");
+        let handles: Vec<i64> = answer.rows.iter().map(|row| row.handle).collect();
+        assert_eq!(
+            handles,
+            [0x100, 0x102],
+            "rows order by handle value, then the cap keeps the front"
+        );
+    }
+
+    #[test]
+    fn children_answer_carries_its_format_version_and_names_no_guest_bytes() {
+        let answer = ChildrenAnswer::capped(vec![child_row(4242, 0x100, Some(42))], 8);
+        let json = serde_json::to_value(&answer).expect("the answer serializes");
+        assert_eq!(
+            json["format"], "rine-children-v1",
+            "the answer carries its format version"
+        );
+        assert_eq!(json["cap"], 8);
+        assert_eq!(json["total_rows"], 1);
+        // One row's fields are its typed state: the host pid the handle
+        // traffic spelled, the handle, and the exit code once the child has
+        // one. No field can carry guest bytes.
+        let mut keys: Vec<&str> = json["rows"][0]
+            .as_object()
+            .expect("a row object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["exit_code", "handle", "pid"]);
+        assert_eq!(json["rows"][0]["pid"], 4242);
+        assert_eq!(json["rows"][0]["exit_code"], 42);
+    }
+
+    #[test]
+    fn a_child_row_names_no_exit_code_until_the_child_exits() {
+        let answer = ChildrenAnswer::capped(vec![child_row(4242, 0x100, None)], 8);
+        let json = serde_json::to_value(&answer).expect("the answer serializes");
+        assert!(
+            json["rows"][0]["exit_code"].is_null(),
+            "a live child names no exit code"
+        );
+    }
+
+    #[test]
+    fn children_query_round_trips_beside_the_dev_events() {
+        let query = StateQuery::Children { max_rows: 4 };
+        let json = serde_json::to_string(&query).expect("the query serializes");
+        assert_eq!(
+            serde_json::from_str::<StateQuery>(&json).expect("the query round-trips"),
+            query
+        );
+    }
+
+    #[test]
+    fn a_children_answer_frame_carries_the_typed_answer() {
+        let answer = QueryAnswer::Answer {
+            id: 13,
+            answer: StateAnswer::Children(ChildrenAnswer::capped(
+                vec![child_row(4242, 0x100, None)],
+                8,
+            )),
+        };
+        let json = serde_json::to_value(&answer).expect("the answer frame serializes");
+        assert_eq!(json["type"], "query_answer");
+        assert_eq!(json["id"], 13);
+        assert_eq!(
+            json["answer"]["children"]["format"], "rine-children-v1",
+            "the socket answer carries the very struct the embedding lane returns"
+        );
+        assert!(json["answer"]["children"]["rows"].is_array());
+    }
+
+    #[test]
+    fn child_exited_traffic_names_the_childs_host_pid_beside_its_exit_code() {
+        let json = serde_json::to_value(DevEvent::ChildExited {
+            pid: 4242,
+            exit_code: 42,
+        })
+        .expect("the event serializes");
+        assert_eq!(json["type"], "ChildExited");
+        assert_eq!(json["pid"], 4242);
+        assert_eq!(json["exit_code"], 42);
     }
 
     #[test]

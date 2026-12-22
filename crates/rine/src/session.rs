@@ -250,6 +250,12 @@ impl GuestSession {
                     "the region-map method answers no handle-table query: ask query_handle_table"
                 )
             }
+            rine_channel::StateQuery::Threads { .. }
+            | rine_channel::StateQuery::Children { .. } => {
+                panic!(
+                    "the region-map method answers no thread or child query: ask query_threads or query_children"
+                )
+            }
         }
     }
 
@@ -276,6 +282,62 @@ impl GuestSession {
             rine_channel::StateQuery::HandleTable { max_rows } => {
                 crate::state::handle_table_answer(max_rows)
             }
+            rine_channel::StateQuery::Threads { .. }
+            | rine_channel::StateQuery::Children { .. } => {
+                panic!(
+                    "the handle-table method answers no thread or child query: ask query_threads or query_children"
+                )
+            }
+        }
+    }
+
+    /// Answer the threads query (issue #75, roadmap R8d) from the
+    /// session's state provider: every thread the run made, with the id
+    /// the thread answers `GetCurrentThreadId` with and the `ApiCall`
+    /// rows stamp beside their rows, the handle its creation inserted,
+    /// its entry point, and — once the thread has exited — the exit code
+    /// its thread-exited traffic named. The request names its own row
+    /// budget; rows order by thread id and cap at that budget. The answer
+    /// names its format version and the cap it obeyed. Call it from a
+    /// driver thread while the run is in flight: the provider store folds
+    /// the run's thread traffic as it happens, and stays process-wide
+    /// until roadmap R10 moves it inside the session. Requires the `dev`
+    /// feature.
+    #[cfg(feature = "dev")]
+    pub fn query_threads(&self, query: rine_channel::StateQuery) -> rine_channel::ThreadsAnswer {
+        match query {
+            rine_channel::StateQuery::Threads { max_rows } => {
+                crate::state::threads_answer(max_rows)
+            }
+            _ => panic!(
+                "the threads method answers no region-map, handle-table or child query: \
+                 ask query_region_map, query_handle_table or query_children"
+            ),
+        }
+    }
+
+    /// Answer the children query (issue #75, roadmap R8d) from the
+    /// session's state provider: every live child handle of a process the
+    /// run `CreateProcess`ed, with the host pid the handle traffic spelled
+    /// in the detail and the handle itself, and — once the child has an
+    /// exit code, named by `reap_child`'s traffic — that code stamped on
+    /// the row. The request names its own row budget; rows order by
+    /// handle value and cap at that budget. The answer names its format
+    /// version and the cap it obeyed. Call it from a driver thread while
+    /// the run is in flight: the provider store folds the run's
+    /// `CreateProcess` handle traffic as it happens, and stays
+    /// process-wide until roadmap R10 moves it inside the session.
+    /// Requires the `dev` feature.
+    #[cfg(feature = "dev")]
+    pub fn query_children(&self, query: rine_channel::StateQuery) -> rine_channel::ChildrenAnswer {
+        match query {
+            rine_channel::StateQuery::Children { max_rows } => {
+                crate::state::children_answer(max_rows)
+            }
+            _ => panic!(
+                "the children method answers no region-map, handle-table or thread query: \
+                 ask query_region_map, query_handle_table or query_threads"
+            ),
         }
     }
 
