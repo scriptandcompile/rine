@@ -89,6 +89,21 @@ fn override_provider_library() -> PathBuf {
     path
 }
 
+/// The plugin .so directory the re-exec'd child's run reads: the launcher
+/// finds its built-in plugin `.so` files from the executable's directory
+/// first, which holds none for a test binary re-exec'd from the deps tree,
+/// so the lane names the workspace's build directory outright. An x86 guest
+/// loads the i686 providers, which live under the i686 target directory:
+/// pointing the x86 leg at `target/debug` would answer through whichever
+/// staged `librine32_*.so` copy sits there, stale or not.
+fn plugin_dir_for_arch() -> PathBuf {
+    if fixture_arch() == "x86" {
+        workspace_root().join("target/i686-unknown-linux-gnu/debug")
+    } else {
+        workspace_root().join("target/debug")
+    }
+}
+
 fn unique_temp_dir(prefix: &str) -> PathBuf {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -97,6 +112,14 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("{prefix}-{ts}"));
     std::fs::create_dir_all(&dir).expect("failed to create temp dir");
     dir
+}
+
+/// The 32-bit helper runtime an x86 guest needs beside the session: the
+/// same path the integration harness resolves, and the reason the lane's
+/// x86 leg fails with a named diagnostic when the pre-req script never ran.
+fn x86_helper() -> Option<PathBuf> {
+    let candidate = workspace_root().join("target/i686-unknown-linux-gnu/debug/rine32");
+    candidate.exists().then_some(candidate)
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -249,7 +272,9 @@ fn embedded_session_child_run() {
         let mut events = events.lock().expect("the callback lane is unwinding");
         serde_json::to_writer(&mut *events, &event).expect("a dev event serializes");
         events.write_all(b"\n").expect("the event line lands");
-        events.flush().expect("the line reaches the file before the guest's exit");
+        events
+            .flush()
+            .expect("the line reaches the file before the guest's exit");
     };
 
     // The whole AppConfig arrives as data (issue #66's hermetic lane), and
@@ -312,7 +337,9 @@ fn spawn_embed_child(
     if let Some(socket) = dev_socket {
         child.env("RINE_DEV_SOCKET", socket);
     }
-    child.output().expect("re-exec the test binary for one embedded session")
+    child
+        .output()
+        .expect("re-exec the test binary for one embedded session")
 }
 
 /// Every event the re-exec'd child's callback received, in the order the
@@ -331,9 +358,12 @@ fn api_call_tags(events: &[DevEvent], want_dll: &str, want_name: &str) -> Vec<St
     events
         .iter()
         .filter_map(|event| match event {
-            DevEvent::ApiCall { dll, name, maturity, .. } if dll == want_dll && name == want_name => {
-                Some(maturity.clone())
-            }
+            DevEvent::ApiCall {
+                dll,
+                name,
+                maturity,
+                ..
+            } if dll == want_dll && name == want_name => Some(maturity.clone()),
             _ => None,
         })
         .collect()
@@ -432,7 +462,10 @@ fn an_embedded_x64_session_streams_its_dev_events_to_a_callback_and_lands_its_re
     let landed: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&record).expect("the record landed"))
             .expect("the record is JSON");
-    assert_eq!(landed["schema"], SCHEMA_TAG, "the record carries its schema tag");
+    assert_eq!(
+        landed["schema"], SCHEMA_TAG,
+        "the record carries its schema tag"
+    );
     assert_eq!(
         landed["guest"]["path"],
         guest.to_string_lossy().as_ref(),
@@ -508,7 +541,9 @@ fn an_embedded_x64_session_streams_its_dev_events_to_a_callback_and_lands_its_re
         Some(0),
         "the both-sinks run's exit code is the guest's, stderr:\n{both_stderr}"
     );
-    let socket_events = receiver.join().expect("the receiver thread's socket events");
+    let socket_events = receiver
+        .join()
+        .expect("the receiver thread's socket events");
 
     // The callback kept its stream with the socket beside it...
     let callback_events = read_events(&both_events_file);
@@ -539,4 +574,191 @@ fn an_embedded_x64_session_streams_its_dev_events_to_a_callback_and_lands_its_re
         ["override", "override"],
         "the callback received the same override-lane ApiCall rows the socket kept"
     );
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Issue #68 (roadmap R7d): the session's injected entries and host
+// allowlist answer the guest's environment APIs.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// The child test's name for the environment-control re-exec lane.
+const ENV_CHILD_TEST: &str = "embedded_env_control_child_run";
+
+/// The child side: one embedded session whose guest reads its own
+/// environment through the kernel32 environment implementations, with the
+/// session's injected entry and host allowlist spelled as inputs, and the
+/// config section's override spelled as data. When
+/// `RINE_EMBED_ENV_CONTROL` is unset the session spells no environment
+/// input at all, and the run keeps today's environment view.
+#[test]
+fn embedded_env_control_child_run() {
+    // The interim global-state rule: the run stages process-wide
+    // registries and mutates the process environment, so it serializes
+    // beside every other in-process embed test.
+    let _lane = SESSION_PROCESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let Some(guest) = std::env::var_os("RINE_EMBED_ENV_GUEST") else {
+        // The harness ran this lane helper on its own: no parent asked for
+        // a child run, so there is nothing to run.
+        return;
+    };
+    let record =
+        std::env::var_os("RINE_EMBED_ENV_RECORD").expect("the parent names the record's place");
+
+    // The config section's override arrives as data, the way any driver
+    // hands it, and lands before the exec seam the same way the CLI's
+    // `[environment]` section does.
+    let mut config = AppConfig::default();
+    config
+        .environment
+        .insert("RINE_CONFIG_OVERRIDE".to_owned(), "from-config".to_owned());
+
+    let session = GuestSession::new(guest)
+        .with_config(config)
+        .with_run_record_destination(Destination::File(PathBuf::from(record)));
+    let session = if std::env::var_os("RINE_EMBED_ENV_CONTROL").is_some() {
+        session
+            .with_injected_env("RINE_GUEST_INJECTED", "from-session")
+            .with_host_env_allowlist(["RINE_HOST_ALLOWED".to_owned()])
+    } else {
+        session
+    };
+
+    let error = session.run().expect_err("the run diverges into the guest");
+    panic!("the run returned before the guest's exit ended it: {error}");
+}
+
+/// One embedded environment-control session per re-exec: the child is this
+/// same test binary, asked for the environment child by name. The launcher's
+/// own host variables ride the child's environment — the allowlisted one and
+/// the allowlisted-out one alike — so the guest's answer is what the lane
+/// reads, never the launcher's.
+fn spawn_env_child(
+    guest: &Path,
+    record: &Path,
+    home: &Path,
+    controlled: bool,
+) -> std::process::Output {
+    let mut child = std::process::Command::new(
+        std::env::current_exe().expect("the test binary re-execs itself"),
+    );
+    child
+        .arg("--exact")
+        .arg(ENV_CHILD_TEST)
+        .arg("--nocapture")
+        .env("HOME", home)
+        .env("RINE_PLUGIN_DIR", plugin_dir_for_arch())
+        .env("RINE_EMBED_ENV_GUEST", guest)
+        .env("RINE_EMBED_ENV_RECORD", record)
+        .env("RINE_HOST_ALLOWED", "visible-host")
+        .env("RINE_HOST_HIDDEN", "secret-host")
+        .env_remove("RINE_DEV_SOCKET")
+        .env_remove("RINE_RUN_RECORD")
+        .env_remove("RINE_STATE_DIR")
+        .env_remove("RINE_CANONICAL_OS_BUILD")
+        .env_remove("RINE_CANONICAL_LOCALE")
+        .env_remove("RINE_CANONICAL_CODE_PAGE")
+        .env_remove("RINE_GUEST_INJECTED")
+        .env_remove("RINE_CONFIG_OVERRIDE")
+        .env_remove(environment_runtime::GUEST_ENV_INJECTED_ENV)
+        .env_remove(environment_runtime::GUEST_ENV_HOST_ALLOWLIST_ENV);
+    // An x86 guest inside an embedded session routes to the helper runtime,
+    // and the test binary's directory holds no `rine32` beside it: name the
+    // helper the way the integration harness names it.
+    if let Some(helper) = x86_helper() {
+        child.env("RINE_RINE32_HELPER", helper);
+    }
+    if controlled {
+        child.env("RINE_EMBED_ENV_CONTROL", "1");
+    } else {
+        child.env_remove("RINE_EMBED_ENV_CONTROL");
+    }
+    child
+        .output()
+        .expect("re-exec the test binary for one environment session")
+}
+
+/// The parent side: one embedded session spelling its environment inputs,
+/// then one spelling none. The launcher's environment keeps its host
+/// variables and still resolves providers and loads the guest, so the exit
+/// code stays the guest's, and what the guest reads through its own
+/// environment APIs is the answer the lane pins.
+#[test]
+fn an_embedded_session_hands_its_guest_environment_entries_and_an_allowlist() {
+    // The x86 leg routes through the helper runtime, which spells the config
+    // section's environment names beside the session's; the lane fails with
+    // the named diagnostic when the pre-req script never built it.
+    if fixture_arch() == "x86" && x86_helper().is_none() {
+        panic!(
+            "the x86 environment-control lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    }
+
+    let lane = unique_temp_dir("embed-env-control-lane");
+    let home = lane.join("home");
+    std::fs::create_dir_all(&home).expect("a lane home");
+    let guest = fixture_path("env_session_control");
+
+    // The session spelling its environment inputs: the injected entry and
+    // the config section's override reach the guest's environment APIs, the
+    // allowlisted host variable crosses, and the allowlisted-out one hides.
+    let control_record = lane.join("control-run.json");
+    let control = spawn_env_child(&guest, &control_record, &home, true);
+    let control_stdout = String::from_utf8_lossy(&control.stdout).into_owned();
+    let control_stderr = String::from_utf8_lossy(&control.stderr).into_owned();
+    assert_eq!(
+        control.status.code(),
+        Some(0),
+        "the launcher kept the environment it needs to load the guest, stderr:\n{control_stderr}"
+    );
+    for line in [
+        "injected_a: from-session",
+        "injected_w: from-session",
+        "config_override: from-config",
+        "allowlisted_a: visible-host",
+        "hidden_a: absent",
+        "seed_os: Windows_NT",
+        "block_injected: 1",
+        "block_allowlisted: 1",
+        "block_hidden: 0",
+    ] {
+        assert!(
+            control_stdout.contains(line),
+            "the session's environment control answers `{line}` for the guest, stdout:\n{control_stdout}"
+        );
+    }
+
+    // The session spelling no environment control at all: the store's seeded
+    // Windows variables still answer, the host variables the launcher keeps
+    // hide from the guest, and the existing environment lanes pass. The
+    // config section's override still lands before the exec seam: it is the
+    // run's config, not a session input.
+    let plain_record = lane.join("plain-run.json");
+    let plain = spawn_env_child(&guest, &plain_record, &home, false);
+    let plain_stdout = String::from_utf8_lossy(&plain.stdout).into_owned();
+    let plain_stderr = String::from_utf8_lossy(&plain.stderr).into_owned();
+    assert_eq!(
+        plain.status.code(),
+        Some(0),
+        "a session with no environment control still loads the guest, stderr:\n{plain_stderr}"
+    );
+    for line in [
+        "injected_a: absent",
+        "injected_w: absent",
+        "config_override: from-config",
+        "allowlisted_a: absent",
+        "hidden_a: absent",
+        "seed_os: Windows_NT",
+        "block_injected: 0",
+        "block_allowlisted: 0",
+        "block_hidden: 0",
+    ] {
+        assert!(
+            plain_stdout.contains(line),
+            "an uncontrolled session keeps today's environment view, stdout:\n{plain_stdout}"
+        );
+    }
 }

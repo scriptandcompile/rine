@@ -20,6 +20,8 @@ mod disposition;
 mod dll_force_stub;
 #[path = "integration/dll_providers.rs"]
 mod dll_providers;
+#[path = "integration/env_session_control.rs"]
+mod env_session_control;
 #[path = "integration/errors.rs"]
 mod errors;
 #[path = "integration/fault_record.rs"]

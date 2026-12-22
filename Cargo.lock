@@ -3725,6 +3725,7 @@ version = "0.1.4"
 dependencies = [
  "bitflags 2.13.2",
  "clap",
+ "environment-runtime",
  "goblin",
  "libc",
  "memmap2 0.9.12",
@@ -3984,6 +3985,7 @@ name = "rine32"
 version = "0.1.4"
 dependencies = [
  "clap",
+ "environment-runtime",
  "goblin",
  "libc",
  "registry-runtime",

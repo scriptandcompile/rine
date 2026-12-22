@@ -11,6 +11,7 @@ description = "32-bit Windows PE runtime launcher for rine"
 rine-build-stamp = { workspace = true }
 
 [dependencies]
+environment-runtime = { workspace = true }
 clap = { workspace = true }
 goblin = { workspace = true }
 thiserror = { workspace = true }

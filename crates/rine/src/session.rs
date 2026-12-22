@@ -88,6 +88,13 @@ pub struct GuestSession {
     guest_args: Vec<String>,
     config: Option<ConfigInput>,
     injected_env: Vec<(String, String)>,
+    /// The names of the host variables the session lets into the guest's
+    /// environment view (issue #68, roadmap R7d). An empty list keeps
+    /// today's behavior: the guest reads only the seeded Windows variables
+    /// and the injections, and every host variable the launcher set hides
+    /// from it. A non-empty list is what the environment runtime consults
+    /// when it seeds the guest store.
+    host_env_allowlist: Vec<String>,
     record_destination: Option<Destination>,
     /// The in-process dev sink the driver registered (issue #67, roadmap
     /// R7c). Debug names only whether a sink is registered, not which
@@ -105,6 +112,7 @@ impl std::fmt::Debug for GuestSession {
             .field("guest_args", &self.guest_args)
             .field("config", &self.config)
             .field("injected_env", &self.injected_env)
+            .field("host_env_allowlist", &self.host_env_allowlist)
             .field("record_destination", &self.record_destination);
         #[cfg(feature = "dev")]
         fields.field("dev_sink", &self.dev_sink.is_some());
@@ -120,6 +128,7 @@ impl GuestSession {
             guest_args: Vec::new(),
             config: None,
             injected_env: Vec::new(),
+            host_env_allowlist: Vec::new(),
             record_destination: None,
             #[cfg(feature = "dev")]
             dev_sink: None,
@@ -151,9 +160,35 @@ impl GuestSession {
     /// Inject one environment variable into the guest's run, the way a
     /// config file's `[environment]` section spells injections. An
     /// injection lands after the config section's values, so the driver's
-    /// input wins over the config's value of the same name.
+    /// input wins over the config's value of the same name. The injected
+    /// entry answers the guest's environment APIs (issue #68, roadmap
+    /// R7d): the cached `GetEnvironmentStringsW` block and the
+    /// `GetEnvironmentVariable` lane both carry it, and a
+    /// `SetEnvironmentVariable` from the guest can still delete it.
     pub fn with_injected_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.injected_env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Names the host variables that cross into the guest's environment
+    /// view (issue #68, roadmap R7d). The launcher keeps every variable it
+    /// needs to resolve providers and load the guest, and the guest's
+    /// environment APIs hide the host variables this list leaves out. The
+    /// list filters the guest's view, never the launcher's environment.
+    /// A session that spells no environment control keeps today's
+    /// environment: the guest reads the store's seeded Windows variables
+    /// and the injections. A later spelling extends the list, and the
+    /// injection wins a name the list also names.
+    pub fn with_host_env_allowlist(
+        mut self,
+        names: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.host_env_allowlist.extend(
+            names
+                .into_iter()
+                .map(Into::into)
+                .filter(|name: &String| !name.is_empty()),
+        );
         self
     }
 
@@ -186,6 +221,33 @@ impl GuestSession {
     /// The run's inputs, for a driver that reads them back.
     pub fn guest_path(&self) -> &std::path::Path {
         &self.guest_path
+    }
+
+    /// Publishes the session's environment names on the store's two knobs
+    /// (issue #68, roadmap R7d). The values already sit in this process's
+    /// environment, and `injected_names` carries the config section's names
+    /// plus the session's own injections. The helper runtime adds its config
+    /// file's names beside these when an x86 run reaches it.
+    fn publish_guest_env_names(&self, injected_names: impl IntoIterator<Item = impl Into<String>>) {
+        environment_runtime::publish_guest_env_names(
+            environment_runtime::GUEST_ENV_HOST_ALLOWLIST_ENV,
+            self.host_env_allowlist.iter().cloned(),
+        );
+        environment_runtime::publish_guest_env_names(
+            environment_runtime::GUEST_ENV_INJECTED_ENV,
+            injected_names,
+        );
+    }
+
+    /// Lands the session's injected entries in this process's environment
+    /// (issue #68, roadmap R7d), the values the store reads back by name. An
+    /// x86 run inherits these from the launcher into the helper runtime.
+    fn stage_injected_env(&self) {
+        for (key, value) in &self.injected_env {
+            // SAFETY: rine is single-threaded at this point — before PE
+            // entry, and before the helper runtime spawns.
+            unsafe { std::env::set_var(key, value) };
+        }
     }
 
     /// Load the guest and hand it the process: this call diverges. From the
@@ -370,10 +432,25 @@ impl GuestSession {
             // SAFETY: rine is single-threaded at this point (before PE entry).
             unsafe { std::env::set_var(key, value) };
         }
-        for (key, value) in &self.injected_env {
-            // SAFETY: rine is single-threaded at this point (before PE entry).
-            unsafe { std::env::set_var(key, value) };
-        }
+        self.stage_injected_env();
+
+        // Make the environment the session built answer the guest's own
+        // environment APIs (issue #68, roadmap R7d). The names land on
+        // `environment-runtime` knobs the store reads when it seeds, so the
+        // cached `GetEnvironmentStringsW` block and the
+        // `GetEnvironmentVariable` lane carry the session's injected
+        // entries and the host variables the session names. The values are
+        // already in this process's environment; the knobs carry names. A
+        // session that names no host variable publishes none, and the
+        // store seeds the same Windows variables it seeded before this
+        // lane.
+        self.publish_guest_env_names(
+            app_config
+                .environment
+                .keys()
+                .chain(self.injected_env.iter().map(|(key, _)| key))
+                .cloned(),
+        );
 
         // The registry store's persistence policy is the one switch that says
         // whether this run touches the state tree (issue #50).
@@ -627,6 +704,14 @@ impl GuestSession {
                 None
             }
         };
+
+        // The helper inherits this process's environment, so the session's
+        // inputs land here first: the injected entries' values, then the
+        // names on the same `environment-runtime` knobs the store seeds
+        // from (issue #68, roadmap R7d). The helper adds its config file's
+        // `[environment]` names beside these.
+        self.stage_injected_env();
+        self.publish_guest_env_names(self.injected_env.iter().map(|(key, _)| key.clone()));
 
         let helper_path = match resolve_rine32_helper_path() {
             Some(path) => path,

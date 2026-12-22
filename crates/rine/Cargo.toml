@@ -15,6 +15,7 @@ dev = ["dep:rine-dev-bridge"]
 rine-build-stamp = { workspace = true }
 
 [dependencies]
+environment-runtime = { workspace = true }
 rine-dlls = { workspace = true }
 registry-runtime = { workspace = true }
 rine-types = { workspace = true, features = ["config"] }

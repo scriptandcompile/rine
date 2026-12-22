@@ -112,6 +112,27 @@ fn env_ops() {
 }
 
 #[test]
+fn env_session_control() {
+    // Issue #68: a run with no session environment control keeps today's
+    // environment view — the store's seeded Windows variables answer, and a
+    // name no session handed the run hides from the guest. The named-config
+    // and session-input lanes ride `env_session_control.rs`.
+    assert_run(
+        "env_session_control",
+        0,
+        "injected_a: absent\n\
+         injected_w: absent\n\
+         allowlisted_a: absent\n\
+         hidden_a: absent\n\
+         config_override: absent\n\
+         seed_os: Windows_NT\n\
+         block_injected: 0\n\
+         block_allowlisted: 0\n\
+         block_hidden: 0",
+    );
+}
+
+#[test]
 fn last_error() {
     assert_run(
         "last_error",

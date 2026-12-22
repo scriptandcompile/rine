@@ -452,6 +452,16 @@ fn run(
         unsafe { std::env::set_var(key, value) };
     }
 
+    // The config section's names join the guest-environment knobs the
+    // session published before handing this helper the run, so the
+    // kernel32 environment implementations answer the config's
+    // overrides beside the session's injected entries (issue #68,
+    // roadmap R7d).
+    environment_runtime::publish_guest_env_names(
+        environment_runtime::GUEST_ENV_INJECTED_ENV,
+        app_config.environment.keys().cloned(),
+    );
+
     apply_dialog_policy_env(&app_config);
 
     // The registry store's persistence policy is the one switch that says
