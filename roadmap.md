@@ -39,7 +39,6 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
-| R7 | **Embedding API** — a typed session builder for driving rine from Rust | `rine` (lib target) | R4, R5 | API sketch mirroring `run.rs:347-546` as a struct |
 | R8 | **State snapshots + queries** — handles, regions and registries become answers on the dev socket | `rine-runtime-core`, `rine-types`, `rine-channel` | R4 | define the query schema; region-map dump first |
 | R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | license check + port of `kernel32` thread tests |
 | R10 | **Per-session context** — the global registries move behind a session struct | `rine-types`, `rine-common-*`, `rine-runtime-core` | R7, R8 | inventory of the singletons with owners (audit-only PR) |

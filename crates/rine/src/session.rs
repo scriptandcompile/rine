@@ -838,10 +838,10 @@ impl GuestSession {
         // the parent connection instead stays open: the relay ships the
         // helper's rows through it, one fan-out feeding every sink.
         #[cfg(feature = "dev")]
-        if dev_relay.is_none() {
-            if let Some(bridge) = dev_bridge {
-                bridge.shutdown();
-            }
+        if dev_relay.is_none()
+            && let Some(bridge) = dev_bridge
+        {
+            bridge.shutdown();
         }
 
         let status = child.wait().map_err(|source| {
@@ -862,7 +862,10 @@ impl GuestSession {
         // relay parked beside a connection the helper never made ends
         // with the process, never hiding the guest's exit code.
         if let Some((socket_path, relay, done_rx)) = dev_relay {
-            if done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
+            if done_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .is_ok()
+            {
                 let _ = relay.join();
             } else {
                 let _ = std::fs::remove_file(socket_path);
@@ -1424,10 +1427,8 @@ mod tests {
         let args: Vec<String> = vec!["arg1".to_string()];
 
         let result = spawn_rine32(
-            helper, exe, &args,
-            /* config file: */ None,
-            /* run record destination: */ None,
-            /* session's own dev socket: */ None,
+            helper, exe, &args, /* config file: */ None,
+            /* run record destination: */ None, /* session's own dev socket: */ None,
             /* window host socket: */ None,
         );
         assert!(result.is_err(), "missing helper should fail to spawn");
