@@ -56,6 +56,18 @@ fn heap_memory() {
     );
 }
 
+// The region-map lane's fixture (issue #72, roadmap R8a): the guest keeps
+// a heap region and a virtual region live across a sleep, and the
+// embedding lane's driver thread answers the region map query mid-run.
+#[test]
+fn region_query() {
+    assert_run(
+        "region_query",
+        0,
+        "region_query: regions live\nregion_query: done",
+    );
+}
+
 #[test]
 fn virtual_query() {
     assert_run(

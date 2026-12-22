@@ -26,7 +26,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use rine::session::{GuestSession, SessionError};
-use rine_channel::DevEvent;
+use rine_channel::{DevEvent, StateQuery};
 use rine_types::config::{AppConfig, ProviderEntry};
 use rine_types::fault_record::EXCEPTION_ACCESS_VIOLATION;
 use rine_types::run_record::{self, Destination, SCHEMA_TAG};
@@ -771,7 +771,9 @@ fn an_embedded_x86_session_keeps_the_helper_runtime_and_bridges_its_events() {
         .join()
         .expect("the receiver thread's socket events");
     let helper_rows_arrived = |events: &[DevEvent]| {
-        events.iter().any(|event| matches!(event, DevEvent::ConfigLoaded { .. }))
+        events
+            .iter()
+            .any(|event| matches!(event, DevEvent::ConfigLoaded { .. }))
             && events
                 .iter()
                 .any(|event| matches!(event, DevEvent::ImportsResolved { .. }))
@@ -972,4 +974,211 @@ fn an_embedded_session_hands_its_guest_environment_entries_and_an_allowlist() {
             "an uncontrolled session keeps today's environment view, stdout:\n{plain_stdout}"
         );
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Issue #72 (roadmap R8a): the session-side state provider answers the
+// region-map query in-process, from a driver thread, while the run is in
+// flight.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// The child test's name for the region-query re-exec lane.
+const REGION_CHILD_TEST: &str = "embedded_region_query_child_run";
+
+/// The child side: one embedded session whose guest keeps a heap region
+/// and a virtual region live through a sleep, and whose driver thread
+/// answers region-map queries from the session's state provider while the
+/// run is in flight. The answers the driver thread took land in the lane's
+/// JSON, where the parent reads them.
+#[test]
+fn embedded_region_query_child_run() {
+    // The interim global-state rule: the run stages process-wide
+    // registries and takes the process's one slot for the global dev
+    // hook, so this serializes beside every other in-process embed test.
+    let _lane = SESSION_PROCESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let Some(guest) = std::env::var_os("RINE_EMBED_REGION_GUEST") else {
+        // The harness ran this lane helper on its own: no parent asked for
+        // a child run, so there is nothing to run.
+        return;
+    };
+    let record =
+        std::env::var_os("RINE_EMBED_REGION_RECORD").expect("the parent names the record's place");
+    let answers_file =
+        std::env::var_os("RINE_EMBED_REGION_ANSWERS").expect("the parent names the answers lane");
+    let answers_file = PathBuf::from(answers_file);
+
+    // A typed config keeps the run hermetic (issue #50), and the dev sink
+    // is what arms the global dev hook: its rows — the launcher's own
+    // alloc/free traffic, or the x86 helper's rows as the session relays
+    // them — fold into the run's state provider. The sink itself drops
+    // rows: the region-map answers, not the event stream, pin this lane.
+    let session = std::sync::Arc::new(
+        GuestSession::new(guest)
+            .with_config(AppConfig::default())
+            .with_run_record_destination(Destination::File(PathBuf::from(record)))
+            .with_dev_event_sink(|_event: DevEvent| {}),
+    );
+
+    // The driver thread: the region-map query is a typed method on the
+    // session, callable while the run is in flight. Poll until the
+    // fixture's two regions go live, then answer once more under a row
+    // budget and hand both answers to the lane.
+    let driver = std::thread::spawn({
+        let session = session.clone();
+        move || {
+            let started = std::time::Instant::now();
+            loop {
+                let full = session.query_region_map(StateQuery::RegionMap {
+                    max_rows: usize::MAX,
+                });
+                let live = full
+                    .rows
+                    .iter()
+                    .any(|row| row.source == "VirtualAlloc" && row.size == 4096)
+                    && full
+                        .rows
+                        .iter()
+                        .any(|row| row.source == "HeapAlloc" && row.size == 64);
+                if live || started.elapsed() > Duration::from_secs(30) {
+                    let capped = session.query_region_map(StateQuery::RegionMap { max_rows: 1 });
+                    let file =
+                        std::fs::File::create(&answers_file).expect("the answers lane is writable");
+                    serde_json::to_writer(
+                        std::io::BufWriter::new(file),
+                        &serde_json::json!({ "full": full, "capped": capped }),
+                    )
+                    .expect("the answers serialize");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    });
+    drop(driver);
+
+    let error = session.run().expect_err("the run diverges into the guest");
+    panic!("the run returned before the guest's exit ended it: {error}");
+}
+
+/// One embedded region-query session per re-exec: the child is this same
+/// test binary, asked for the region child by name.
+fn spawn_region_child(
+    guest: &Path,
+    record: &Path,
+    answers_file: &Path,
+    home: &Path,
+) -> std::process::Output {
+    let mut child = std::process::Command::new(
+        std::env::current_exe().expect("the test binary re-execs itself"),
+    );
+    child
+        .arg("--exact")
+        .arg(REGION_CHILD_TEST)
+        .arg("--nocapture")
+        .env("HOME", home)
+        .env("RINE_PLUGIN_DIR", plugin_dir_for_arch())
+        .env("RINE_EMBED_REGION_GUEST", guest)
+        .env("RINE_EMBED_REGION_RECORD", record)
+        .env("RINE_EMBED_REGION_ANSWERS", answers_file)
+        .env_remove("RINE_DEV_SOCKET")
+        .env_remove("RINE_RUN_RECORD")
+        .env_remove("RINE_STATE_DIR")
+        .env_remove("RINE_CANONICAL_OS_BUILD")
+        .env_remove("RINE_CANONICAL_LOCALE")
+        .env_remove("RINE_CANONICAL_CODE_PAGE");
+    // An x86 guest inside an embedded session routes to the helper
+    // runtime, whose rows the session relays into its state provider.
+    if let Some(helper) = x86_helper() {
+        child.env("RINE_RINE32_HELPER", helper);
+    }
+    child
+        .output()
+        .expect("re-exec the test binary for one region-query session")
+}
+
+/// The parent side: an embedded session on the lane's arch, asked for the
+/// region map by a driver thread while the run is in flight. The answer
+/// names its format version, carries the guest's live regions as typed
+/// rows, and caps at the row budget a second query declared. Guest memory
+/// bytes never ride an answer.
+#[test]
+fn a_region_map_query_answers_the_live_region_rows_mid_run() {
+    // The lane drives both arches: the x64 launcher folds its own
+    // alloc/free traffic into the provider store, and an x86 session
+    // relays the helper runtime's rows into the same store.
+    if fixture_arch() == "x86" && x86_helper().is_none() {
+        panic!(
+            "the x86 region-query lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    }
+
+    let lane = unique_temp_dir("embed-region-lane");
+    let home = lane.join("home");
+    std::fs::create_dir_all(&home).expect("a lane home");
+    let guest = fixture_path("region_query");
+    let record = lane.join("region-run.json");
+    let answers_file = lane.join("region-answers.json");
+
+    let child = spawn_region_child(&guest, &record, &answers_file, &home);
+    let stderr = String::from_utf8_lossy(&child.stderr).into_owned();
+    assert_eq!(
+        child.status.code(),
+        Some(0),
+        "the region-query run keeps the guest's exit code, stderr:\n{stderr}"
+    );
+
+    let answers: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&answers_file)
+            .expect("the driver thread answered the region-map query mid-run"),
+    )
+    .expect("the answers lane carries JSON");
+
+    let full = &answers["full"];
+    assert_eq!(
+        full["format"], "rine-region-map-v1",
+        "the answer names the region-map format version, stderr:\n{stderr}"
+    );
+
+    let rows = full["rows"].as_array().expect("the answer's rows");
+    let row_for = |want: &str| rows.iter().find(|row| row["source"] == want);
+    let virtual_alloc = row_for("VirtualAlloc")
+        .expect("the guest's VirtualAlloc region answers while the run is in flight");
+    assert_eq!(virtual_alloc["size"], 4096);
+    let heap_alloc =
+        row_for("HeapAlloc").expect("the guest's heap region answers while the run is in flight");
+    assert_eq!(heap_alloc["size"], 64);
+
+    // A row's fields are its typed state alone: no field carries guest
+    // memory bytes.
+    let mut keys: Vec<&str> = rows[0]
+        .as_object()
+        .expect("a row object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["address", "size", "source"]);
+
+    // The cap: the row budget a query declares caps its answer's rows,
+    // and the answer names the cap beside the rows it kept.
+    let capped = &answers["capped"];
+    assert_eq!(capped["cap"], 1, "the capped query named its budget");
+    assert_eq!(
+        capped["rows"].as_array().expect("the capped rows").len(),
+        1,
+        "the answer caps at the declared budget"
+    );
+    assert_eq!(
+        capped["total_rows"], full["total_rows"],
+        "a capped answer still names the rows before the cap"
+    );
+    assert_eq!(full["total_rows"].as_u64().unwrap(), rows.len() as u64);
+    assert!(
+        rows.len() >= 2,
+        "the guest's regions join the store it mapped with"
+    );
 }

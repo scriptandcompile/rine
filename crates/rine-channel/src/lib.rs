@@ -170,3 +170,131 @@ pub struct DllSummary {
     pub unimplemented: usize,
     pub imports: Vec<ImportResolution>,
 }
+
+// ── State queries (issue #72, roadmap R8a) ───────────────────────────────
+// The typed question a driver asks a session, with the typed answer that
+// provider gives back. Every answer names its format version and the row
+// budget the query declared: an answer caps at that budget, and it carries
+// the provider's typed rows, never guest memory bytes.
+
+/// One question asked against the session-side state provider. The session
+/// answers in-process as a typed method today; a later slice answers query
+/// frames on the connection the events ride.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "query")]
+pub enum StateQuery {
+    /// Ask for the run's live region map: the provider answers with a
+    /// [`RegionMapAnswer`], and `max_rows` declares that answer's row
+    /// budget.
+    RegionMap { max_rows: usize },
+}
+
+/// One live region of the guest's address space, as the run's alloc/free
+/// traffic recorded it: the region's base address, its size, and the source
+/// that mapped it. The row names no guest memory bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionRow {
+    pub address: u64,
+    pub size: u64,
+    pub source: String,
+}
+
+/// The region-map query's answer: live rows ordered by base address, capped
+/// at the query's declared row budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionMapAnswer {
+    /// The format version the region-map query names for its answer.
+    pub format: String,
+    /// The row budget the query declared, named by the answer beside it.
+    pub cap: usize,
+    /// The rows that fit into the answer.
+    pub rows: Vec<RegionRow>,
+    /// How many live rows the provider held before the cap: a consumer
+    /// reads a truncated answer when this exceeds `rows.len()`.
+    pub total_rows: usize,
+}
+
+impl RegionMapAnswer {
+    /// The version of the region-map answer's format.
+    pub const FORMAT: &'static str = "rine-region-map-v1";
+
+    /// Build the answer from the provider's live rows: ordered by base
+    /// address and capped at the query's `max_rows` budget.
+    pub fn capped(rows: Vec<RegionRow>, max_rows: usize) -> Self {
+        let total_rows = rows.len();
+        let mut rows = rows;
+        rows.sort_by_key(|row| row.address);
+        rows.truncate(max_rows);
+        Self {
+            format: Self::FORMAT.to_owned(),
+            cap: max_rows,
+            rows,
+            total_rows,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(address: u64, size: u64, source: &str) -> RegionRow {
+        RegionRow {
+            address,
+            size,
+            source: source.to_owned(),
+        }
+    }
+
+    #[test]
+    fn region_map_answer_caps_at_the_query_budget_and_names_the_cap() {
+        let answer = RegionMapAnswer::capped(
+            vec![
+                row(0x4000, 4096, "VirtualAlloc"),
+                row(0x1000, 64, "HeapAlloc"),
+                row(0x8000, 1, "PE Image"),
+            ],
+            2,
+        );
+        assert_eq!(answer.cap, 2, "the answer names the budget it obeyed");
+        assert_eq!(answer.total_rows, 3, "the store held three rows");
+        let addresses: Vec<u64> = answer.rows.iter().map(|row| row.address).collect();
+        assert_eq!(
+            addresses,
+            [0x1000, 0x4000],
+            "rows order by base address, then the cap keeps the front"
+        );
+    }
+
+    #[test]
+    fn region_map_answer_carries_its_format_version_and_names_no_guest_bytes() {
+        let answer = RegionMapAnswer::capped(vec![row(0x1000, 64, "HeapAlloc")], 8);
+        let json = serde_json::to_value(&answer).expect("the answer serializes");
+        assert_eq!(
+            json["format"], "rine-region-map-v1",
+            "the answer carries its format version"
+        );
+        assert_eq!(json["cap"], 8);
+        assert_eq!(json["total_rows"], 1);
+        // One row's fields are its typed state: no field can carry guest
+        // memory bytes.
+        let mut keys: Vec<&str> = json["rows"][0]
+            .as_object()
+            .expect("a row object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["address", "size", "source"]);
+    }
+
+    #[test]
+    fn region_map_query_round_trips_beside_the_dev_events() {
+        let query = StateQuery::RegionMap { max_rows: 4 };
+        let json = serde_json::to_string(&query).expect("the query serializes");
+        assert_eq!(
+            serde_json::from_str::<StateQuery>(&json).expect("the query round-trips"),
+            query
+        );
+    }
+}

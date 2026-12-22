@@ -10,6 +10,10 @@
 //! Issue #66 (roadmap R7b) adds the session: [`session::GuestSession`] is
 //! the one typed entry point a driver calls, holding the run inputs the CLI
 //! spells as flags and env. The binary's run command builds one.
+//!
+//! Issue #72 (roadmap R8a) adds the state provider: `state` is the
+//! session-side store a run's dev alloc/free traffic folds into, and the
+//! place the region map query answers from.
 
 // The binary's first consumer sees the `cli` surface, the `commands` run
 // path, and the typed `session`; the rest stay crate-internal, exactly as
@@ -22,6 +26,8 @@ mod config;
 mod integration;
 mod pe;
 pub mod session;
+#[cfg(feature = "dev")]
+mod state;
 mod subsys;
 
 /// Accessor for the one device-context state (issue #2).

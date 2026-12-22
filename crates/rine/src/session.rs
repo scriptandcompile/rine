@@ -39,8 +39,6 @@
 use std::path::PathBuf;
 
 #[cfg(feature = "dev")]
-use std::io::Write;
-#[cfg(feature = "dev")]
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -229,6 +227,27 @@ impl GuestSession {
         self
     }
 
+    /// Answer the region map query (issue #72, roadmap R8a) from the
+    /// session's state provider. The request names its own row budget: a
+    /// row names a live region's base address, its size, and the source
+    /// that mapped it. Rows order by base address and cap at that budget.
+    /// The answer names its format version and the cap it obeyed. Guest
+    /// memory bytes never ride it. Call it from a driver thread while the
+    /// run is in flight: the provider store folds the run's alloc/free
+    /// traffic as it happens, and stays process-wide until roadmap R10
+    /// moves it inside the session. Requires the `dev` feature.
+    #[cfg(feature = "dev")]
+    pub fn query_region_map(
+        &self,
+        query: rine_channel::StateQuery,
+    ) -> rine_channel::RegionMapAnswer {
+        match query {
+            rine_channel::StateQuery::RegionMap { max_rows } => {
+                crate::state::region_map_answer(max_rows)
+            }
+        }
+    }
+
     /// The run's inputs, for a driver that reads them back.
     pub fn guest_path(&self) -> &std::path::Path {
         &self.guest_path
@@ -306,7 +325,7 @@ impl GuestSession {
         #[cfg(feature = "dev")]
         let _dev_channel = rine_dev_bridge::DevBridge::init_from_env_with_observer_and_sink(
             "rine",
-            SnapshotObserver,
+            crate::state::SnapshotObserver,
             self.dev_sink.clone(),
         );
 
@@ -545,7 +564,7 @@ impl GuestSession {
             }
         );
         #[cfg(feature = "dev")]
-        track_memory_alloc(
+        crate::state::track_alloc(
             image.base().as_usize() as u64,
             image.size() as u64,
             "PE Image",
@@ -674,7 +693,7 @@ impl GuestSession {
         // their entry point instead of calling ExitProcess.
         #[cfg(feature = "dev")]
         if let Some(bridge) = _dev_channel.as_ref() {
-            emit_memory_snapshot_ready(bridge);
+            crate::state::emit_snapshot_at_exit(bridge);
             bridge.send(&rine_channel::DevEvent::ProcessExited { exit_code });
             bridge.shutdown();
         }
@@ -765,6 +784,11 @@ impl GuestSession {
                     // events beyond the launcher's in-process ones.
                     if let Ok(mut receiver) = rine_channel::DevReceiver::bind(&relay_path) {
                         while let Ok(event) = receiver.recv() {
+                            // Rows the helper streams fold into the
+                            // session's state provider beside the sinks:
+                            // the driver's region-map queries keep their
+                            // live rows through the relay (issue #72).
+                            crate::state::fold_relayed_event(&event);
                             bridge.send(&event);
                         }
                     }
@@ -1107,177 +1131,6 @@ fn register_required_dynamic_providers(
     }
 
     Ok(())
-}
-
-#[cfg(feature = "dev")]
-#[derive(Debug, Clone)]
-struct TrackedMemoryRegion {
-    address: u64,
-    size: u64,
-    source: String,
-}
-
-#[cfg(feature = "dev")]
-static MEMORY_REGIONS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<u64, TrackedMemoryRegion>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-#[cfg(feature = "dev")]
-#[derive(Debug, serde::Serialize)]
-struct SnapshotRegion {
-    address: u64,
-    size: u64,
-    source: String,
-    file_offset: u64,
-}
-
-#[cfg(feature = "dev")]
-#[derive(Debug, serde::Serialize)]
-struct SnapshotManifest {
-    format: String,
-    pid: u32,
-    created_unix_ms: u128,
-    region_count: usize,
-    total_bytes: u64,
-    regions: Vec<SnapshotRegion>,
-}
-
-#[cfg(feature = "dev")]
-fn track_memory_alloc(address: u64, size: u64, source: &str) {
-    if address == 0 || size == 0 {
-        return;
-    }
-    MEMORY_REGIONS.lock().unwrap().insert(
-        address,
-        TrackedMemoryRegion {
-            address,
-            size,
-            source: source.to_owned(),
-        },
-    );
-}
-
-#[cfg(feature = "dev")]
-fn track_memory_free(address: u64) {
-    MEMORY_REGIONS.lock().unwrap().remove(&address);
-}
-
-#[cfg(feature = "dev")]
-fn write_memory_snapshot_files() -> Option<(String, String, usize, u64)> {
-    let regions: Vec<TrackedMemoryRegion> = {
-        let guard = MEMORY_REGIONS.lock().ok()?;
-        let mut items = guard.values().cloned().collect::<Vec<_>>();
-        items.sort_by_key(|r| r.address);
-        items
-    };
-
-    if regions.is_empty() {
-        return None;
-    }
-
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_millis();
-    let pid = std::process::id();
-    let out_dir = std::env::temp_dir().join(format!("rine-memory-snapshot-{pid}-{ts}"));
-    std::fs::create_dir_all(&out_dir).ok()?;
-
-    let bin_path = out_dir.join("snapshot.bin");
-    let json_path = out_dir.join("snapshot.json");
-
-    let mut bin_file = std::fs::File::create(&bin_path).ok()?;
-    let mut manifest_regions = Vec::with_capacity(regions.len());
-    let mut offset = 0u64;
-
-    for region in regions {
-        if region.size == 0 {
-            continue;
-        }
-
-        let size = region.size as usize;
-        // SAFETY: Regions are tracked from successful alloc events and are expected
-        // to remain valid while marked active.
-        let bytes = unsafe { std::slice::from_raw_parts(region.address as *const u8, size) };
-        if bin_file.write_all(bytes).is_err() {
-            continue;
-        }
-
-        manifest_regions.push(SnapshotRegion {
-            address: region.address,
-            size: region.size,
-            source: region.source,
-            file_offset: offset,
-        });
-        offset = offset.saturating_add(region.size);
-    }
-
-    if manifest_regions.is_empty() {
-        return None;
-    }
-
-    let manifest = SnapshotManifest {
-        format: "rine-memory-snapshot-v1".to_owned(),
-        pid,
-        created_unix_ms: ts,
-        region_count: manifest_regions.len(),
-        total_bytes: offset,
-        regions: manifest_regions,
-    };
-
-    let json = serde_json::to_vec_pretty(&manifest).ok()?;
-    std::fs::write(&json_path, json).ok()?;
-
-    Some((
-        json_path.to_string_lossy().into_owned(),
-        bin_path.to_string_lossy().into_owned(),
-        manifest.region_count,
-        manifest.total_bytes,
-    ))
-}
-
-#[cfg(feature = "dev")]
-fn emit_memory_snapshot_ready(sink: &dyn rine_dev_bridge::DevEventSink) {
-    if let Some((json_path, bin_path, region_count, total_bytes)) = write_memory_snapshot_files() {
-        sink.send_event(rine_channel::DevEvent::MemorySnapshotReady {
-            json_path,
-            bin_path,
-            region_count,
-            total_bytes,
-        });
-    }
-}
-
-#[cfg(feature = "dev")]
-struct SnapshotObserver;
-
-#[cfg(feature = "dev")]
-impl rine_dev_bridge::DevBridgeObserver for SnapshotObserver {
-    fn on_memory_allocated(
-        &self,
-        _sink: &dyn rine_dev_bridge::DevEventSink,
-        address: u64,
-        size: u64,
-        source: &str,
-    ) {
-        track_memory_alloc(address, size, source);
-    }
-
-    fn on_memory_freed(
-        &self,
-        _sink: &dyn rine_dev_bridge::DevEventSink,
-        address: u64,
-        size: u64,
-        source: &str,
-    ) {
-        let _ = (size, source);
-        track_memory_free(address);
-    }
-
-    fn on_process_exiting(&self, sink: &dyn rine_dev_bridge::DevEventSink, exit_code: i32) {
-        let _ = exit_code;
-        emit_memory_snapshot_ready(sink);
-    }
 }
 
 /// Stages the provenance this process will stamp: what build ran, what bytes
