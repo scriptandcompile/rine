@@ -245,6 +245,37 @@ impl GuestSession {
             rine_channel::StateQuery::RegionMap { max_rows } => {
                 crate::state::region_map_answer(max_rows)
             }
+            rine_channel::StateQuery::HandleTable { .. } => {
+                panic!(
+                    "the region-map method answers no handle-table query: ask query_handle_table"
+                )
+            }
+        }
+    }
+
+    /// Answer the handle-table query (issue #74, roadmap R8c) from the
+    /// session's state provider: every live handle with the kind the
+    /// handle traffic spelled and the detail it carries. The request
+    /// names its own row budget; rows order by handle value and cap at
+    /// that budget. The answer names its format version and the cap it
+    /// obeyed. The fold drops a handle the moment the run closes it, so
+    /// a query issued after a `CloseHandle` answers without the handle.
+    /// Call it from a driver thread while the run is in flight: the
+    /// provider store folds the run's handle traffic as it happens, and
+    /// stays process-wide until roadmap R10 moves it inside the session.
+    /// Requires the `dev` feature.
+    #[cfg(feature = "dev")]
+    pub fn query_handle_table(
+        &self,
+        query: rine_channel::StateQuery,
+    ) -> rine_channel::HandleTableAnswer {
+        match query {
+            rine_channel::StateQuery::RegionMap { .. } => {
+                panic!("the handle-table method answers no region-map query: ask query_region_map")
+            }
+            rine_channel::StateQuery::HandleTable { max_rows } => {
+                crate::state::handle_table_answer(max_rows)
+            }
         }
     }
 

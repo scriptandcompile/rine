@@ -137,7 +137,7 @@ fn answer_query(bytes: &[u8], handler: &QueryHandler) -> Option<QueryAnswer> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{QueryFrame, RegionMapAnswer, RegionRow};
+    use crate::{HandleRow, HandleTableAnswer, QueryFrame, RegionMapAnswer, RegionRow};
 
     fn region_map_handler(query: StateQuery) -> Result<StateAnswer, String> {
         match query {
@@ -147,6 +147,16 @@ mod tests {
                         address: 0x1000,
                         size: 4096,
                         source: "VirtualAlloc".to_owned(),
+                    }],
+                    max_rows,
+                )))
+            }
+            StateQuery::HandleTable { max_rows } => {
+                Ok(StateAnswer::HandleTable(HandleTableAnswer::capped(
+                    vec![HandleRow {
+                        handle: 0x100,
+                        kind: "Event".to_owned(),
+                        detail: "manual-reset".to_owned(),
                     }],
                     max_rows,
                 )))
@@ -174,6 +184,34 @@ mod tests {
             } => {
                 assert_eq!(map.cap, 4, "the answer obeys the budget the query declared");
                 assert_eq!(map.rows.len(), 1);
+            }
+            other => panic!("the query answers: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_handle_table_query_frame_gets_its_typed_answer_back() {
+        let frame = serde_json::to_vec(&QueryFrame {
+            id: 11,
+            query: StateQuery::HandleTable { max_rows: 4 },
+        })
+        .expect("the frame serializes");
+        let answer = answer_query(&frame, &handler())
+            .expect("the handle-table answer lands beside the events");
+        match answer {
+            QueryAnswer::Answer {
+                id: 11,
+                answer: StateAnswer::HandleTable(ref table),
+            } => {
+                assert_eq!(
+                    table.cap, 4,
+                    "the answer obeys the budget the query declared"
+                );
+                assert_eq!(table.rows.len(), 1);
+                assert_eq!(
+                    table.rows[0].kind, "Event",
+                    "the row carries the kind the traffic spelled"
+                );
             }
             other => panic!("the query answers: {other:?}"),
         }

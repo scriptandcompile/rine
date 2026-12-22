@@ -8,7 +8,8 @@
 mod provider;
 
 pub use provider::{
-    SnapshotObserver, emit_snapshot_at_exit, fold_relayed_event, region_map_answer, track_alloc,
+    SnapshotObserver, emit_snapshot_at_exit, fold_relayed_event, handle_table_answer,
+    region_map_answer, track_alloc,
 };
 
 use std::io;
@@ -45,6 +46,22 @@ impl<F: Fn(DevEvent) + Send + Sync> DevEventSink for F {
 }
 
 pub trait DevBridgeObserver: Send + Sync + 'static {
+    /// The run inserted a handle into the kernel-object handle table
+    /// (issue #74, roadmap R8c): the kind names the handle space the
+    /// object came from, and the detail is the free text the API spelled
+    /// beside it.
+    fn on_handle_created(
+        &self,
+        _sink: &dyn DevEventSink,
+        _handle: i64,
+        _kind: &str,
+        _detail: &str,
+    ) {
+    }
+
+    /// The run closed a handle it had inserted (issue #74, roadmap R8c).
+    fn on_handle_closed(&self, _sink: &dyn DevEventSink, _handle: i64) {}
+
     fn on_memory_allocated(
         &self,
         _sink: &dyn DevEventSink,
@@ -85,14 +102,18 @@ impl DevEventSink for SocketSender {
 }
 
 /// Answer one inbound query frame from the provider store beside the
-/// channel (issue #73, roadmap R8b): the region map answers with the
-/// live rows this runtime owns, in the very struct the embedding lane
-/// returns. A query this runtime does not know names here its reason,
-/// and the reader writes that refusal back instead of dropping it.
+/// channel (issue #73, roadmap R8b): the region map and the handle table
+/// answer with the live rows this runtime owns, in the very structs the
+/// embedding lane returns. A query this runtime does not know names here
+/// its reason, and the reader writes that refusal back instead of
+/// dropping it.
 fn answer_state_query(query: StateQuery) -> Result<StateAnswer, String> {
     match query {
         StateQuery::RegionMap { max_rows } => {
             Ok(StateAnswer::RegionMap(region_map_answer(max_rows)))
+        }
+        StateQuery::HandleTable { max_rows } => {
+            Ok(StateAnswer::HandleTable(handle_table_answer(max_rows)))
         }
     }
 }
@@ -260,6 +281,8 @@ fn provider_hook_boxed() -> *mut dyn rine_types::dev_hooks::DevHook {
 
 impl DevHook for ChannelDevHook {
     fn on_handle_created(&self, handle: i64, kind: &str, detail: &str) {
+        self.observer
+            .on_handle_created(&self.bridge, handle, kind, detail);
         self.bridge.send_event(DevEvent::HandleCreated {
             handle,
             kind: kind.to_owned(),
@@ -268,6 +291,7 @@ impl DevHook for ChannelDevHook {
     }
 
     fn on_handle_closed(&self, handle: i64) {
+        self.observer.on_handle_closed(&self.bridge, handle);
         self.bridge.send_event(DevEvent::HandleClosed { handle });
     }
 

@@ -196,6 +196,10 @@ pub enum StateQuery {
     /// [`RegionMapAnswer`], and `max_rows` declares that answer's row
     /// budget.
     RegionMap { max_rows: usize },
+    /// Ask for the run's live handle table: the provider answers with a
+    /// [`HandleTableAnswer`], and `max_rows` declares that answer's row
+    /// budget (issue #74, roadmap R8c).
+    HandleTable { max_rows: usize },
 }
 
 /// One live region of the guest's address space, as the run's alloc/free
@@ -243,6 +247,52 @@ impl RegionMapAnswer {
     }
 }
 
+/// One live handle in the run's kernel-object handle space, as the run's
+/// handle-created/closed traffic recorded it: the handle value, the kind
+/// the creation spelled, and the detail that traffic carries (issue #74,
+/// roadmap R8c).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandleRow {
+    pub handle: i64,
+    pub kind: String,
+    pub detail: String,
+}
+
+/// The handle-table query's answer: live rows ordered by handle value,
+/// capped at the query's declared row budget (issue #74, roadmap R8c).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandleTableAnswer {
+    /// The format version the handle-table query names for its answer.
+    pub format: String,
+    /// The row budget the query declared, named by the answer beside it.
+    pub cap: usize,
+    /// The rows that fit into the answer.
+    pub rows: Vec<HandleRow>,
+    /// How many live handles the provider held before the cap: a consumer
+    /// reads a truncated answer when this exceeds `rows.len()`.
+    pub total_rows: usize,
+}
+
+impl HandleTableAnswer {
+    /// The version of the handle-table answer's format.
+    pub const FORMAT: &'static str = "rine-handle-table-v1";
+
+    /// Build the answer from the provider's live handles: ordered by
+    /// handle value and capped at the query's `max_rows` budget.
+    pub fn capped(rows: Vec<HandleRow>, max_rows: usize) -> Self {
+        let total_rows = rows.len();
+        let mut rows = rows;
+        rows.sort_by_key(|row| row.handle);
+        rows.truncate(max_rows);
+        Self {
+            format: Self::FORMAT.to_owned(),
+            cap: max_rows,
+            rows,
+            total_rows,
+        }
+    }
+}
+
 // ── State query frames (issue #73, roadmap R8b) ─────────────────────────
 // The same queries ride the connection the events already stream on,
 // spelled as frames beside them: the consumer writes a query frame,
@@ -263,6 +313,7 @@ pub struct QueryFrame {
 #[serde(rename_all = "snake_case")]
 pub enum StateAnswer {
     RegionMap(RegionMapAnswer),
+    HandleTable(HandleTableAnswer),
 }
 
 /// One answer frame on the dev connection: either the typed answer, or a
@@ -291,6 +342,87 @@ mod tests {
             size,
             source: source.to_owned(),
         }
+    }
+
+    fn handle_row(handle: i64, kind: &str, detail: &str) -> HandleRow {
+        HandleRow {
+            handle,
+            kind: kind.to_owned(),
+            detail: detail.to_owned(),
+        }
+    }
+
+    #[test]
+    fn handle_table_answer_caps_at_the_query_budget_and_names_the_cap() {
+        let answer = HandleTableAnswer::capped(
+            vec![
+                handle_row(0x104, "Mutex", "(unnamed)"),
+                handle_row(0x100, "Event", "manual-reset"),
+                handle_row(-1, "Process", "pid=4242, exe=guest.exe"),
+            ],
+            2,
+        );
+        assert_eq!(answer.cap, 2, "the answer names the budget it obeyed");
+        assert_eq!(answer.total_rows, 3, "the store held three handles");
+        let handles: Vec<i64> = answer.rows.iter().map(|row| row.handle).collect();
+        assert_eq!(
+            handles,
+            [-1, 0x100],
+            "rows order by handle value, then the cap keeps the front"
+        );
+    }
+
+    #[test]
+    fn handle_table_answer_carries_its_format_version_and_names_no_guest_bytes() {
+        let answer = HandleTableAnswer::capped(vec![handle_row(0x100, "Event", "manual-reset")], 8);
+        let json = serde_json::to_value(&answer).expect("the answer serializes");
+        assert_eq!(
+            json["format"], "rine-handle-table-v1",
+            "the answer carries its format version"
+        );
+        assert_eq!(json["cap"], 8);
+        assert_eq!(json["total_rows"], 1);
+        // One row's fields are its typed state: the handle, its kind, and
+        // the detail the traffic spelled. No field can carry guest bytes.
+        let mut keys: Vec<&str> = json["rows"][0]
+            .as_object()
+            .expect("a row object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["detail", "handle", "kind"]);
+        assert_eq!(json["rows"][0]["kind"], "Event");
+        assert_eq!(json["rows"][0]["detail"], "manual-reset");
+    }
+
+    #[test]
+    fn handle_table_query_round_trips_beside_the_dev_events() {
+        let query = StateQuery::HandleTable { max_rows: 4 };
+        let json = serde_json::to_string(&query).expect("the query serializes");
+        assert_eq!(
+            serde_json::from_str::<StateQuery>(&json).expect("the query round-trips"),
+            query
+        );
+    }
+
+    #[test]
+    fn a_handle_table_answer_frame_carries_the_typed_answer() {
+        let answer = QueryAnswer::Answer {
+            id: 9,
+            answer: StateAnswer::HandleTable(HandleTableAnswer::capped(
+                vec![handle_row(0x100, "Event", "manual-reset")],
+                8,
+            )),
+        };
+        let json = serde_json::to_value(&answer).expect("the answer frame serializes");
+        assert_eq!(json["type"], "query_answer");
+        assert_eq!(json["id"], 9);
+        assert_eq!(
+            json["answer"]["handle_table"]["format"], "rine-handle-table-v1",
+            "the socket answer carries the very struct the embedding lane returns"
+        );
+        assert!(json["answer"]["handle_table"]["rows"].is_array());
     }
 
     #[test]

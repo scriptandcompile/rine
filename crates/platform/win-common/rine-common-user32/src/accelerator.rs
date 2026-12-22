@@ -95,6 +95,14 @@ pub fn load_accelerators(instance: HINSTANCE, resource_id: u16) -> HACCEL {
     let handle = handle_table().insert(HandleEntry::AcceleratorTable(entries));
     let haccel = HACCEL::from_raw(handle.as_raw() as usize);
 
+    // The handle table query folds the run's handle traffic (issue #74,
+    // roadmap R8c), so the accelerator table answers as a live handle too.
+    rine_types::dev_notify!(on_handle_created(
+        handle.as_raw() as i64,
+        "AcceleratorTable",
+        &format!("resource id={resource_id}")
+    ));
+
     ACCELERATOR_CACHE.lock().unwrap().insert(cache_key, haccel);
     haccel
 }
