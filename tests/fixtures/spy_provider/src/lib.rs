@@ -119,33 +119,52 @@ unsafe impl Sync for NamePtr {}
 // entrypoint: the host reads it once per provider load, nothing else here.
 static DLL_NAMES: [NamePtr; 1] = [NamePtr(c"kernel32.dll".as_ptr())];
 
-// This library's one export table, owned the same way: the two call-through
-// entries it declares, copied into the registry at load and read beside it.
-static EXPORTS: [DynamicProviderExportV2; 2] = [
-    DynamicProviderExportV2 {
-        dll_name: c"kernel32.dll".as_ptr(),
-        export_name: c"GetVersion".as_ptr(),
-        ordinal: 0,
-        kind: DynamicProviderExportKind::NamedFunction,
-        status: DynamicProviderExportStatus::Implemented,
-        target: spy_get_version as *const (),
-        role: DynamicProviderExportRole::CallThrough,
-        original_slot: &SPY_GET_VERSION_ORIGINAL as *const AtomicUsize as *mut *const (),
-    },
-    // The argument lane: the host fills this slot with the built-in's
-    // `Sleep`, the first-resolved winner for the export the v1 provider
-    // never supplies.
-    DynamicProviderExportV2 {
-        dll_name: c"kernel32.dll".as_ptr(),
-        export_name: c"Sleep".as_ptr(),
-        ordinal: 0,
-        kind: DynamicProviderExportKind::NamedFunction,
-        status: DynamicProviderExportStatus::Implemented,
-        target: spy_sleep as *const (),
-        role: DynamicProviderExportRole::CallThrough,
-        original_slot: &SPY_SLEEP_ORIGINAL as *const AtomicUsize as *mut *const (),
-    },
-];
+// This library's one export table, built once per load beside the two
+// call-through entries it declares. The `GetVersion` spy rides the
+// `recorded_export!` wrapper (issue #63): the wrapper records one `ApiCall`
+// event with the `spy` tag naming the call-through lane, and the v1
+// provider it tail-calls stays bare, so the guest's call records exactly
+// one event. The `Sleep` spy stays bare itself: the built-in's own
+// recording wrapper sits under its tail call and records that lane's one
+// event with the DLL's own tag.
+macro_rules! wrapped_call_through_entries {
+    ($abi:literal) => {
+        vec![
+            DynamicProviderExportV2 {
+                dll_name: c"kernel32.dll".as_ptr(),
+                export_name: c"GetVersion".as_ptr(),
+                ordinal: 0,
+                kind: DynamicProviderExportKind::NamedFunction,
+                status: DynamicProviderExportStatus::Implemented,
+                target: rine_dlls::recorded_export!(
+                    "kernel32.dll",
+                    "GetVersion",
+                    "spy",
+                    scalar,
+                    $abi,
+                    spy_get_version
+                ) as *const (),
+                role: DynamicProviderExportRole::CallThrough,
+                original_slot: &SPY_GET_VERSION_ORIGINAL as *const AtomicUsize as *mut *const (),
+            },
+            // The argument lane: the host fills this slot with the built-in's
+            // `Sleep`, the first-resolved winner for the export the v1
+            // provider never supplies.
+            DynamicProviderExportV2 {
+                dll_name: c"kernel32.dll".as_ptr(),
+                export_name: c"Sleep".as_ptr(),
+                ordinal: 0,
+                kind: DynamicProviderExportKind::NamedFunction,
+                status: DynamicProviderExportStatus::Implemented,
+                target: spy_sleep as *const (),
+                role: DynamicProviderExportRole::CallThrough,
+                original_slot: &SPY_SLEEP_ORIGINAL as *const AtomicUsize as *mut *const (),
+            },
+        ]
+    };
+}
+
+static EXPORTS: std::sync::OnceLock<Vec<DynamicProviderExportV2>> = std::sync::OnceLock::new();
 
 /// The v2 entrypoint, spelling the descriptor this library's statics carry.
 #[unsafe(no_mangle)]
@@ -153,13 +172,25 @@ pub extern "C" fn rine_dynamic_provider_v2() -> *const DynamicProviderDescriptor
     // The descriptor this image hands the host, owned by the entrypoint:
     // built once per load from the static tables above.
     static DESCRIPTOR: std::sync::OnceLock<DynamicProviderDescriptor> = std::sync::OnceLock::new();
-    DESCRIPTOR.get_or_init(|| DynamicProviderDescriptor {
-        abi_version: DYNAMIC_PROVIDER_ABI_VERSION_V2,
-        arch: DynamicProviderArch::current(),
-        provider_name: c"fixture-spy-provider".as_ptr(),
-        dll_count: DLL_NAMES.len(),
-        dll_names: DLL_NAMES.as_ptr() as *const *const std::ffi::c_char,
-        export_count: EXPORTS.len(),
-        exports: EXPORTS.as_ptr() as *const rine_dlls::DynamicProviderExport,
+    DESCRIPTOR.get_or_init(|| {
+        let exports = EXPORTS.get_or_init(|| {
+            #[cfg(target_arch = "x86_64")]
+            {
+                wrapped_call_through_entries!("win64")
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                wrapped_call_through_entries!("stdcall")
+            }
+        });
+        DynamicProviderDescriptor {
+            abi_version: DYNAMIC_PROVIDER_ABI_VERSION_V2,
+            arch: DynamicProviderArch::current(),
+            provider_name: c"fixture-spy-provider".as_ptr(),
+            dll_count: DLL_NAMES.len(),
+            dll_names: DLL_NAMES.as_ptr() as *const *const std::ffi::c_char,
+            export_count: exports.len(),
+            exports: exports.as_ptr() as *const rine_dlls::DynamicProviderExport,
+        }
     })
 }

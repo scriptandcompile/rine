@@ -17,62 +17,11 @@
 //! Issue #43: a diverging export (`ExitProcess`) records before its
 //! call-through, so the event lands on the same run that the export ends.
 
-use std::time::Duration;
-
 use rine_channel::DevEvent;
 
-use super::common::{fixture, fixture_arch, run_rine_with_env, unique_temp_dir, x86_helper};
-
-/// Runs the fixture beside a bound dev socket, collecting every event the
-/// run streams, following the pattern the fault-record lane set.
-struct Capture {
-    exit_code: Option<i32>,
-    stdout_text: String,
-    events: Vec<DevEvent>,
-}
-
-fn run_captured(fixture_name: &str) -> Capture {
-    let socket_dir = unique_temp_dir("api-call-socket");
-    let socket = socket_dir.join("dev.sock");
-    let receiver = std::thread::spawn({
-        let socket = socket.clone();
-        move || {
-            let receiver = rine_channel::DevReceiver::bind(&socket).expect("dev socket connection");
-            receiver
-                .into_stream()
-                .filter_map(|event| event.ok())
-                .collect::<Vec<_>>()
-        }
-    });
-    while !socket.exists() {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let output = run_rine_with_env(
-        &fixture(fixture_name),
-        &[],
-        &[("RINE_DEV_SOCKET", socket.to_str().unwrap())],
-    );
-    let events = receiver.join().expect("the dev socket reader");
-    Capture {
-        exit_code: output.status.code(),
-        stdout_text: String::from_utf8_lossy(&output.stdout).into_owned(),
-        events,
-    }
-}
-
-/// The `ApiCall` events for one DLL export, in the order the run streamed.
-fn api_calls<'a>(events: &'a [DevEvent], dll: &str, name: &str) -> Vec<&'a DevEvent> {
-    events
-        .iter()
-        .filter(|event| {
-            matches!(
-                event,
-                DevEvent::ApiCall { dll: call_dll, name: call_name, .. }
-                    if call_dll == dll && call_name == name
-            )
-        })
-        .collect()
-}
+use super::common::{
+    api_calls, fixture, fixture_arch, run_captured, run_rine_with_env, x86_helper,
+};
 
 #[test]
 fn an_implemented_call_lands_one_full_api_call_event() {

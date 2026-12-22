@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rine_channel::DevEvent;
+
 pub const DEFAULT_FIXTURE_ARCH: &str = "x64";
 
 pub fn workspace_root() -> PathBuf {
@@ -275,4 +277,69 @@ pub fn make_executable(path: &Path) {
     let mut perms = metadata.permissions();
     perms.set_mode(0o755);
     std::fs::set_permissions(path, perms).expect("failed to chmod helper script");
+}
+
+/// A captured run beside a bound dev socket: exit code, the guest's stdout,
+/// and every event the run streamed, following the pattern the fault-record
+/// lane set. The `ApiCall` recording lane (issue #34) and the hook-lane
+/// tests (issue #63) stream their events through here.
+pub struct Capture {
+    pub exit_code: Option<i32>,
+    pub stdout_text: String,
+    pub events: Vec<rine_channel::DevEvent>,
+}
+
+/// Runs the named fixture beside a bound dev socket, collecting every event
+/// the run streams.
+pub fn run_captured(fixture_name: &str) -> Capture {
+    run_captured_with_env(fixture_name, &[], &[])
+}
+
+/// Runs the fixture beside a bound dev socket, this variant handing the run
+/// its extra arguments and environment: the provider-hook tests stage their
+/// config file through the `--config` argument while they ride the socket.
+pub fn run_captured_with_env(
+    fixture_name: &str,
+    extra_args: &[&str],
+    envs: &[(&str, &str)],
+) -> Capture {
+    let socket_dir = unique_temp_dir("api-call-socket");
+    let socket = socket_dir.join("dev.sock");
+    let receiver = std::thread::spawn({
+        let socket = socket.clone();
+        move || {
+            let receiver = rine_channel::DevReceiver::bind(&socket).expect("dev socket connection");
+            receiver
+                .into_stream()
+                .filter_map(|event| event.ok())
+                .collect::<Vec<_>>()
+        }
+    });
+    while !socket.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut all_envs: Vec<(&str, &str)> = envs.to_vec();
+    let socket_path = socket.to_str().expect("a temp path that is plain UTF-8");
+    all_envs.push(("RINE_DEV_SOCKET", socket_path));
+    let output = run_rine_with_env(&fixture(fixture_name), extra_args, &all_envs);
+    let events = receiver.join().expect("the dev socket reader");
+    Capture {
+        exit_code: output.status.code(),
+        stdout_text: String::from_utf8_lossy(&output.stdout).into_owned(),
+        events,
+    }
+}
+
+/// The `ApiCall` events for one DLL export, in the order the run streamed.
+pub fn api_calls<'a>(events: &'a [DevEvent], dll: &str, name: &str) -> Vec<&'a DevEvent> {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                DevEvent::ApiCall { dll: call_dll, name: call_name, .. }
+                    if call_dll == dll && call_name == name
+            )
+        })
+        .collect()
 }

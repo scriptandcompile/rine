@@ -39,7 +39,6 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
-| R6 | **Provider ABI as hook/mock framework** — per-export overrides and call-through spies | `rine-dlls`, `rine-runtime-core`, `rine-types` | R2 | hooked-export ApiCall maturity tags (#63): the hook answers carry their tag onto the dev socket |
 | R7 | **Embedding API** — a typed session builder for driving rine from Rust | `rine` (lib target) | R4, R5 | API sketch mirroring `run.rs:347-546` as a struct |
 | R8 | **State snapshots + queries** — handles, regions and registries become answers on the dev socket | `rine-runtime-core`, `rine-types`, `rine-channel` | R4 | define the query schema; region-map dump first |
 | R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | license check + port of `kernel32` thread tests |
@@ -139,6 +138,17 @@ override** and a typed **call-through spy** (wrap one export, keep the
 DLL's rest); wire `DllConfig { search_order, force_stub }` (`config.rs:181`,
 parsed but never read) so a DLL can be forced to stub mode from config;
 post-load IAT re-patch utility for tests that hook after bind.
+
+Landed (#57–#63): an override entry owns a slot ahead of the DLL's own
+export, and an ordinal-keyed entry answers a guest that binds the export by
+import-table number or `GetProcAddress`' MAKEINTRESOURCE argument; a
+call-through spy tail-calls the winner the registry resolved first, written
+into the entry's original-function slot at resolve time; `dll.force_stub`
+forces a whole DLL onto the fallback stub, whose disposition the run obeys;
+a provider registered after the bind re-patches the guest's bound import
+table; and a hooked export rides the recording wrapper, its `ApiCall` event
+tagged `override` or `spy` for the hook lane beside the built-in lanes'
+`implemented`/`partial`/`stubbed` tags.
 
 ### R7 — Embedding API
 

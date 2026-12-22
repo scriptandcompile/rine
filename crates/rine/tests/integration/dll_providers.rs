@@ -18,13 +18,21 @@
 //! wrap one export while the DLL's own implementation still answers, the
 //! `spy_provider` guest printing the supplier's answer behind the spy and
 //! the spy's own log naming the arguments it watched.
+//!
+//! The issue #63 lane: a hooked export — an override entry, a spy — rides
+//! the recording wrapper issues #34 and #35 register for built-in exports,
+//! so the dev socket sees the same `ApiCall` event for it. The event's
+//! maturity tag names the hook lane.
 
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
+use rine_channel::DevEvent;
+
 use super::common::{
-    fixture, fixture_arch, run_rine_with_env, unique_temp_dir, workspace_root, x86_helper,
+    api_calls, fixture, fixture_arch, run_captured_with_env, run_rine_with_env, unique_temp_dir,
+    workspace_root, x86_helper,
 };
 
 /// The word the `dll_provider` guest prints when the fixture provider answers
@@ -722,5 +730,242 @@ fn the_same_guest_keeps_its_bound_answers_without_a_late_provider() {
             .find(line)
             .unwrap_or_else(|| panic!("the guest's own output must name {line}, got: {stdout}"));
         position += found + line.len();
+    }
+}
+
+// The issue #63 lane: hooked exports ride the recording wrapper. A guest
+// call to an overridden or spied export lands the same `ApiCall` event on
+// the dev socket, carrying the export's name, scalar slots, and return
+// value. The maturity tag names the hook lane, beside the implemented,
+// partial, and stubbed tags the built-in lanes already carry.
+
+/// The packed version the fixture override provider answers its named
+/// override entry with: the event's widened return slot.
+const OVERRIDE_VERSION_EVENT: u64 = 0x2132_2221;
+
+/// The sentinel pid the fixture override provider answers its ordinal-keyed
+/// entry with (issue #59's number lane): the event's widened return slot.
+const OVERRIDE_PID_EVENT: u64 = 0x1234_5678;
+
+/// The v1 fixture provider's `PROVIDER_VERSION`, widened through the spy
+/// wrapper's return slot.
+const PROVIDER_VERSION_EVENT: u64 = 0x1222_3322;
+
+/// The `maturity` tag of one `ApiCall` event, for filtering events to a
+/// hook lane.
+fn maturity_of(event: &DevEvent) -> &str {
+    let DevEvent::ApiCall { maturity, .. } = event else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    maturity
+}
+
+/// The full shape one filtered `ApiCall` event carries: maturity tag, the
+/// run's scalar slots, and the widened return slot.
+fn event_shape(event: &DevEvent) -> (&str, &[u64], Option<u64>) {
+    let DevEvent::ApiCall {
+        maturity,
+        args,
+        retval,
+        ..
+    } = event
+    else {
+        unreachable!("api_calls filters ApiCall events")
+    };
+    (maturity.as_str(), args, *retval)
+}
+
+#[test]
+fn an_overridden_entry_call_lands_its_api_call_event_on_the_socket() {
+    // Every override entry — named and ordinal-keyed — registers its
+    // recording wrapper across the hook lane, so the guest's calls record
+    // `ApiCall` events naming the export and the lane, beside the events
+    // the untouched built-in exports record for their own calls.
+    require_x86_helper();
+    let config_dir = unique_temp_dir("override-socket-config");
+    // One provider, unstacked beside no v1 one, with `kernel32.dll` named
+    // in the search order so the override provider registers its slots
+    // ahead of the built-ins.
+    let config = stage_override_provider_config(&config_dir, false, true);
+    let config_arg = config.to_str().expect("a temp path that is plain UTF-8");
+    let home = unique_temp_dir("override-socket-home");
+    let scratch = unique_temp_dir("override-socket-scratch");
+    let record = unique_temp_dir("override-socket-record").join("run.json");
+
+    let capture = run_captured_with_env(
+        "override_provider",
+        &["--config", config_arg],
+        &hermetic_envs(&home, &scratch, &record),
+    );
+    assert_eq!(
+        capture.exit_code,
+        Some(0),
+        "the recorded override run must reach its guest, stdout:\n{}",
+        capture.stdout_text
+    );
+    for marker in [
+        OVERRIDE_ANSWER,
+        BUILTIN_SLOT_ANSWER,
+        NAMED_PID,
+        ORD61_SLOT,
+        GPA61_SLOT,
+        FORWARD_SLOT,
+    ] {
+        assert!(
+            capture.stdout_text.contains(marker),
+            "the wrapper must leave the guest its override answers (missing {marker}), got: {}",
+            capture.stdout_text
+        );
+    }
+
+    // The named override lane records its export, not the built-in it
+    // replaces: the guest's `GetVersion` import and the forwarder chain
+    // naming that export both land on the wrapped entry.
+    let version = api_calls(&capture.events, "kernel32.dll", "GetVersion");
+    assert_eq!(
+        version.len(),
+        2,
+        "exactly the two wrapped override calls, no other wrapper recording \
+         the export behind them"
+    );
+    let version_overrides: Vec<_> = version
+        .iter()
+        .filter(|event| maturity_of(event) == "override")
+        .collect();
+    assert_eq!(
+        version_overrides.len(),
+        2,
+        "one event for the named import and one for the forwarder chain, \
+         the built-in keeping no GetVersion slot here"
+    );
+    for &event in &version_overrides {
+        let (maturity, args, retval) = event_shape(event);
+        assert_eq!(maturity, "override", "the tag names the override lane");
+        assert!(args.is_empty(), "GetVersion takes no scalar slots");
+        assert_eq!(
+            retval,
+            Some(OVERRIDE_VERSION_EVENT),
+            "the override's answer widens into the event's return slot"
+        );
+    }
+
+    // The ordinal-keyed lane beside it: the guest's import-table number and
+    // `GetProcAddress`' MAKEINTRESOURCE argument both call the wrapped
+    // entry, which names its export in the event, while the built-in's own
+    // wrapped answers stay tagged `implemented`.
+    let pids = api_calls(&capture.events, "kernel32.dll", "GetCurrentProcessId");
+    assert_eq!(
+        pids.len(),
+        4,
+        "exactly the two wrapped ordinal-lane calls and the two untouched \
+         built-in calls, none recorded twice"
+    );
+    let pid_overrides: Vec<_> = pids
+        .iter()
+        .filter(|event| maturity_of(event) == "override")
+        .collect();
+    let pid_builtins: Vec<_> = pids
+        .iter()
+        .filter(|event| maturity_of(event) == "implemented")
+        .collect();
+    assert_eq!(
+        pid_overrides.len(),
+        2,
+        "one event for the ordinal import and one for the `GetProcAddress` call"
+    );
+    assert_eq!(
+        pid_builtins.len(),
+        2,
+        "the guest's two untouched built-in calls still record"
+    );
+    for &event in &pid_overrides {
+        let (_, args, retval) = event_shape(event);
+        assert!(
+            args.is_empty(),
+            "the ordinal override answers a no-argument export"
+        );
+        assert_eq!(
+            retval,
+            Some(OVERRIDE_PID_EVENT),
+            "the ordinal lane names its export and carries its answer to the socket"
+        );
+    }
+}
+
+#[test]
+fn a_call_through_a_spy_records_exactly_one_api_call_event_per_lane() {
+    // The `GetVersion` spy entry rides the wrapper over its spy: the wrapper
+    // records one event and the tail-called v1 provider stays bare. The
+    // `Sleep` spy stays bare under its tail call: the built-in's own
+    // wrapper under the spy records the one event, tagged `implemented`
+    // like every other built-in call.
+    require_x86_helper();
+    let config_dir = unique_temp_dir("spy-socket-config");
+    let config = stage_spy_provider_config(&config_dir);
+    let config_arg = config.to_str().expect("a temp path that is plain UTF-8");
+    let home = unique_temp_dir("spy-socket-home");
+    let scratch = unique_temp_dir("spy-socket-scratch");
+    let record = unique_temp_dir("spy-socket-record").join("run.json");
+
+    let capture = run_captured_with_env(
+        "spy_provider",
+        &["--config", config_arg],
+        &hermetic_envs(&home, &scratch, &record),
+    );
+    assert_eq!(
+        capture.exit_code,
+        Some(0),
+        "the recorded spy run must reach its guest, stdout:\n{}",
+        capture.stdout_text
+    );
+    for marker in [SPY_ORIGINAL_ANSWER, SPY_GUEST_PID_ANSWER, SLEPT_ANSWER] {
+        assert!(
+            capture.stdout_text.contains(marker),
+            "the wrapper must leave the spy answers untouched (missing {marker}), got: {}",
+            capture.stdout_text
+        );
+    }
+
+    // The wrapper over the spy: one event, named for the wrapped export,
+    // tagged for the spy lane, carrying the tail-called provider's answer.
+    let version = api_calls(&capture.events, "kernel32.dll", "GetVersion");
+    assert_eq!(
+        version.len(),
+        1,
+        "exactly one event, the wrapper over the spy recording once and the \
+         tail-called provider staying bare"
+    );
+    for &event in &version {
+        let (maturity, args, retval) = event_shape(event);
+        assert_eq!(maturity, "spy", "the tag names the call-through lane");
+        assert!(args.is_empty(), "GetVersion takes no scalar slots");
+        assert_eq!(
+            retval,
+            Some(PROVIDER_VERSION_EVENT),
+            "the DLL's own answer crosses the wrapper into the event"
+        );
+    }
+
+    // The wrapper under the spy's tail call: the built-in's own recording
+    // wrapper hands the one event, with its usual maturity tag.
+    let sleeps = api_calls(&capture.events, "kernel32.dll", "Sleep");
+    assert_eq!(
+        sleeps.len(),
+        1,
+        "exactly one event, the bare spy recording nothing and the built-in's \
+         wrapper under the tail call recording once"
+    );
+    for &event in &sleeps {
+        let (maturity, args, retval) = event_shape(event);
+        assert_eq!(
+            maturity, "implemented",
+            "the wrapper under the tail call keeps the DLL's own tag"
+        );
+        assert_eq!(
+            args,
+            &[7],
+            "the guest's argument reaches the wrapper as a slot"
+        );
+        assert!(retval.is_none(), "Sleep returns void");
     }
 }

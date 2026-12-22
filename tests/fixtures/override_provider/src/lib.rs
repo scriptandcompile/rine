@@ -62,46 +62,91 @@ unsafe impl Sync for NamePtr {}
 
 static DLL_NAMES: [NamePtr; 1] = [NamePtr(c"kernel32.dll".as_ptr())];
 
-static EXPORTS: [DynamicProviderExportV2; 2] = [
-    DynamicProviderExportV2 {
-        dll_name: c"kernel32.dll".as_ptr(),
-        export_name: c"GetVersion".as_ptr(),
-        ordinal: 0,
-        kind: DynamicProviderExportKind::NamedFunction,
-        status: DynamicProviderExportStatus::Implemented,
-        target: override_get_version as *const (),
-        role: DynamicProviderExportRole::Override,
-        // The call-through lane (issue #60) writes the original slot; an
-        // override has nothing to tail-call.
-        original_slot: std::ptr::null_mut(),
-    },
-    // The ordinal-keyed entry (issue #59): keyed by the number beside
-    // `GetCurrentProcessId`, it answers the guest that binds that export by
-    // import-table number or `GetProcAddress`' MAKEINTRESOURCE argument,
-    // while the name lane beside it keeps its supplier.
-    DynamicProviderExportV2 {
-        dll_name: c"kernel32.dll".as_ptr(),
-        export_name: std::ptr::null(),
-        ordinal: 61,
-        kind: DynamicProviderExportKind::OrdinalFunction,
-        status: DynamicProviderExportStatus::Implemented,
-        target: override_get_current_process_id as *const (),
-        role: DynamicProviderExportRole::Override,
-        original_slot: std::ptr::null_mut(),
-    },
-];
+// The override entries ride the `recorded_export!` wrapper (issue #63): the
+// wrapper registers ahead of the bare export, records one `ApiCall` event
+// with the export's name, scalar slots, answer, and the `override` tag
+// naming the hook lane, then hands the guest the override's own answer.
+// The wrapper vocabulary travels from the host crate beside the ABI struct,
+// and this fixture still spells the entry itself.
+
+/// Builds both entries, wrapping each bare override export in its recording
+/// wrapper. The `$abi` spelling follows the arch: `win64` beside the x64
+/// launcher, `stdcall` beside the i686 helper.
+macro_rules! wrapped_override_entries {
+    ($abi:literal) => {
+        vec![
+            DynamicProviderExportV2 {
+                dll_name: c"kernel32.dll".as_ptr(),
+                export_name: c"GetVersion".as_ptr(),
+                ordinal: 0,
+                kind: DynamicProviderExportKind::NamedFunction,
+                status: DynamicProviderExportStatus::Implemented,
+                target: rine_dlls::recorded_export!(
+                    "kernel32.dll",
+                    "GetVersion",
+                    "override",
+                    scalar,
+                    $abi,
+                    override_get_version
+                ) as *const (),
+                role: DynamicProviderExportRole::Override,
+                // The call-through lane (issue #60) writes the original
+                // slot; an override has nothing to tail-call.
+                original_slot: std::ptr::null_mut(),
+            },
+            // The ordinal-keyed entry (issue #59): keyed by the number
+            // beside `GetCurrentProcessId`, it answers the guest that binds
+            // that export by import-table number or `GetProcAddress`'
+            // MAKEINTRESOURCE argument, while the name lane beside it keeps
+            // its supplier. Its wrapper names the export the number claims.
+            DynamicProviderExportV2 {
+                dll_name: c"kernel32.dll".as_ptr(),
+                export_name: std::ptr::null(),
+                ordinal: 61,
+                kind: DynamicProviderExportKind::OrdinalFunction,
+                status: DynamicProviderExportStatus::Implemented,
+                target: rine_dlls::recorded_export!(
+                    "kernel32.dll",
+                    "GetCurrentProcessId",
+                    "override",
+                    scalar,
+                    $abi,
+                    override_get_current_process_id
+                ) as *const (),
+                role: DynamicProviderExportRole::Override,
+                original_slot: std::ptr::null_mut(),
+            },
+        ]
+    };
+}
+
+/// The entries this library registers, built once per load beside the
+/// wrapper function pointers they carry.
+static EXPORTS: std::sync::OnceLock<Vec<DynamicProviderExportV2>> = std::sync::OnceLock::new();
 
 /// The v2 entrypoint, spelling the descriptor this library's statics carry.
 #[unsafe(no_mangle)]
 pub extern "C" fn rine_dynamic_provider_v2() -> *const DynamicProviderDescriptor {
     static DESCRIPTOR: std::sync::OnceLock<DynamicProviderDescriptor> = std::sync::OnceLock::new();
-    DESCRIPTOR.get_or_init(|| DynamicProviderDescriptor {
-        abi_version: DYNAMIC_PROVIDER_ABI_VERSION_V2,
-        arch: DynamicProviderArch::current(),
-        provider_name: c"fixture-override-provider".as_ptr(),
-        dll_count: DLL_NAMES.len(),
-        dll_names: DLL_NAMES.as_ptr() as *const *const std::ffi::c_char,
-        export_count: EXPORTS.len(),
-        exports: EXPORTS.as_ptr() as *const rine_dlls::DynamicProviderExport,
+    DESCRIPTOR.get_or_init(|| {
+        let exports = EXPORTS.get_or_init(|| {
+            #[cfg(target_arch = "x86_64")]
+            {
+                wrapped_override_entries!("win64")
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                wrapped_override_entries!("stdcall")
+            }
+        });
+        DynamicProviderDescriptor {
+            abi_version: DYNAMIC_PROVIDER_ABI_VERSION_V2,
+            arch: DynamicProviderArch::current(),
+            provider_name: c"fixture-override-provider".as_ptr(),
+            dll_count: DLL_NAMES.len(),
+            dll_names: DLL_NAMES.as_ptr() as *const *const std::ffi::c_char,
+            export_count: exports.len(),
+            exports: exports.as_ptr() as *const rine_dlls::DynamicProviderExport,
+        }
     })
 }
