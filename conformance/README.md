@@ -15,9 +15,10 @@ runner reads.
 ```
 
 Each `conformance/cases/*.c` becomes one
-`conformance/bin/x64/<name>.exe`. The lane **skips** when the binaries were
-never built or when `wine` is absent from `PATH` — the optional-prerequisite
-skip the x86 helper lane already tells.
+`conformance/bin/x64/<name>.exe`, and so does the vendored Wine case
+`conformance/wine/thread.c` (`wine_thread.exe`). The lane **skips** when
+the binaries were never built or when `wine` is absent from `PATH` — the
+optional-prerequisite skip the x86 helper lane already tells.
 
 ## Running the lane
 
@@ -90,9 +91,17 @@ A case must run unchanged under both engines:
 - A case that diverges on purpose needs a baseline entry beside it: without
   one the lane fails. Cut an entry only once the divergence is gone.
 
-## What is not here yet
+## The vendored Wine case
 
-Vendored Wine conformance sources arrive with the thread-port ticket — the
-license-audit pass and the provenance pin live there, not here. Wine's own
-`test.h` (`START_TEST`, `ok()`, `broken()`) comes with them. The x86 run
+`conformance/wine/` carries the one non-synthetic case (issue #83, roadmap
+R9c): Wine's `dlls/kernel32/tests/thread.c` beside the `wine/test.h` test
+framework it builds against. The case is vendored from a pinned upstream
+tag, under a license audit recorded **before** the bytes landed; the
+provenance README and the compile guards and trims the MinGW cross-build
+needs live beside the sources. The vendored header's `STANDALONE`
+machinery (`START_TEST`, `ok()`, `broken()`, `todo_wine`, `win_skip`)
+drives the ported case, so the case's output lines are the framework's
+own and read identically on both engines. The lane passes the registered
+test name `thread` to both engines as a guest argument, and the port's
+first divergences ride the baseline like any other case's. The x86 run
 through the rine32 helper is a later slice of R9.

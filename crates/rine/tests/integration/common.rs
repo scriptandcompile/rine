@@ -311,11 +311,7 @@ pub fn run_captured_with_env(
 /// Runs an arbitrary guest path beside a bound dev socket: the differential
 /// lane (issue #81) drives its built conformance cases through this seam of
 /// the CLI process, where a fixture name would pin them to the fixtures dir.
-pub fn run_captured_path(
-    binary: &Path,
-    extra_args: &[&str],
-    envs: &[(&str, &str)],
-) -> Capture {
+pub fn run_captured_path(binary: &Path, extra_args: &[&str], envs: &[(&str, &str)]) -> Capture {
     let socket_dir = unique_temp_dir("api-call-socket");
     let socket = socket_dir.join("dev.sock");
     let receiver = std::thread::spawn({

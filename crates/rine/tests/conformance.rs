@@ -84,11 +84,14 @@ struct WineCapture {
 
 /// Runs the case under `wine` with wine's own log noise silenced and a
 /// fresh temporary `WINEPREFIX`, so the reference capture stays clean and
-/// one run never reuses another's prefix.
-fn run_wine(wine: &Path, case: &Path) -> WineCapture {
+/// one run never reuses another's prefix. `case_args` are the guest
+/// arguments the case wants — empty for the synthetic cases, one test name
+/// for the vendored Wine case (issue #83).
+fn run_wine(wine: &Path, case: &Path, case_args: &[&str]) -> WineCapture {
     let prefix = common::unique_temp_dir("conformance-wineprefix");
     let mut cmd = Command::new(wine);
     cmd.arg(case);
+    cmd.args(case_args);
     cmd.env("WINEDEBUG", "-all");
     cmd.env("WINEPREFIX", &prefix);
     let output = common::run_with_bounded_time(cmd);
@@ -136,9 +139,7 @@ fn normalize_line(line: &str) -> String {
         .enumerate()
         .map(|(i, token)| match (is_pointer_shaped(token), collapse) {
             (true, _) => "0xptr".to_string(),
-            (false, Some(placeholder)) if i > 0 && is_number(token) => {
-                placeholder.to_string()
-            }
+            (false, Some(placeholder)) if i > 0 && is_number(token) => placeholder.to_string(),
             _ => token.to_string(),
         })
         .collect::<Vec<_>>()
@@ -148,7 +149,10 @@ fn normalize_line(line: &str) -> String {
 /// Normalizes a capture before the comparison (issue #81): pointer-shaped
 /// answers, thread and process ids, and clock-dependent answers collapse.
 fn normalize_capture(text: &str) -> String {
-    text.lines().map(normalize_line).collect::<Vec<_>>().join("\n")
+    text.lines()
+        .map(normalize_line)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The line-numbered pairs where the normalized captures answer differently,
@@ -277,11 +281,7 @@ fn unknown_baseline_entries(
 ) -> Vec<String> {
     baseline
         .iter()
-        .filter(|entry| {
-            !run_sites
-                .iter()
-                .any(|(case, _)| case == &entry.case)
-        })
+        .filter(|entry| !run_sites.iter().any(|(case, _)| case == &entry.case))
         .map(|entry| entry.label())
         .collect()
 }
@@ -296,9 +296,7 @@ fn stale_baseline_entries(
     baseline
         .iter()
         .filter(|entry| {
-            run_sites
-                .iter()
-                .any(|(case, _)| case == &entry.case)
+            run_sites.iter().any(|(case, _)| case == &entry.case)
                 && !run_sites
                     .iter()
                     .any(|(case, sites)| case == &entry.case && sites.contains(&entry.site))
@@ -465,7 +463,16 @@ fn differential_lane_diffs_each_built_case() {
         } else {
             None
         };
-        let mut rine_args: Vec<&str> = Vec::new();
+        // The vendored Wine case (issue #83) rides the framework main its
+        // vendored `wine/test.h` carries: like every Wine-native test binary,
+        // it takes its registered test name as a guest argument, and both
+        // engines have to hear the same argv to answer the same lines.
+        let case_args: &[&str] = if name == "wine_thread" {
+            &["thread"]
+        } else {
+            &[]
+        };
+        let mut rine_args: Vec<&str> = case_args.to_vec();
         let mut rine_envs: Vec<(&str, &str)> = Vec::new();
         if let Some((config, state, record)) = &flag_run {
             rine_args.push("--config");
@@ -475,7 +482,7 @@ fn differential_lane_diffs_each_built_case() {
             rine_envs.push(("RINE_STATE_DIR", state_dir));
             rine_envs.push(("RINE_RUN_RECORD", record_path));
         }
-        let wine_capture = run_wine(&wine, case);
+        let wine_capture = run_wine(&wine, case, case_args);
         let rine_capture = common::run_captured_path(case, &rine_args, &rine_envs);
 
         let wine_norm = normalize_capture(&wine_capture.stdout_text);

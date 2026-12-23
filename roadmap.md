@@ -39,7 +39,7 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
-| R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | license check + port of `kernel32` thread tests |
+| R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | the x86 run through the rine32 helper, then retiring baseline entries as the ported case's imports land |
 | R10 | **Per-session context** — the global registries move behind a session struct | `rine-types`, `rine-common-*`, `rine-runtime-core` | R7, R8 | inventory of the singletons with owners (audit-only PR) |
 | R11 | **Dashboard field maps** — PE headers and the fake TEB/PEB blocks name their bytes in the snapshot hex view | `rine-dev`, `rine`, `rine32` | R8 | loader computes the `{name, offset, size}` field list at map time |
 
@@ -233,6 +233,19 @@ onto the registry's fallback stub, so the default `terminate` disposition
 boots the rine side at a different exit code than wine's. Coverage work
 retires baseline entries: dropping an entry for a check site that still
 diverges fails the lane, so progress shows as a shrinking list.
+
+Landed as #83 (R9c): the first vendored Wine case runs differentially.
+`conformance/wine/` carries Wine's `dlls/kernel32/tests/thread.c` beside
+the `wine/test.h` framework header it needs, from a pinned upstream tag,
+under a per-file license audit recorded before the bytes landed and a
+provenance README that also lists every compile guard and trim keeping the
+case buildable under the MinGW cross-toolchain. The framework `STANDALONE`
+main drives the ported case on both engines — the lane hands each one the
+registered test name as a guest argument — and the port's first divergences
+land as baseline entries naming case and check site. rine's loader fails
+the case's import table at load time, so the rine side answers no stdout
+lines while wine's framework prints its test chatter. Entries retire line
+by line as the missing imports land.
 
 ### R10 — Per-session context
 

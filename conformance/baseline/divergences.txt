@@ -20,3 +20,63 @@ engine_answer stdout/line-2
 # gdi32!GetStockObject (stubbed import) and kernel32!GetDateFormatA
 # (stubbed ApiCall) among the exports the run crossed.
 fallback_stub exit
+
+# The vendored Wine thread case (issue #83, roadmap R9c): rine's loader
+# fails the import table at load time — a stack of kernel32 and msvcrt
+# imports the registry has never answered (CreateRemoteThread,
+# SuspendThread, _assert, setvbuf, acos, …) — so the rine side never
+# reaches the guest's main, exits 1, and answers no stdout lines, while
+# wine runs the named test to its own 49 lines and exit 3. Every entry
+# retires as the missing imports land: the stdout lines retire in the
+# order the two captures' lines agree again, and the exit entry with the
+# last one.
+wine_thread exit
+wine_thread stdout/line-1
+wine_thread stdout/line-2
+wine_thread stdout/line-3
+wine_thread stdout/line-4
+wine_thread stdout/line-5
+wine_thread stdout/line-6
+wine_thread stdout/line-7
+wine_thread stdout/line-8
+wine_thread stdout/line-9
+wine_thread stdout/line-10
+wine_thread stdout/line-11
+wine_thread stdout/line-12
+wine_thread stdout/line-13
+wine_thread stdout/line-14
+wine_thread stdout/line-15
+wine_thread stdout/line-16
+wine_thread stdout/line-17
+wine_thread stdout/line-18
+wine_thread stdout/line-19
+wine_thread stdout/line-20
+wine_thread stdout/line-21
+wine_thread stdout/line-22
+wine_thread stdout/line-23
+wine_thread stdout/line-24
+wine_thread stdout/line-25
+wine_thread stdout/line-26
+wine_thread stdout/line-27
+wine_thread stdout/line-28
+wine_thread stdout/line-29
+wine_thread stdout/line-30
+wine_thread stdout/line-31
+wine_thread stdout/line-32
+wine_thread stdout/line-33
+wine_thread stdout/line-34
+wine_thread stdout/line-35
+wine_thread stdout/line-36
+wine_thread stdout/line-37
+wine_thread stdout/line-38
+wine_thread stdout/line-39
+wine_thread stdout/line-40
+wine_thread stdout/line-41
+wine_thread stdout/line-42
+wine_thread stdout/line-43
+wine_thread stdout/line-44
+wine_thread stdout/line-45
+wine_thread stdout/line-46
+wine_thread stdout/line-47
+wine_thread stdout/line-48
+wine_thread stdout/line-49

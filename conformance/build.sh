@@ -34,4 +34,11 @@ while IFS= read -r -d '' src; do
     "$CC_X64" -o "$BIN_DIR/${name}.exe" "$src" -I"$FIXTURE_SRC" -O1 -static -mconsole -lgdi32
 done < <(find "$SRC_DIR" -type f -name '*.c' -print0 | sort -z)
 
+# The vendored Wine case (issue #83, roadmap R9c): the upstream source name
+# compiles unchanged under the STANDALONE test-framework main the vendored
+# wine/test.h carries. The exe is named for the port, so the lane and the
+# baseline name it unambiguously beside the synthetic cases.
+echo "  CC  [x64] wine/thread.c -> $BIN_DIR/wine_thread.exe"
+"$CC_X64" -o "$BIN_DIR/wine_thread.exe" "$REPO_ROOT/conformance/wine/thread.c" -I"$REPO_ROOT/conformance/wine/include" -DSTANDALONE -O1 -static -mconsole
+
 echo "Conformance cases built: $BIN_DIR"
