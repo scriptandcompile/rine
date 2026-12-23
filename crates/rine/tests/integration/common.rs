@@ -287,6 +287,10 @@ pub fn make_executable(path: &Path) {
 pub struct Capture {
     pub exit_code: Option<i32>,
     pub stdout_text: String,
+    // The differential lane (issue #81) reads the captured stderr in its own
+    // test target; no integration lane does, and this target's copy of the
+    // field would otherwise trip the dead-code lint.
+    #[allow(dead_code)]
     pub stderr_text: String,
     pub events: Vec<rine_channel::DevEvent>,
 }
