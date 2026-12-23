@@ -179,10 +179,11 @@ sniff replacement), then TLS/TEB scalars, then window/GDI once the traffic
 reports those registries. Plugin-image registry ownership stays R10's.
 
 Landed so far: the region-map answer (#72, #73 — R8a, R8b), the handle-table
-answer (#74 — R8c), the threads and children answers (#75 — R8d) and the TLS
-slots and fake TEB/PEB answers (#77 — R8f), each on both consumer lanes for
-both guest arches, and the dashboard memory tab reading its live rows from the
-region-map answer beside the manifest fields it names (#76 — R8e).
+answer (#74 — R8c), the threads and children answers (#75 — R8d), the TLS
+slots and fake TEB/PEB answers (#77 — R8f) and the richer region records the
+rows carry (#78 — R8g), each on both consumer lanes for both guest arches,
+and the dashboard memory tab reading its live rows from the region-map answer
+beside the manifest fields it names (#76 — R8e).
 
 ### R9 — Differential conformance runner
 
