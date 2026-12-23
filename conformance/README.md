@@ -26,9 +26,21 @@ optional-prerequisite skip the x86 helper lane already tells.
 cargo test -p rine --test conformance -- --nocapture
 ```
 
-The lane names each case, both engines' answers, and any diff lines, and
-writes raw captures plus `report.json` under `target/conformance/` for
-filing.
+The lane names each case, both engines' answers, and any diff lines. The
+machine-readable report and the raw captures kept beside it (issue #84)
+are the `RINE_CONFORMANCE_REPORT` knob's own artifacts: the env var names
+the report file's path verbatim, and the lane writes the report there,
+with each case entry carrying both engines' exit codes, the capture paths,
+the normalized diff lines, and the run's `ApiCall` trace rows with the
+wrappers' maturity tags beside the fallback-stub bindings.
+
+```sh
+RINE_CONFORMANCE_REPORT=$PWD/target/conformance/report.json \
+    cargo test -p rine --test conformance
+```
+
+Without the knob no report file is written and the human summary stands
+alone.
 
 ## The baseline of known divergences
 
@@ -69,7 +81,8 @@ particular wine build or rine coverage state:
   default `terminate` disposition boots the rine side at exit 134 while
   wine's guest exits clean; the lane stages the config (and the
   run-record destinations a flag config requires) beside the case's
-  captures under `target/conformance/`.
+  captures, and names the config in the report's `captures` rows beside
+  the report itself.
 
 ## Writing a case
 

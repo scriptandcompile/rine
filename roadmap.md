@@ -247,6 +247,19 @@ the case's import table at load time, so the rine side answers no stdout
 lines while wine's framework prints its test chatter. Entries retire line
 by line as the missing imports land.
 
+Landed as #84 (R9d): the divergence report became a machine-readable
+file. `RINE_CONFORMANCE_REPORT` names the report's path; with no path
+named no report file is written and the human summary stands alone. Beside
+the report the lane keeps each case's raw captures, and every case entry
+carries both engines' exit codes, the capture paths, the normalized diff
+lines, and the run's `ApiCall` trace rows — implemented, partial and
+stubbed lanes alike — beside the loader's rows binding imports onto stub
+lanes, where the registry counts a config-forced DLL's fallback stub as
+the `stubbed` row. The rows speak the baseline's `<case>:<check site>`
+keys, so a filed coverage bug and a baseline entry line up on the same
+key, and the fallback-stub case names its `--config` file beside the
+report that quotes it.
+
 ### R10 — Per-session context
 
 Move `HANDLE_TABLE`, `TLS_BITMAP`, `VIRTUAL_REGIONS`/`DEFAULT_HEAP`,

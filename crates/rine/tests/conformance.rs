@@ -2,8 +2,12 @@
 //! under `wine` once as the reference capture, then under rine through the
 //! CLI process seam beside the dev socket — and diffs the captures it
 //! collects (issue #81, roadmap R9a). The human summary names each case,
-//! both engines' answers, and any diff lines; raw captures and
-//! `report.json` stay under `target/conformance/` for filing.
+//! both engines' answers, and any diff lines; the machine-readable report
+//! and the raw captures kept beside it are the `RINE_CONFORMANCE_REPORT`
+//! knob's own artifacts — set it to a path and the lane writes its report
+//! there, each case entry carrying both engines' exit codes, the capture
+//! paths, the normalized diff lines, and the run's trace rows keyed by the
+//! baseline's case-plus-check-site keys (issue #84, roadmap R9d).
 //!
 //! Divergences the known-divergence baseline covers — `conformance/
 //! baseline/divergences.txt`, issue #82, roadmap R9b — are reported but do
@@ -22,6 +26,13 @@
 //! ```text
 //! cargo test -p rine --test conformance -- --nocapture
 //! ```
+//!
+//! Filing from the machine report asks for the knob (issue #84):
+//!
+//! ```text
+//! RINE_CONFORMANCE_REPORT=$PWD/target/conformance/report.json \
+//!     cargo test -p rine --test conformance
+//! ```
 
 // The differential lane reuses the integration lanes' process-seam and
 // dev-socket helpers; its unused halves of that module stay silent here.
@@ -33,8 +44,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use std::ffi::OsStr;
+
 use rine_channel::{DevEvent, DllSummary, ImportResolution, ImportResolutionKind};
 use serde::Serialize;
+
+/// The knob naming the machine report's path (issue #84): set to a path,
+/// the lane writes its JSON report there and keeps the raw captures beside
+/// it. Unset or empty, no report file is written at all — the human
+/// summary stands alone. The value names the report file's path verbatim,
+/// so a relative destination means the cargo test directory.
+const REPORT_ENV: &str = "RINE_CONFORMANCE_REPORT";
+
+/// The report destination the knob names: an empty value counts as unset,
+/// and every other value is the report file's path verbatim.
+fn report_destination(raw: Option<&OsStr>) -> Option<PathBuf> {
+    raw.filter(|path| !path.is_empty()).map(PathBuf::from)
+}
 
 /// Every built conformance guest binary, by case name. The build script
 /// discovers cases from sources, so the lane discovers them from build
@@ -257,6 +283,36 @@ fn baseline_covers(baseline: &[BaselineEntry], case: &str, site: &str) -> bool {
         .any(|entry| entry.case == case && entry.site == site)
 }
 
+/// The report's divergence rows for one case: one per divergence site,
+/// keyed `<case>:<check site>` the way the baseline spells its entries, so
+/// a filed coverage bug and the baseline entry line up on the same key
+/// (issue #84). The exit-code row names the exports the run crossed; a
+/// stdout row crosses nothing of its own.
+fn divergence_rows(
+    baseline: &[BaselineEntry],
+    case: &str,
+    sites: &[String],
+    crossed: &[String],
+) -> Vec<DivergenceRow> {
+    sites
+        .iter()
+        .map(|site| DivergenceRow {
+            baselined: baseline_covers(baseline, case, site),
+            key: format!("{case}:{site}"),
+            kind: if *site == "exit" {
+                "exit-code"
+            } else {
+                "stdout"
+            },
+            crosses: if *site == "exit" {
+                crossed.to_vec()
+            } else {
+                Vec::new()
+            },
+        })
+        .collect()
+}
+
 /// The divergence sites the baseline does not cover — the lane's actionable
 /// signal, each named `<case>:<check site>` the way the failing message
 /// names it (issue #82).
@@ -367,6 +423,65 @@ fn crossed_exports(events: &[DevEvent]) -> Vec<String> {
     named
 }
 
+/// The rine run's trace rows, in the order the dev socket streamed them:
+/// every `ApiCall` row the recording wrappers carried — the implemented,
+/// partial and stubbed lanes alike — beside the loader's rows binding
+/// imports onto stub lanes, where the fallback stub counts as the
+/// `stubbed` row for a config-forced DLL (issue #61) and an
+/// `unimplemented` row marks an import nothing bound at all. A
+/// fully-resolved import binding explains no divergence and stays out; the
+/// fallback stub records no call of its own, so its row carries no thread
+/// and no answer. A filed coverage bug names the exports it needs from
+/// these rows without a re-run (issue #84, roadmap R9d).
+fn trace_rows(events: &[DevEvent]) -> Vec<TraceRow> {
+    let mut rows = Vec::new();
+    for event in events {
+        match event {
+            DevEvent::ApiCall {
+                dll,
+                name,
+                maturity,
+                retval,
+                thread_id,
+                ..
+            } => {
+                rows.push(TraceRow {
+                    kind: "api-call",
+                    dll: dll.clone(),
+                    name: name.clone(),
+                    maturity: maturity.clone(),
+                    retval: *retval,
+                    thread_id: Some(*thread_id),
+                });
+            }
+            DevEvent::ImportsResolved { summaries, .. } => {
+                let summaries: &[DllSummary] = summaries;
+                for dll in summaries {
+                    let imports: &[ImportResolution] = &dll.imports;
+                    for import in imports {
+                        let maturity = match import.kind {
+                            ImportResolutionKind::Implemented => continue,
+                            ImportResolutionKind::Partial => "partial".to_string(),
+                            ImportResolutionKind::Stubbed => "stubbed".to_string(),
+                            ImportResolutionKind::Unimplemented => "unimplemented".to_string(),
+                        };
+                        rows.push(TraceRow {
+                            kind: "import-binding",
+                            dll: dll.dll_name.clone(),
+                            name: import.name.clone(),
+                            maturity,
+                            retval: None,
+                            thread_id: None,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    rows
+}
+
 #[derive(Serialize)]
 struct CaseReport {
     case: String,
@@ -378,25 +493,78 @@ struct CaseReport {
     rine_exit: Option<i32>,
     exit_match: bool,
     stdout_match: bool,
-    /// The divergence sites the case diverges at, each with the baseline's
-    /// answer beside it and — for the exit-code pass — the exports the run
-    /// crossed with their maturity tags.
+    /// The divergence sites the case diverges at, each keyed by the
+    /// baseline's `<case>:<check site>` key so a filed coverage bug and its
+    /// baseline entry line up — and with the exports the run crossed beside
+    /// the exit-code pass (issue #82).
     divergences: Vec<DivergenceRow>,
+    /// The rine run's trace rows — the `ApiCall` rows every maturity lane
+    /// the recording wrappers carried, beside the fallback-stub bindings —
+    /// kept beside the divergences they explain (issue #84, roadmap R9d).
+    trace_rows: Vec<TraceRow>,
+    /// The raw captures the lane keeps on disk beside the report, named for
+    /// a filed coverage bug to quote (issue #84).
+    captures: CaptureFiles,
     /// The rine run's `ApiCall` and other dev rows ride the capture; the
     /// filing human names the exports and maturity tags from them.
     rine_dev_events: usize,
     diff_lines: Vec<DiffRow>,
-    capture_dir: String,
 }
 
-/// One divergence's report row: the check site, whether the baseline covers
-/// it, and the exports crossed for the exit-code pass (issue #82).
+/// One divergence's report row: the baseline's case-plus-check-site key,
+/// whether the baseline covers it, and the exports crossed for the
+/// exit-code pass (issues #82 and #84).
 #[derive(Serialize)]
 struct DivergenceRow {
-    site: String,
+    key: String,
     kind: &'static str,
     baselined: bool,
     crosses: Vec<String>,
+}
+
+/// One trace row of the run the report files beside its case: an `ApiCall`
+/// row as the recording wrapper carried it — every maturity lane, in run
+/// order — beside the loader's rows binding imports onto stub lanes, where
+/// the registry counts a config-forced DLL's fallback stub as the
+/// `stubbed` row and an `unimplemented` row marks an import nothing bound
+/// at all (issue #84, roadmap R9d).
+#[derive(Serialize)]
+struct TraceRow {
+    kind: &'static str,
+    dll: String,
+    name: String,
+    maturity: String,
+    /// The wrapper's answer, or none for a diverging wrapper; the fallback
+    /// stub records no call of its own, so its row answers none at all.
+    retval: Option<u64>,
+    /// The thread the wrapper stamped; the fallback-stub row, no wrapper
+    /// ever carried one, answers nothing.
+    thread_id: Option<u32>,
+}
+
+/// The raw captures the lane writes to disk beside the report it quotes
+/// them, plus the run config the fallback-stub case turns its divergence
+/// on with (issue #84).
+#[derive(Serialize)]
+struct CaptureFiles {
+    wine_stdout: String,
+    wine_stderr: String,
+    rine_stdout: String,
+    rine_stderr: String,
+    rine_events: String,
+    force_stub_config: Option<String>,
+}
+
+/// Names one case's capture files beside the report.
+fn capture_files(capture_dir: &Path, force_stub_config: Option<&Path>) -> CaptureFiles {
+    CaptureFiles {
+        wine_stdout: capture_dir.join("wine.stdout").display().to_string(),
+        wine_stderr: capture_dir.join("wine.stderr").display().to_string(),
+        rine_stdout: capture_dir.join("rine.stdout").display().to_string(),
+        rine_stderr: capture_dir.join("rine.stderr").display().to_string(),
+        rine_events: capture_dir.join("rine.events.json").display().to_string(),
+        force_stub_config: force_stub_config.map(|path| path.display().to_string()),
+    }
 }
 
 #[derive(Serialize)]
@@ -440,11 +608,27 @@ fn differential_lane_diffs_each_built_case() {
 
     let repo_root = common::workspace_root();
     let baseline = read_baseline(&repo_root);
-    let report_root = repo_root.join("target/conformance");
-    // Last run's captures for a removed or renamed case must not stay on
-    // disk as if they belonged to a case the fresh report names.
-    fs::remove_dir_all(&report_root).ok();
-    fs::create_dir_all(&report_root).expect("the report dir under target/");
+    // The machine report and the raw captures it names are the report
+    // knob's own artifacts (issue #84): with no path named, no report
+    // file is written at all and the human summary stands alone. The
+    // per-case capture dirs — and the fallback-stub case's run config,
+    // state dir and run-record destinations — land beside the report,
+    // so a filed coverage bug can name the knob its divergence turns on.
+    // With no report destination, that run config stages in a scratch dir
+    // no report ever quotes.
+    let report_path = report_destination(std::env::var_os(REPORT_ENV).as_deref());
+    let artifact_root = match &report_path {
+        Some(path) => {
+            let dir = path
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            fs::create_dir_all(dir).expect("the report dir named by the knob");
+            dir.to_path_buf()
+        }
+        None => common::unique_temp_dir("conformance-scratch"),
+    };
+    let files_kept = report_path.is_some();
 
     let mut reports = Vec::new();
     // The actionable signal: every divergence site the baseline does not
@@ -453,7 +637,13 @@ fn differential_lane_diffs_each_built_case() {
     // Every site the run saw, per case, for the stale-entry pass below.
     let mut run_sites: Vec<(String, Vec<String>)> = Vec::new();
     for (name, case) in &built {
-        let capture_dir = report_root.join(name);
+        let capture_dir = artifact_root.join(name);
+        // Last run's captures for this case must not stay on disk behind a
+        // fresh report's paths — the run config stages beside them too.
+        // Only this case's dir gets wiped: the knob's directory may name
+        // anything, so wiping it whole could delete files the knob's owner
+        // keeps there; a removed case's stale dir is the lesser evil.
+        fs::remove_dir_all(&capture_dir).ok();
         fs::create_dir_all(&capture_dir).expect("the case's capture dir");
         // The synthetic fallback-stub case rides the harness with a run
         // config that forces one DLL onto the fallback stub (issue #82);
@@ -503,25 +693,7 @@ fn differential_lane_diffs_each_built_case() {
         // every other case still reports beside it.
         let sites = divergence_sites(exit_match, &diff_lines);
         let crossed = crossed_exports(&rine_capture.events);
-        let divergences: Vec<DivergenceRow> = sites
-            .iter()
-            .map(|site| DivergenceRow {
-                baselined: baseline_covers(&baseline, name, site),
-                site: site.clone(),
-                kind: if *site == "exit" {
-                    "exit-code"
-                } else {
-                    "stdout"
-                },
-                // The boot-level line names the exports the run crossed,
-                // maturity tags and apart.
-                crosses: if *site == "exit" {
-                    crossed.clone()
-                } else {
-                    Vec::new()
-                },
-            })
-            .collect();
+        let divergences = divergence_rows(&baseline, name, &sites, &crossed);
         let status = if sites.is_empty() {
             "pass"
         } else if divergences.iter().all(|row| row.baselined) {
@@ -532,20 +704,25 @@ fn differential_lane_diffs_each_built_case() {
         unbaselined.extend(unbaselined_divergences(&baseline, name, &sites));
         run_sites.push((name.clone(), sites));
 
-        fs::write(capture_dir.join("wine.stdout"), &wine_capture.stdout_text)
-            .expect("wine's raw stdout for filing");
-        fs::write(capture_dir.join("wine.stderr"), &wine_capture.stderr_text)
-            .expect("wine's raw stderr for filing");
-        fs::write(capture_dir.join("rine.stdout"), &rine_capture.stdout_text)
-            .expect("rine's raw stdout for filing");
-        fs::write(capture_dir.join("rine.stderr"), &rine_capture.stderr_text)
-            .expect("rine's raw stderr for filing");
-        fs::write(
-            capture_dir.join("rine.events.json"),
-            serde_json::to_string_pretty(&rine_capture.events)
-                .expect("the dev events serialize for filing"),
-        )
-        .expect("the dev event rows for filing");
+        // The raw captures stay on disk beside the report only when the
+        // report itself lands: without a destination the summary alone
+        // answers the filer (issue #84).
+        if files_kept {
+            fs::write(capture_dir.join("wine.stdout"), &wine_capture.stdout_text)
+                .expect("wine's raw stdout for filing");
+            fs::write(capture_dir.join("wine.stderr"), &wine_capture.stderr_text)
+                .expect("wine's raw stderr for filing");
+            fs::write(capture_dir.join("rine.stdout"), &rine_capture.stdout_text)
+                .expect("rine's raw stdout for filing");
+            fs::write(capture_dir.join("rine.stderr"), &rine_capture.stderr_text)
+                .expect("rine's raw stderr for filing");
+            fs::write(
+                capture_dir.join("rine.events.json"),
+                serde_json::to_string_pretty(&rine_capture.events)
+                    .expect("the dev events serialize for filing"),
+            )
+            .expect("the dev event rows for filing");
+        }
 
         let report = CaseReport {
             case: name.clone(),
@@ -555,9 +732,13 @@ fn differential_lane_diffs_each_built_case() {
             exit_match,
             stdout_match,
             divergences,
+            trace_rows: trace_rows(&rine_capture.events),
+            captures: capture_files(
+                &capture_dir,
+                flag_run.as_ref().map(|(config, _, _)| config.as_path()),
+            ),
             rine_dev_events: rine_capture.events.len(),
             diff_lines,
-            capture_dir: capture_dir.display().to_string(),
         };
         reports.push(report);
     }
@@ -565,7 +746,7 @@ fn differential_lane_diffs_each_built_case() {
     let stale = stale_baseline_entries(&baseline, &run_sites);
     let unknown = unknown_baseline_entries(&baseline, &run_sites);
     let lane = LaneReport {
-        format: "conformance-report-v2",
+        format: "conformance-report-v3",
         cases: reports,
         stale_baseline_entries: stale,
         unknown_baseline_entries: unknown,
@@ -590,7 +771,7 @@ fn differential_lane_diffs_each_built_case() {
             } else {
                 "UNBASELINED"
             };
-            let mut line = format!("    {baselined} {} ", row.site);
+            let mut line = format!("    {baselined} {} ", row.key);
             if row.kind == "exit-code" {
                 line.push_str(&format!(
                     "(wine exit {}, rine exit {})",
@@ -627,20 +808,37 @@ fn differential_lane_diffs_each_built_case() {
             lane.unknown_baseline_entries.join(", ")
         );
     }
-    eprintln!("  raw captures and report: {}", report_root.display());
-
-    // The report stays beside the raw captures under target/ for filing.
-    fs::write(
-        report_root.join("report.json"),
-        serde_json::to_string_pretty(&lane).expect("the lane report serializes"),
-    )
-    .expect("the lane report for filing");
+    // The machine report is the report knob's artifact: written beside the
+    // raw captures it names only when the knob names a path, and the
+    // human summary's own line says so when it does not (issue #84).
+    let filing_hint = match &report_path {
+        Some(path) => {
+            eprintln!(
+                "  raw captures beside the report: {}  report: {}",
+                artifact_root.display(),
+                path.display()
+            );
+            format!("see {}", path.display())
+        }
+        None => {
+            eprintln!(
+                "  machine report: unwritten — set {REPORT_ENV} to a path to write it beside the raw captures"
+            );
+            format!("set {REPORT_ENV} to a path and rerun to write the machine report")
+        }
+    };
+    if let Some(path) = &report_path {
+        fs::write(
+            path,
+            serde_json::to_string_pretty(&lane).expect("the lane report serializes"),
+        )
+        .expect("the lane report for filing");
+    }
 
     assert!(
         unbaselined.is_empty(),
-        "conformance divergences the baseline does not cover, failing the lane:\n  {}\nsee {}",
+        "conformance divergences the baseline does not cover, failing the lane:\n  {}\n{filing_hint}",
         unbaselined.join("\n  "),
-        report_root.join("report.json").display(),
     );
 }
 
@@ -834,6 +1032,184 @@ fn the_exit_divergence_line_names_exports_crossed_with_maturity_tags() {
             "kernel32.dll!GetDateFormatA (stubbed ApiCall)".to_string(),
             "kernel32.dll!GetUserGeoID (unimplemented import)".to_string(),
         ],
+    );
+}
+
+#[test]
+fn the_report_file_lands_only_when_the_env_var_names_a_path() {
+    // The report file is the report knob's own artifact (issue #84): an
+    // unset or empty `RINE_CONFORMANCE_REPORT` names no destination and the
+    // lane's human summary stands alone; a named path lands the JSON report
+    // there, its parent dir keeping the raw captures beside it.
+    assert_eq!(report_destination(None), None);
+    assert_eq!(report_destination(Some(std::ffi::OsStr::new(""))), None);
+    assert_eq!(
+        report_destination(Some(std::ffi::OsStr::new("/tmp/lane/report.json"))),
+        Some(PathBuf::from("/tmp/lane/report.json"))
+    );
+}
+
+#[test]
+fn the_case_trace_carries_every_maturity_lane_and_the_fallback_bindings() {
+    // The per-case trace the divergence rides beside (issue #84): every
+    // `ApiCall` row the run's recording wrappers streamed — the
+    // implemented, partial and stubbed lanes alike — in run order, beside
+    // the loader's import rows binding imports onto stub lanes, where the
+    // registry counts a config-forced DLL's fallback stub as the `stubbed`
+    // row and an `unimplemented` row marks an import nothing bound at all.
+    // A fully-resolved import binding answers nothing the divergence
+    // crossed and stays out.
+    let events = vec![
+        DevEvent::ApiCall {
+            dll: "kernel32.dll".to_string(),
+            name: "GetCurrentProcessId".to_string(),
+            maturity: "implemented".to_string(),
+            args: Vec::new(),
+            retval: Some(1),
+            thread_id: 7,
+        },
+        DevEvent::ApiCall {
+            dll: "gdi32.dll".to_string(),
+            name: "GetTextFaceAliasW".to_string(),
+            maturity: "partial".to_string(),
+            args: vec![1, 2],
+            retval: Some(3),
+            thread_id: 7,
+        },
+        DevEvent::ApiCall {
+            dll: "kernel32.dll".to_string(),
+            name: "ExitProcess".to_string(),
+            maturity: "stubbed".to_string(),
+            args: vec![],
+            retval: None,
+            thread_id: 9,
+        },
+        DevEvent::ImportsResolved {
+            summaries: vec![DllSummary {
+                dll_name: "gdi32.dll".to_string(),
+                delay_load: false,
+                resolved: 0,
+                partial: 1,
+                stubbed: 0,
+                unimplemented: 1,
+                imports: vec![
+                    ImportResolution {
+                        name: "GetTextFaceAliasW".to_string(),
+                        kind: ImportResolutionKind::Partial,
+                    },
+                    ImportResolution {
+                        name: "GetUserGeoID".to_string(),
+                        kind: ImportResolutionKind::Unimplemented,
+                    },
+                    ImportResolution {
+                        name: "GetCurrentProcessId".to_string(),
+                        kind: ImportResolutionKind::Implemented,
+                    },
+                ],
+            }],
+            total_resolved: 0,
+            total_partial: 1,
+            total_stubbed: 0,
+            total_unimplemented: 1,
+        },
+    ];
+    let rows = trace_rows(&events);
+    let named: Vec<(&str, String, String)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.kind,
+                format!("{}!{}", row.dll, row.name),
+                row.maturity.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        named,
+        [
+            (
+                "api-call",
+                "kernel32.dll!GetCurrentProcessId".to_string(),
+                "implemented".to_string()
+            ),
+            (
+                "api-call",
+                "gdi32.dll!GetTextFaceAliasW".to_string(),
+                "partial".to_string()
+            ),
+            (
+                "api-call",
+                "kernel32.dll!ExitProcess".to_string(),
+                "stubbed".to_string()
+            ),
+            (
+                "import-binding",
+                "gdi32.dll!GetTextFaceAliasW".to_string(),
+                "partial".to_string()
+            ),
+            (
+                "import-binding",
+                "gdi32.dll!GetUserGeoID".to_string(),
+                "unimplemented".to_string()
+            ),
+        ],
+    );
+    // A fallback-bound import was never a call the wrapper recorded: its
+    // row answers no retval and no thread of its own.
+    assert_eq!(rows[4].retval, None);
+    assert_eq!(rows[4].thread_id, None);
+    assert_eq!(rows[0].thread_id, Some(7));
+}
+
+#[test]
+fn the_report_rows_carry_the_baselines_case_and_check_site_key() {
+    // Report rows speak the baseline's language (issue #84): a filed
+    // coverage bug and a baseline entry line up on the same
+    // `<case>:<check site>` key, the exit-code row naming the exports the
+    // run crossed and the stdout row crossing nothing of its own.
+    let baseline = parse_baseline("engine_answer stdout/line-2\n");
+    let sites = divergence_sites(
+        false,
+        &[DiffRow {
+            line: 2,
+            kind: "stdout/line",
+            wine: "answer: 1".into(),
+            rine: "answer: 0".into(),
+        }],
+    );
+    let crossed = vec!["gdi32.dll!GetUserGeoID (unimplemented import)".to_string()];
+    let rows = divergence_rows(&baseline, "engine_answer", &sites, &crossed);
+    let keys: Vec<&str> = rows.iter().map(|row| row.key.as_str()).collect();
+    assert_eq!(keys, ["engine_answer:exit", "engine_answer:stdout/line-2"]);
+    assert_eq!(
+        rows.iter().map(|row| row.baselined).collect::<Vec<_>>(),
+        [false, true]
+    );
+    assert_eq!(rows[0].crosses, crossed);
+    assert!(rows[1].crosses.is_empty());
+}
+
+#[test]
+fn the_report_names_the_raw_captures_kept_beside_it() {
+    // The filing paths the report contract keeps: the lane writes each
+    // case's raw captures to disk beside the report that quotes them, and
+    // the fallback-stub case's run config — the knob its divergence turns
+    // on — is kept and named too (issue #84).
+    let files = capture_files(Path::new("target/conformance/probe"), None);
+    assert_eq!(files.wine_stdout, "target/conformance/probe/wine.stdout");
+    assert_eq!(files.wine_stderr, "target/conformance/probe/wine.stderr");
+    assert_eq!(files.rine_stdout, "target/conformance/probe/rine.stdout");
+    assert_eq!(files.rine_stderr, "target/conformance/probe/rine.stderr");
+    assert_eq!(
+        files.rine_events,
+        "target/conformance/probe/rine.events.json"
+    );
+    assert_eq!(files.force_stub_config, None);
+    let config = Path::new("target/conformance/fallback_stub/fallback_stub.config.toml");
+    let files = capture_files(Path::new("target/conformance/fallback_stub"), Some(config));
+    assert_eq!(
+        files.force_stub_config.as_deref(),
+        Some(config.display().to_string().as_str())
     );
 }
 
