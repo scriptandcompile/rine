@@ -28,7 +28,10 @@ mkdir -p "$BIN_DIR"
 while IFS= read -r -d '' src; do
     name="$(basename "$src" .c)"
     echo "  CC  [x64] $name.c -> $BIN_DIR/${name}.exe"
-    "$CC_X64" -o "$BIN_DIR/${name}.exe" "$src" -I"$FIXTURE_SRC" -O1 -static -mconsole
+    # -lgdi32 mirrors the fixture build lane's link line: the
+    # fallback_stub case (issue #82) imports one gdi32 export the run's
+    # config file forces onto the registry's fallback stub.
+    "$CC_X64" -o "$BIN_DIR/${name}.exe" "$src" -I"$FIXTURE_SRC" -O1 -static -mconsole -lgdi32
 done < <(find "$SRC_DIR" -type f -name '*.c' -print0 | sort -z)
 
 echo "Conformance cases built: $BIN_DIR"

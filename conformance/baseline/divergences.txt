@@ -1,0 +1,22 @@
+# The baseline of known divergences (issue #82, roadmap R9b): one entry per
+# line, `<case> <check site>`, keyed by case and check site — never by raw
+# output text, so a wine upgrade keeps the entries matching and does not
+# reclassify them. The check site spells `exit` for the exit-code pass and
+# `stdout/line-N` for the stdout pass.
+#
+# A divergence the baseline names is reported but passes the lane. Drop an
+# entry for a check site that still diverges and the lane fails: coverage
+# work retires an entry only once the divergence is gone, and the list keeps
+# shrinking as coverage lands.
+
+# Engine-dependent answer: GetTickCount counts different clocks on the two
+# engines, so line 2 of the capture answers differently every run.
+engine_answer stdout/line-2
+
+# Fallback-stub boot level: the run's own config forces gdi32.dll onto the
+# registry's fallback stub, and the default `terminate` disposition leaves
+# the rine run at exit 134 calling gdi32!GetStockObject through that stub,
+# while wine lets the guest exit clean. The report line names
+# gdi32!GetStockObject (stubbed import) and kernel32!GetDateFormatA
+# (stubbed ApiCall) among the exports the run crossed.
+fallback_stub exit

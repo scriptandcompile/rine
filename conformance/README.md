@@ -1,10 +1,10 @@
 # conformance — the differential lane's harness
 
-What the differential lane runs its cases on (issue #81, roadmap R9a):
-case sources that a MinGW cross-build turns into x64 guest EXEs, each one
-binary run under **wine** as the reference capture and under **rine**
-through the CLI process seam. The runner itself is the `conformance`
-integration test target of the rine package
+What the differential lane runs its cases on (issues #81, #82, roadmap
+R9a-R9b): case sources that a MinGW cross-build turns into x64 guest EXEs,
+each one binary run under **wine** as the reference capture and under
+**rine** through the CLI process seam. The runner itself is the
+`conformance` integration test target of the rine package
 (`crates/rine/tests/conformance.rs`); this directory carries only what the
 runner reads.
 
@@ -27,7 +27,48 @@ cargo test -p rine --test conformance -- --nocapture
 
 The lane names each case, both engines' answers, and any diff lines, and
 writes raw captures plus `report.json` under `target/conformance/` for
-filing. Divergences fail the lane.
+filing.
+
+## The baseline of known divergences
+
+`baseline/divergences.txt` lists every known divergence, one per line,
+keyed by **case and check site** — never by raw output text, so a wine
+upgrade keeps the entries matching and does not reclassify them. A check
+site spells `exit` for the exit-code pass or `stdout/line-N` for the
+stdout pass; the file's shape is documented in its header.
+
+A divergence the baseline names is reported (`baselined` in the summary)
+but passes the lane. An unbaselined divergence fails it with a message
+naming the case and the check site; the boot-level report line names the
+exports the run crossed, maturity tags read from the run's `ApiCall` rows
+and the loader's import-resolution rows — a `stubbed` tag points the
+coverage pick at the API rine answers through the fallback stub. The
+baseline is meant to retire: drop an entry for a check site that still
+diverges and the lane fails, so coverage progress shows as a shrinking
+list, and an entry whose divergence has gone reports itself
+`ready to retire` in the summary for the next person to cut. An entry
+naming a case that never ran reports itself beside it — a typo or a
+gone case cannot hide as ready to retire, because no run answered
+those sites at all.
+
+Two synthetic cases pin the classification without depending on any
+particular wine build or rine coverage state:
+
+- `engine_answer.c` prints an engine-dependent answer (`GetTickCount`'s
+  millisecond count) at a fixed stdout line. Its answer key is `answer:`,
+  deliberately outside the collapse keys `keyed_collapse` knows, so the
+  number reaches the diff. If you add an `answer:` spelling to the
+  collapse pass, the line stops diverging and the baseline entry retires.
+- `fallback_stub.c` crosses a registered kernel32 export whose wrapper
+  stamps an `ApiCall` row with the `stubbed` maturity tag, then calls a
+  gdi32 export whose ordinary import the run's **own config file** places
+  on the registry's fallback stub: the lane runs this case with
+  `--config` and `[dll] force_stub = ["gdi32.dll"]`, the documented
+  exception to "Fail loudly at import time" in `docs/standards.md`. The
+  default `terminate` disposition boots the rine side at exit 134 while
+  wine's guest exits clean; the lane stages the config (and the
+  run-record destinations a flag config requires) beside the case's
+  captures under `target/conformance/`.
 
 ## Writing a case
 
@@ -39,13 +80,19 @@ A case must run unchanged under both engines:
 - Prefer answers that pin the same answer on both engines, and leave
   id-, clock-, and pointer-shaped answers to the normalization pass — that
   pass collapses them before the diff, so a case that diverges on them stays
-  green: fix your divergence on the stable lines first.
-- Exit with the process exit code the engines should agree on.
+  green: fix your divergence on the stable lines first. If you mean to
+  diverge, pick an answer key the collapse pass does not know.
+- Exit with the process exit code the engines should agree on — unless
+  you mean to diverge at the boot level, where the rine side leaves
+  through a crash path the CRT never flushes: print your markers through
+  kernel32 `WriteFile` before the crashing call, not CRT stdio, or the
+  captures diverge on stdout beside the exit code.
+- A case that diverges on purpose needs a baseline entry beside it: without
+  one the lane fails. Cut an entry only once the divergence is gone.
 
 ## What is not here yet
 
 Vendored Wine conformance sources arrive with the thread-port ticket — the
 license-audit pass and the provenance pin live there, not here. Wine's own
 `test.h` (`START_TEST`, `ok()`, `broken()`) comes with them. The x86 run
-through the rine32 helper and the baseline of known divergences are later
-slices of R9.
+through the rine32 helper is a later slice of R9.

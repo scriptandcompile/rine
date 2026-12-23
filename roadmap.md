@@ -216,9 +216,23 @@ process ids, and clock-dependent answers before it compares exit codes and
 whole stdout captures. Raw captures and the per-case report stay under
 `target/conformance/` for filing. The lane skips without `wine` on `PATH`
 and without built conformance binaries, the x86-helper skip story. The
-vendored Wine kernel32 thread tests, the license audit ahead of them, and
-the baseline of known divergences are the picked-up thread-port ticket's
-next cases.
+vendored Wine kernel32 thread tests and the license audit ahead of them are
+the picked-up thread-port ticket's next cases.
+
+Landed as #82 (R9b): the baseline of known divergences,
+`conformance/baseline/divergences.txt`, keys every known divergence by case
+and check site — never by raw output text, so a wine upgrade keeps the
+entries matching. A baselined divergence reports and the lane passes; an
+unbaselined one fails it with a message naming the case and the check site,
+and the boot-level report line names the exports the run crossed with the
+maturity tags read from that run's rows. Two synthetic cases pin the
+classification without depending on any Wine coverage state:
+`engine_answer` prints an engine-dependent answer at a fixed stdout line,
+and `fallback_stub` runs with its own `--config` file forcing `gdi32.dll`
+onto the registry's fallback stub, so the default `terminate` disposition
+boots the rine side at a different exit code than wine's. Coverage work
+retires baseline entries: dropping an entry for a check site that still
+diverges fails the lane, so progress shows as a shrinking list.
 
 ### R10 — Per-session context
 
