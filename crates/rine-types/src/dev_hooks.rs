@@ -101,6 +101,12 @@ pub trait DevHook: Send + Sync {
     fn on_tls_allocated(&self, index: u32);
     /// A TLS slot was freed.
     fn on_tls_freed(&self, index: u32);
+    /// A device context selected a GDI object (issue #79, roadmap R8h):
+    /// gdi32's `SelectObject` names the device context handle and the
+    /// object it now draws with, so the state provider can move the
+    /// selection onto the object row its GDI handle traffic created.
+    /// The default no-op keeps a hook that does not watch selections.
+    fn on_object_selected(&self, _dc: i64, _object: i64) {}
     /// A memory region was allocated. `region` names the region record the
     /// run's `VirtualQuery` answers for the region (issue #78, roadmap
     /// R8g); traffic for a region the region table never heard of — a heap

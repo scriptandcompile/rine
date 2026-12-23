@@ -47,7 +47,12 @@ pub unsafe fn calloc(count: usize, size: usize) -> *mut c_void {
     if !ptr.is_null() {
         let total = count.saturating_mul(size);
         CRT_ALLOCATIONS.record(ptr, total);
-        rine_types::dev_notify!(on_memory_allocated(ptr as u64, total as u64, "calloc", None));
+        rine_types::dev_notify!(on_memory_allocated(
+            ptr as u64,
+            total as u64,
+            "calloc",
+            None
+        ));
     }
     ptr
 }
@@ -90,7 +95,12 @@ pub unsafe fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
     }
 
     CRT_ALLOCATIONS.record(new_ptr, size);
-    rine_types::dev_notify!(on_memory_allocated(new_ptr as u64, size as u64, "realloc", None));
+    rine_types::dev_notify!(on_memory_allocated(
+        new_ptr as u64,
+        size as u64,
+        "realloc",
+        None
+    ));
     new_ptr
 }
 

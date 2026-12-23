@@ -87,6 +87,13 @@ pub unsafe fn create_compatible_dc(state: &mut GdiState, _hdc: usize) -> usize {
     state
         .objects
         .insert(default_bitmap_handle, GdiObject::Bitmap(default_bitmap));
+    // The new memory DC selects its default bitmap: the selection traffic
+    // lets the state provider name the DC on the bitmap's object row
+    // (issue #79, roadmap R8h).
+    rine_types::dev_notify!(on_object_selected(
+        dc_handle as i64,
+        default_bitmap_handle as i64
+    ));
 
     state.dcs.insert(dc_handle, dc);
 
@@ -662,12 +669,16 @@ pub unsafe fn select_object(state: &mut GdiState, hdc: usize, object: usize) -> 
         return 0;
     };
 
-    match object_kind {
+    let previous = match object_kind {
         SelectedObjectKind::Bitmap => dc.selected_bitmap.replace(object).unwrap_or(0),
         SelectedObjectKind::Brush => dc.selected_brush.replace(object).unwrap_or(0),
         SelectedObjectKind::Pen => dc.selected_pen.replace(object).unwrap_or(0),
         SelectedObjectKind::Font => dc.selected_font.replace(object).unwrap_or(0),
-    }
+    };
+    // The selection crossed the plugin boundary as a row the state provider
+    // folds onto the object's GDI row (issue #79, roadmap R8h).
+    rine_types::dev_notify!(on_object_selected(hdc as i64, object as i64));
+    previous
 }
 
 /// Deletes a GDI object.

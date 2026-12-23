@@ -253,10 +253,13 @@ impl GuestSession {
             rine_channel::StateQuery::Threads { .. }
             | rine_channel::StateQuery::Children { .. }
             | rine_channel::StateQuery::TlsSlots { .. }
-            | rine_channel::StateQuery::TebPeb { .. } => {
+            | rine_channel::StateQuery::TebPeb { .. }
+            | rine_channel::StateQuery::Windows { .. }
+            | rine_channel::StateQuery::GdiObjects { .. } => {
                 panic!(
-                    "the region-map method does not answer thread, child, TLS-slot or fake-block \
-                     queries: call query_threads, query_children, query_tls_slots or query_teb_peb"
+                    "the region-map method does not answer thread, child, TLS-slot, fake-block, \
+                     window or GDI-object queries: call query_threads, query_children, \
+                     query_tls_slots, query_teb_peb, query_windows or query_gdi_objects"
                 )
             }
         }
@@ -288,10 +291,13 @@ impl GuestSession {
             rine_channel::StateQuery::Threads { .. }
             | rine_channel::StateQuery::Children { .. }
             | rine_channel::StateQuery::TlsSlots { .. }
-            | rine_channel::StateQuery::TebPeb { .. } => {
+            | rine_channel::StateQuery::TebPeb { .. }
+            | rine_channel::StateQuery::Windows { .. }
+            | rine_channel::StateQuery::GdiObjects { .. } => {
                 panic!(
-                    "the handle-table method does not answer thread, child, TLS-slot or fake-block \
-                     queries: call query_threads, query_children, query_tls_slots or query_teb_peb"
+                    "the handle-table method does not answer thread, child, TLS-slot, fake-block, \
+                     window or GDI-object queries: call query_threads, query_children, \
+                     query_tls_slots, query_teb_peb, query_windows or query_gdi_objects"
                 )
             }
         }
@@ -386,6 +392,60 @@ impl GuestSession {
             _ => panic!(
                 "the fake TEB/PEB method answers no row-budgeted query: \
                  ask query_region_map, query_handle_table, query_threads, query_children or query_tls_slots"
+            ),
+        }
+    }
+
+    /// Answer the windows query (issue #79, roadmap R8h) from the
+    /// session's state provider: every live window the run created, with
+    /// the class and title its window-handle traffic spelled beside its
+    /// HWND, and the parent or owner link that traffic spelled beside them.
+    /// The request names its own row budget; rows order by HWND value and
+    /// cap at that budget. The answer names its format version and the cap
+    /// it obeyed. The fold drops a window the moment the run destroys it,
+    /// so a query issued after a `DestroyWindow` answers without it. Call
+    /// it from a driver thread while the run is in flight: the provider
+    /// store folds the run's window traffic as it happens, and stays
+    /// process-wide until roadmap R10 moves it inside the session.
+    /// Requires the `dev` feature.
+    #[cfg(feature = "dev")]
+    pub fn query_windows(&self, query: rine_channel::StateQuery) -> rine_channel::WindowsAnswer {
+        match query {
+            rine_channel::StateQuery::Windows { max_rows } => {
+                crate::state::windows_answer(max_rows)
+            }
+            _ => panic!(
+                "the windows method answers no region-map, handle-table, thread, child, \
+                 TLS-slot or fake-block query: ask query_region_map, query_handle_table, \
+                 query_threads, query_children, query_tls_slots or query_teb_peb"
+            ),
+        }
+    }
+
+    /// Answer the GDI objects query (issue #79, roadmap R8h) from the
+    /// session's state provider: every live GDI object the run created —
+    /// bitmap, brush, pen, font or stock object — with the kind its GDI
+    /// handle traffic spelled, beside the device context handle that
+    /// selects it when one does. The request names its own row budget;
+    /// rows order by handle value and cap at that budget. The answer names
+    /// its format version and the cap it obeyed. The fold drops an object
+    /// the moment the run deletes it, and a selection the moment the
+    /// selecting device context closes, so the answer follows the run's
+    /// `SelectObject` traffic. Call it from a driver thread while the run
+    /// is in flight. Requires the `dev` feature.
+    #[cfg(feature = "dev")]
+    pub fn query_gdi_objects(
+        &self,
+        query: rine_channel::StateQuery,
+    ) -> rine_channel::GdiObjectsAnswer {
+        match query {
+            rine_channel::StateQuery::GdiObjects { max_rows } => {
+                crate::state::gdi_objects_answer(max_rows)
+            }
+            _ => panic!(
+                "the GDI objects method answers no region-map, handle-table, thread, child, \
+                 TLS-slot or fake-block query: ask query_region_map, query_handle_table, \
+                 query_threads, query_children, query_tls_slots or query_teb_peb"
             ),
         }
     }

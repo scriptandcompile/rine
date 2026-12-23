@@ -9,8 +9,8 @@ mod provider;
 
 pub use provider::{
     SnapshotObserver, children_answer, emit_snapshot_at_exit, fold_relayed_event,
-    handle_table_answer, region_map_answer, teb_peb_answer, threads_answer, tls_slots_answer,
-    track_alloc, track_fake_blocks,
+    gdi_objects_answer, handle_table_answer, region_map_answer, teb_peb_answer, threads_answer,
+    tls_slots_answer, track_alloc, track_fake_blocks, windows_answer,
 };
 
 use std::io;
@@ -94,6 +94,12 @@ pub trait DevBridgeObserver: Send + Sync + 'static {
     /// slot the run never allocated drops nothing.
     fn on_tls_freed(&self, _sink: &dyn DevEventSink, _index: u32) {}
 
+    /// A device context selected a GDI object (issue #79, roadmap R8h):
+    /// the gdi32 image's `SelectObject` names the device context handle
+    /// and the object it now draws with, so the provider moves the
+    /// selection onto the object row its GDI handle traffic created.
+    fn on_object_selected(&self, _sink: &dyn DevEventSink, _dc: i64, _object: i64) {}
+
     /// The run allocated a memory region. `region` names the region record
     /// the run's `VirtualQuery` answers for it (issue #78, roadmap R8g);
     /// traffic for a region the region table never heard of — a heap
@@ -167,6 +173,10 @@ fn answer_state_query(query: StateQuery) -> Result<StateAnswer, String> {
         StateQuery::Children { max_rows } => Ok(StateAnswer::Children(children_answer(max_rows))),
         StateQuery::TlsSlots { max_rows } => Ok(StateAnswer::TlsSlots(tls_slots_answer(max_rows))),
         StateQuery::TebPeb {} => Ok(StateAnswer::TebPeb(teb_peb_answer())),
+        StateQuery::Windows { max_rows } => Ok(StateAnswer::Windows(windows_answer(max_rows))),
+        StateQuery::GdiObjects { max_rows } => {
+            Ok(StateAnswer::GdiObjects(gdi_objects_answer(max_rows)))
+        }
     }
 }
 
@@ -380,6 +390,12 @@ impl DevHook for ChannelDevHook {
     fn on_tls_freed(&self, index: u32) {
         self.observer.on_tls_freed(&self.bridge, index);
         self.bridge.send_event(DevEvent::TlsFreed { index });
+    }
+
+    fn on_object_selected(&self, dc: i64, object: i64) {
+        self.observer.on_object_selected(&self.bridge, dc, object);
+        self.bridge
+            .send_event(DevEvent::ObjectSelected { dc, object });
     }
 
     fn on_memory_allocated(

@@ -702,8 +702,11 @@ fn apply_event(snap: &mut StateSnapshot, event: &DevEvent) {
         }
         // The memory tab renders the region-map answer, not these rows:
         // the alloc/free traffic only nudges the query (issue #76,
-        // roadmap R8e).
+        // roadmap R8e). The same is true of the windows and GDI objects
+        // answers, which the state provider folds from this traffic rather
+        // than from a snapshot table (issue #79, roadmap R8h).
         DevEvent::MemoryAllocated { .. } | DevEvent::MemoryFreed { .. } => {}
+        DevEvent::ObjectSelected { .. } => {}
         DevEvent::MemorySnapshotReady {
             json_path,
             bin_path,

@@ -138,8 +138,9 @@ fn answer_query(bytes: &[u8], handler: &QueryHandler) -> Option<QueryAnswer> {
 mod tests {
     use super::*;
     use crate::{
-        ChildRow, ChildrenAnswer, HandleRow, HandleTableAnswer, QueryFrame, RegionMapAnswer,
-        RegionRow, TebPebAnswer, ThreadRow, ThreadsAnswer, TlsRow, TlsSlotsAnswer,
+        ChildRow, ChildrenAnswer, GdiObjectRow, GdiObjectsAnswer, HandleRow, HandleTableAnswer,
+        QueryFrame, RegionMapAnswer, RegionRow, TebPebAnswer, ThreadRow, ThreadsAnswer, TlsRow,
+        TlsSlotsAnswer, WindowRow, WindowsAnswer,
     };
 
     fn region_map_handler(query: StateQuery) -> Result<StateAnswer, String> {
@@ -196,6 +197,33 @@ mod tests {
                 teb: Some(0x7_0000_1000),
                 peb: Some(0x7_0000_2000),
             })),
+            StateQuery::Windows { max_rows } => Ok(StateAnswer::Windows(WindowsAnswer::capped(
+                vec![
+                    WindowRow {
+                        hwnd: 0x20_0000,
+                        class_name: "TestWindowClass".to_owned(),
+                        title: "Test Window".to_owned(),
+                        parent: None,
+                    },
+                    WindowRow {
+                        hwnd: 0x20_0001,
+                        class_name: "Button".to_owned(),
+                        title: "OK".to_owned(),
+                        parent: Some(0x20_0000),
+                    },
+                ],
+                max_rows,
+            ))),
+            StateQuery::GdiObjects { max_rows } => {
+                Ok(StateAnswer::GdiObjects(GdiObjectsAnswer::capped(
+                    vec![GdiObjectRow {
+                        handle: 0x1_0000,
+                        kind: "GdiBitmap".to_owned(),
+                        selected_by: Some(0x2_0000),
+                    }],
+                    max_rows,
+                )))
+            }
         }
     }
 
@@ -368,6 +396,71 @@ mod tests {
                 );
             }
             other => panic!("the fake TEB/PEB query got a different answer: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_windows_query_frame_gets_its_typed_answer_back() {
+        let frame = serde_json::to_vec(&QueryFrame {
+            id: 16,
+            query: StateQuery::Windows { max_rows: 4 },
+        })
+        .expect("the query frame converts to JSON");
+        let answer = answer_query(&frame, &handler()).expect("the windows query gets its answer");
+        match answer {
+            QueryAnswer::Answer {
+                id: 16,
+                answer: StateAnswer::Windows(ref windows),
+            } => {
+                assert_eq!(
+                    windows.cap, 4,
+                    "the answer obeys the budget the query declared"
+                );
+                assert_eq!(windows.rows.len(), 2);
+                assert_eq!(
+                    windows.rows[0].class_name, "TestWindowClass",
+                    "the row carries the class the window traffic spelled"
+                );
+                assert_eq!(
+                    windows.rows[1].parent,
+                    Some(0x20_0000),
+                    "the child row carries the parent link"
+                );
+            }
+            other => panic!("the windows query got a different answer: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_gdi_objects_query_frame_gets_its_typed_answer_back() {
+        let frame = serde_json::to_vec(&QueryFrame {
+            id: 17,
+            query: StateQuery::GdiObjects { max_rows: 4 },
+        })
+        .expect("the query frame converts to JSON");
+        let answer =
+            answer_query(&frame, &handler()).expect("the GDI objects query gets its answer");
+        match answer {
+            QueryAnswer::Answer {
+                id: 17,
+                answer: StateAnswer::GdiObjects(ref objects),
+            } => {
+                assert_eq!(
+                    objects.cap, 4,
+                    "the answer obeys the budget the query declared"
+                );
+                assert_eq!(objects.rows.len(), 1);
+                assert_eq!(
+                    objects.rows[0].kind, "GdiBitmap",
+                    "the row carries the kind the GDI traffic spelled"
+                );
+                assert_eq!(
+                    objects.rows[0].selected_by,
+                    Some(0x2_0000),
+                    "the row names the device context that selects it"
+                );
+            }
+            other => panic!("the GDI objects query got a different answer: {other:?}"),
         }
     }
 

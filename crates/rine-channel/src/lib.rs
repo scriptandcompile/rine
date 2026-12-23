@@ -85,6 +85,14 @@ pub enum DevEvent {
     TlsFreed {
         index: u32,
     },
+    /// A device context selected a GDI object (issue #79, roadmap R8h):
+    /// the gdi32 image's `SelectObject` names the device context handle and
+    /// the object it now draws with, so the state provider can move the
+    /// selection onto the object row its GDI handle traffic created.
+    ObjectSelected {
+        dc: i64,
+        object: i64,
+    },
     MemoryAllocated {
         address: u64,
         size: u64,
@@ -241,6 +249,18 @@ pub enum StateQuery {
     /// as the runtime's threading layer installed them (issue #77, roadmap
     /// R8f). The answer is two scalars, so the query names no row budget.
     TebPeb {},
+    /// Ask for the run's live windows: the provider answers with a
+    /// [`WindowsAnswer`] enumerating the HWND rows its window-handle
+    /// traffic created, with class, title and the parent/child link
+    /// beside each row, and `max_rows` declares that answer's row budget
+    /// (issue #79, roadmap R8h).
+    Windows { max_rows: usize },
+    /// Ask for the run's live GDI objects: the provider answers with a
+    /// [`GdiObjectsAnswer`] enumerating the objects its GDI handle traffic
+    /// created by kind, beside the device context that selects an object,
+    /// and `max_rows` declares that answer's row budget (issue #79,
+    /// roadmap R8h).
+    GdiObjects { max_rows: usize },
 }
 
 /// One live region of the guest's address space, as the run's alloc/free
@@ -539,6 +559,101 @@ impl TebPebAnswer {
     pub const FORMAT: &'static str = "rine-teb-peb-v1";
 }
 
+/// One live window of the run, as the run's window-handle traffic recorded
+/// it: the HWND the traffic named, plus the class, title, and parent or
+/// owner the traffic's detail spelled beside it (issue #79, roadmap R8h).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowRow {
+    pub hwnd: i64,
+    pub class_name: String,
+    pub title: String,
+    /// The HWND of the parent for a child window, or of the owner for an
+    /// overlapped window, as the creation detail spelled it. `None` when the
+    /// traffic carried no link — the run's top-level windows.
+    pub parent: Option<i64>,
+}
+
+/// The windows query's answer: live rows ordered by HWND value, capped at
+/// the query's declared row budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsAnswer {
+    /// The format version the windows query names for its answer.
+    pub format: String,
+    /// The row budget the query declared, named by the answer beside it.
+    pub cap: usize,
+    /// The rows that fit into the answer.
+    pub rows: Vec<WindowRow>,
+    /// How many live windows the provider held before the cap: a consumer
+    /// reads a truncated answer when this exceeds `rows.len()`.
+    pub total_rows: usize,
+}
+
+impl WindowsAnswer {
+    /// The version of the windows answer's format.
+    pub const FORMAT: &'static str = "rine-windows-v1";
+
+    /// Build the answer from the provider's live windows: ordered by HWND
+    /// value and capped at the query's `max_rows` budget.
+    pub fn capped(rows: Vec<WindowRow>, max_rows: usize) -> Self {
+        let mut rows = rows;
+        rows.sort_by_key(|row| row.hwnd);
+        let (rows, total_rows) = cap_rows(rows, max_rows);
+        Self {
+            format: Self::FORMAT.to_owned(),
+            cap: max_rows,
+            rows,
+            total_rows,
+        }
+    }
+}
+
+/// One live GDI object of the run, as the run's GDI handle traffic recorded
+/// it: the handle the traffic named, the kind the traffic spelled
+/// (bitmap, brush, pen, font, or stock object), and the device context that
+/// selects the object, when one does (issue #79, roadmap R8h).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GdiObjectRow {
+    pub handle: i64,
+    pub kind: String,
+    /// The handle of the device context that currently selects the object,
+    /// or `None` when no device context selects it.
+    pub selected_by: Option<i64>,
+}
+
+/// The GDI objects query's answer: live rows ordered by handle value, capped
+/// at the query's declared row budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GdiObjectsAnswer {
+    /// The format version the GDI objects query names for its answer.
+    pub format: String,
+    /// The row budget the query declared, named by the answer beside it.
+    pub cap: usize,
+    /// The rows that fit into the answer.
+    pub rows: Vec<GdiObjectRow>,
+    /// How many live GDI objects the provider held before the cap: a
+    /// consumer reads a truncated answer when this exceeds `rows.len()`.
+    pub total_rows: usize,
+}
+
+impl GdiObjectsAnswer {
+    /// The version of the GDI objects answer's format.
+    pub const FORMAT: &'static str = "rine-gdi-objects-v1";
+
+    /// Build the answer from the provider's live GDI objects: ordered by
+    /// handle value and capped at the query's `max_rows` budget.
+    pub fn capped(rows: Vec<GdiObjectRow>, max_rows: usize) -> Self {
+        let mut rows = rows;
+        rows.sort_by_key(|row| row.handle);
+        let (rows, total_rows) = cap_rows(rows, max_rows);
+        Self {
+            format: Self::FORMAT.to_owned(),
+            cap: max_rows,
+            rows,
+            total_rows,
+        }
+    }
+}
+
 // ── State query frames (issue #73, roadmap R8b) ─────────────────────────
 // The same queries ride the connection the events already stream on,
 // spelled as frames beside them: the consumer writes a query frame,
@@ -564,6 +679,8 @@ pub enum StateAnswer {
     Children(ChildrenAnswer),
     TlsSlots(TlsSlotsAnswer),
     TebPeb(TebPebAnswer),
+    Windows(WindowsAnswer),
+    GdiObjects(GdiObjectsAnswer),
 }
 
 /// One answer frame on the dev connection: either the typed answer, or a
@@ -1158,8 +1275,7 @@ mod tests {
         assert_eq!(event["region"]["state"], 0x30_00);
         assert_eq!(event["region"]["region_type"], 0x2_0000);
         assert_eq!(event["region"]["allocation_base"], 0x40_00);
-        let back: DevEvent =
-            serde_json::from_value(event).expect("the alloc event round-trips");
+        let back: DevEvent = serde_json::from_value(event).expect("the alloc event round-trips");
         match back {
             DevEvent::MemoryAllocated { region, .. } => {
                 assert_eq!(region, Some(record));
@@ -1197,10 +1313,9 @@ mod tests {
             _ => panic!("the free event parses"),
         }
 
-        let old_row: RegionRow = serde_json::from_str(
-            r#"{"address":4096,"size":64,"source":"HeapAlloc"}"#,
-        )
-        .expect("today's region rows still parse");
+        let old_row: RegionRow =
+            serde_json::from_str(r#"{"address":4096,"size":64,"source":"HeapAlloc"}"#)
+                .expect("today's region rows still parse");
         assert_eq!(old_row.protect, None);
         assert_eq!(old_row.state, None);
         assert_eq!(old_row.region_type, None);
@@ -1266,5 +1381,219 @@ mod tests {
             serde_json::from_value::<QueryAnswer>(json).expect("the refusal round-trips"),
             refusal
         );
+    }
+
+    fn window_row(hwnd: i64, class_name: &str, title: &str, parent: Option<i64>) -> WindowRow {
+        WindowRow {
+            hwnd,
+            class_name: class_name.to_owned(),
+            title: title.to_owned(),
+            parent,
+        }
+    }
+
+    fn gdi_object_row(handle: i64, kind: &str, selected_by: Option<i64>) -> GdiObjectRow {
+        GdiObjectRow {
+            handle,
+            kind: kind.to_owned(),
+            selected_by,
+        }
+    }
+
+    #[test]
+    fn windows_answer_caps_at_the_query_budget_and_names_the_cap() {
+        let answer = WindowsAnswer::capped(
+            vec![
+                window_row(0x20_0002, "Button", "OK", Some(0x20_0000)),
+                window_row(0x20_0000, "TestWindowClass", "Test Window", None),
+                window_row(-1, "Static", "Label", Some(0x20_0000)),
+            ],
+            2,
+        );
+        assert_eq!(answer.cap, 2, "the answer names the budget it obeyed");
+        assert_eq!(answer.total_rows, 3, "the store held three windows");
+        let hwnds: Vec<i64> = answer.rows.iter().map(|row| row.hwnd).collect();
+        assert_eq!(
+            hwnds,
+            [-1, 0x20_0000],
+            "rows order by HWND value, then the cap keeps the front"
+        );
+    }
+
+    #[test]
+    fn windows_answer_carries_its_format_version_and_names_the_window_fields() {
+        let answer = WindowsAnswer::capped(
+            vec![window_row(
+                0x20_0000,
+                "TestWindowClass",
+                "Test Window",
+                Some(0x10_0000),
+            )],
+            8,
+        );
+        let json = serde_json::to_value(&answer).expect("the answer serializes");
+        assert_eq!(
+            json["format"], "rine-windows-v1",
+            "the answer carries its format version"
+        );
+        assert_eq!(json["cap"], 8);
+        assert_eq!(json["total_rows"], 1);
+        let mut keys: Vec<&str> = json["rows"][0]
+            .as_object()
+            .expect("a row object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["class_name", "hwnd", "parent", "title"]);
+        assert_eq!(json["rows"][0]["class_name"], "TestWindowClass");
+        assert_eq!(json["rows"][0]["title"], "Test Window");
+        assert_eq!(json["rows"][0]["parent"], 0x10_0000);
+    }
+
+    #[test]
+    fn a_window_row_answers_no_parent_link_for_a_top_level_window() {
+        let answer = WindowsAnswer::capped(vec![window_row(0x100, "Widget", "", None)], 8);
+        let json = serde_json::to_value(&answer).expect("the answer serializes");
+        assert!(
+            json["rows"][0]["parent"].is_null(),
+            "a top-level window answers no parent link"
+        );
+    }
+
+    #[test]
+    fn windows_query_round_trips_beside_the_dev_events() {
+        let query = StateQuery::Windows { max_rows: 4 };
+        let json = serde_json::to_string(&query).expect("the query serializes");
+        assert_eq!(
+            serde_json::from_str::<StateQuery>(&json).expect("the query round-trips"),
+            query
+        );
+    }
+
+    #[test]
+    fn a_windows_answer_frame_carries_the_typed_answer() {
+        let answer = QueryAnswer::Answer {
+            id: 11,
+            answer: StateAnswer::Windows(WindowsAnswer::capped(
+                vec![window_row(0x100, "TestWindowClass", "Test Window", None)],
+                8,
+            )),
+        };
+        let json = serde_json::to_value(&answer).expect("the answer frame serializes");
+        assert_eq!(json["type"], "query_answer");
+        assert_eq!(json["id"], 11);
+        assert_eq!(
+            json["answer"]["windows"]["format"], "rine-windows-v1",
+            "the socket answer carries the very struct the embedding lane returns"
+        );
+        assert!(json["answer"]["windows"]["rows"].is_array());
+    }
+
+    #[test]
+    fn gdi_objects_answer_caps_at_the_query_budget_and_names_the_cap() {
+        let answer = GdiObjectsAnswer::capped(
+            vec![
+                gdi_object_row(0x1_0002, "GdiPen", None),
+                gdi_object_row(0x1_0000, "GdiBitmap", Some(0x2_0000)),
+                gdi_object_row(0x1_0001, "GdiBrush", Some(0x2_0000)),
+            ],
+            2,
+        );
+        assert_eq!(answer.cap, 2, "the answer names the budget it obeyed");
+        assert_eq!(answer.total_rows, 3, "the store held three objects");
+        let handles: Vec<i64> = answer.rows.iter().map(|row| row.handle).collect();
+        assert_eq!(
+            handles,
+            [0x1_0000, 0x1_0001],
+            "rows order by handle value, then the cap keeps the front"
+        );
+    }
+
+    #[test]
+    fn gdi_objects_answer_carries_its_format_version_and_names_the_selecting_dc() {
+        let answer = GdiObjectsAnswer::capped(
+            vec![gdi_object_row(0x1_0000, "GdiBitmap", Some(0x2_0000))],
+            8,
+        );
+        let json = serde_json::to_value(&answer).expect("the answer serializes");
+        assert_eq!(
+            json["format"], "rine-gdi-objects-v1",
+            "the answer carries its format version"
+        );
+        assert_eq!(json["cap"], 8);
+        assert_eq!(json["total_rows"], 1);
+        let mut keys: Vec<&str> = json["rows"][0]
+            .as_object()
+            .expect("a row object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["handle", "kind", "selected_by"]);
+        assert_eq!(json["rows"][0]["kind"], "GdiBitmap");
+        assert_eq!(
+            json["rows"][0]["selected_by"], 0x2_0000,
+            "the row names the device context that selects the object"
+        );
+    }
+
+    #[test]
+    fn an_object_row_answers_no_selecting_dc_when_nothing_selects_it() {
+        let answer = GdiObjectsAnswer::capped(vec![gdi_object_row(0x1_0000, "GdiBrush", None)], 8);
+        let json = serde_json::to_value(&answer).expect("the answer serializes");
+        assert!(
+            json["rows"][0]["selected_by"].is_null(),
+            "an object no device context selects answers no selecting DC"
+        );
+    }
+
+    #[test]
+    fn gdi_objects_query_round_trips_beside_the_dev_events() {
+        let query = StateQuery::GdiObjects { max_rows: 4 };
+        let json = serde_json::to_string(&query).expect("the query serializes");
+        assert_eq!(
+            serde_json::from_str::<StateQuery>(&json).expect("the query round-trips"),
+            query
+        );
+    }
+
+    #[test]
+    fn a_gdi_objects_answer_frame_carries_the_typed_answer() {
+        let answer = QueryAnswer::Answer {
+            id: 12,
+            answer: StateAnswer::GdiObjects(GdiObjectsAnswer::capped(
+                vec![gdi_object_row(0x1_0000, "GdiBitmap", Some(0x2_0000))],
+                8,
+            )),
+        };
+        let json = serde_json::to_value(&answer).expect("the answer frame serializes");
+        assert_eq!(json["type"], "query_answer");
+        assert_eq!(json["id"], 12);
+        assert_eq!(
+            json["answer"]["gdi_objects"]["format"], "rine-gdi-objects-v1",
+            "the socket answer carries the very struct the embedding lane returns"
+        );
+        assert!(json["answer"]["gdi_objects"]["rows"].is_array());
+    }
+
+    #[test]
+    fn object_selection_traffic_names_the_dc_and_the_object_it_selected() {
+        let event: DevEvent =
+            serde_json::from_str(r#"{"type":"ObjectSelected","dc":131072,"object":65536}"#)
+                .expect("the selection event parses");
+        match event {
+            DevEvent::ObjectSelected { dc, object } => {
+                assert_eq!(dc, 0x2_0000);
+                assert_eq!(object, 0x1_0000);
+            }
+            _ => panic!("the selection event parses"),
+        }
+        let json = serde_json::to_value(&DevEvent::ObjectSelected {
+            dc: 0x2_0000,
+            object: 0x1_0000,
+        })
+        .expect("the event serializes");
+        assert_eq!(json["type"], "ObjectSelected");
     }
 }

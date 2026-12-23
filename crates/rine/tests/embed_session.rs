@@ -1183,7 +1183,15 @@ fn a_region_map_query_answers_the_live_region_rows_mid_run() {
     keys.sort();
     assert_eq!(
         keys,
-        ["address", "allocation_base", "protect", "region_type", "size", "source", "state"]
+        [
+            "address",
+            "allocation_base",
+            "protect",
+            "region_type",
+            "size",
+            "source",
+            "state"
+        ]
     );
 
     // The cap: the row budget a query declares caps its answer's rows,
@@ -1274,8 +1282,8 @@ fn embedded_region_record_child_run() {
                         && row.allocation_base.is_some()
                 });
                 if record_live || started.elapsed() > Duration::from_secs(30) {
-                    let file = std::fs::File::create(&answers_file)
-                        .expect("the answers lane is writable");
+                    let file =
+                        std::fs::File::create(&answers_file).expect("the answers lane is writable");
                     serde_json::to_writer(std::io::BufWriter::new(file), &answer)
                         .expect("the answer serializes");
                     return;
@@ -2325,5 +2333,353 @@ fn tls_slots_and_fake_blocks_answer_the_run_state_mid_run() {
         capped["total_rows"].as_u64().expect("the total"),
         after["total_rows"].as_u64().expect("the after-free total"),
         "a capped answer still names every live row before the cap"
+    );
+}
+
+/// The child test's name for the windows/GDI-objects query re-exec lane.
+const WINDOW_GDI_CHILD_TEST: &str = "window_gdi_query_child_run";
+
+/// The child side: one embedded session whose guest creates a parent
+/// window, a child window, and a memory device context that selects a
+/// bitmap and a brush, and whose driver thread answers the windows and GDI
+/// objects queries from the session's state provider while the run is in
+/// flight. The answers the driver thread took land in the lane's JSON,
+/// where the parent reads them.
+#[test]
+fn window_gdi_query_child_run() {
+    // The interim global-state rule, as for every in-process embed test.
+    let _lane = SESSION_PROCESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let Some(guest) = std::env::var_os("RINE_EMBED_WINDOW_GDI_GUEST") else {
+        // The harness ran this lane helper on its own: no parent asked for
+        // a child run, so there is nothing to run.
+        return;
+    };
+    let record = std::env::var_os("RINE_EMBED_WINDOW_GDI_RECORD")
+        .expect("the parent names the record's place");
+    let answers_file = std::env::var_os("RINE_EMBED_WINDOW_GDI_ANSWERS")
+        .expect("the parent names the answers lane");
+    let answers_file = PathBuf::from(answers_file);
+
+    // A typed config keeps the run hermetic (issue #50), and the dev sink
+    // is what arms the global dev hook: its rows — the launcher's own
+    // window and GDI traffic, or the x86 helper's rows as the session
+    // relays them — fold into the run's state provider. The sink itself
+    // drops rows: the windows and GDI objects answers pin this lane.
+    let session = std::sync::Arc::new(
+        GuestSession::new(guest)
+            .with_config(AppConfig::default())
+            .with_run_record_destination(Destination::File(PathBuf::from(record)))
+            .with_dev_event_sink(|_event: DevEvent| {}),
+    );
+
+    // The driver thread: the windows and GDI objects queries are typed
+    // methods on the session, callable while the run is in flight. Poll
+    // until the fixture's two windows and its selected objects show up,
+    // then again after the child window's destroy shrinks the windows
+    // answer, and write every answer out.
+    let driver = std::thread::spawn({
+        let session = session.clone();
+        move || {
+            let started = std::time::Instant::now();
+            let named = |row: &&rine_channel::WindowRow| {
+                row.class_name == "QueryWindowClass"
+                    && (row.title == "Query Parent" || row.title == "Query Child")
+            };
+            // Poll until the store shows both windows the fixture keeps
+            // live. The row count alone cannot gate the loop: the two
+            // creates fold one by one, and a window of one row can be a
+            // half-created store, not the fixture's one-window window.
+            let windows = loop {
+                let live = session.query_windows(StateQuery::Windows {
+                    max_rows: usize::MAX,
+                });
+                if live.rows.iter().filter(|row| named(row)).count() == 2 {
+                    break live;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "the fixture's windows never showed up as live rows within 30 seconds"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            // Poll until the store shows the objects the fixture's device
+            // context selected, each naming that context beside it.
+            let objects = loop {
+                let live = session.query_gdi_objects(StateQuery::GdiObjects {
+                    max_rows: usize::MAX,
+                });
+                let selected = |kind: &str| {
+                    live.rows
+                        .iter()
+                        .any(|row| row.kind == kind && row.selected_by.is_some())
+                };
+                if selected("GdiBitmap") && selected("GdiBrush") {
+                    break live;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "the fixture's selected objects never showed up as live rows within 30 seconds"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            let after = loop {
+                let live = session.query_windows(StateQuery::Windows {
+                    max_rows: usize::MAX,
+                });
+                if !live
+                    .rows
+                    .iter()
+                    .any(|row| row.class_name == "QueryWindowClass" && row.title == "Query Child")
+                {
+                    break live;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "the answer never shrank to the parent window within 30 seconds of the destroy"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            let after_objects = session.query_gdi_objects(StateQuery::GdiObjects {
+                max_rows: usize::MAX,
+            });
+            let capped = session.query_windows(StateQuery::Windows { max_rows: 1 });
+            let capped_objects = session.query_gdi_objects(StateQuery::GdiObjects { max_rows: 1 });
+            let file = std::fs::File::create(&answers_file).expect("the answers lane is writable");
+            serde_json::to_writer(
+                std::io::BufWriter::new(file),
+                &serde_json::json!({
+                    "windows": windows,
+                    "objects": objects,
+                    "after": after,
+                    "after_objects": after_objects,
+                    "capped": capped,
+                    "capped_objects": capped_objects,
+                }),
+            )
+            .expect("the answers serialize");
+        }
+    });
+    drop(driver);
+
+    let error = session.run().expect_err("the run diverges into the guest");
+    panic!("the run returned before the guest's exit ended it: {error}");
+}
+
+/// One embedded windows/GDI-objects query session per re-exec: the child is
+/// this same test binary, asked for the window/GDI child by name.
+fn spawn_window_gdi_child(
+    guest: &Path,
+    record: &Path,
+    answers_file: &Path,
+    home: &Path,
+) -> std::process::Output {
+    let mut child = std::process::Command::new(
+        std::env::current_exe().expect("the test binary re-execs itself"),
+    );
+    child
+        .arg("--exact")
+        .arg(WINDOW_GDI_CHILD_TEST)
+        .arg("--nocapture")
+        .env("HOME", home)
+        .env("RINE_PLUGIN_DIR", plugin_dir_for_arch())
+        .env("RINE_EMBED_WINDOW_GDI_GUEST", guest)
+        .env("RINE_EMBED_WINDOW_GDI_RECORD", record)
+        .env("RINE_EMBED_WINDOW_GDI_ANSWERS", answers_file)
+        .env_remove("RINE_DEV_SOCKET")
+        .env_remove("RINE_RUN_RECORD")
+        .env_remove("RINE_STATE_DIR")
+        .env_remove("RINE_CANONICAL_OS_BUILD")
+        .env_remove("RINE_CANONICAL_LOCALE")
+        .env_remove("RINE_CANONICAL_CODE_PAGE");
+    // An x86 guest inside an embedded session routes to the helper
+    // runtime, whose window and GDI traffic the session relays into its
+    // state provider.
+    if let Some(helper) = x86_helper() {
+        child.env("RINE_RINE32_HELPER", helper);
+    }
+    child
+        .output()
+        .expect("could not re-exec the test binary for one window/GDI query session")
+}
+
+/// The parent side: an embedded session on the lane's arch, asked for the
+/// live windows and the live GDI objects by a driver thread while the run
+/// is in flight. The windows answer enumerates exactly the HWNDs the run's
+/// window traffic created, with the class, title and parent link that
+/// traffic spelled, and the GDI objects answer enumerates the objects its
+/// GDI traffic created by kind beside the device context that selects
+/// them.
+#[test]
+fn windows_and_gdi_objects_answer_the_run_state_mid_run() {
+    // The lane drives both arches: the x64 launcher folds its own window
+    // and GDI traffic into the provider store, and an x86 session relays
+    // the helper runtime's rows into the same store.
+    if fixture_arch() == "x86" && x86_helper().is_none() {
+        panic!(
+            "the x86 window/GDI-query lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    }
+
+    let lane = unique_temp_dir("embed-window-gdi-lane");
+    let home = lane.join("home");
+    std::fs::create_dir_all(&home).expect("a lane home");
+    let guest = fixture_path("window_gdi_query");
+    let record = lane.join("window-gdi-run.json");
+    let answers_file = lane.join("window-gdi-answers.json");
+
+    let child = spawn_window_gdi_child(&guest, &record, &answers_file, &home);
+    let stderr = String::from_utf8_lossy(&child.stderr).into_owned();
+    let stdout = String::from_utf8_lossy(&child.stdout).into_owned();
+    assert_eq!(
+        child.status.code(),
+        Some(0),
+        "the window/GDI-query run keeps the guest's exit code, stderr:\n{stderr}"
+    );
+    for line in [
+        "window_gdi_query: windows and objects live",
+        "window_gdi_query: child window destroyed",
+        "window_gdi_query: done",
+    ] {
+        assert!(
+            stdout.contains(line),
+            "the window/GDI-query run printed {line} on stdout, stdout:\n{stdout}"
+        );
+    }
+
+    let answers: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&answers_file)
+            .expect("the driver thread did not write the answers file"),
+    )
+    .expect("the answers lane carries JSON");
+
+    // The live-windows answer mid-run: the two windows the fixture keeps
+    // live through its first window answer as rows, and a row's fields are
+    // its typed state alone: no field carries guest window bytes.
+    let windows = &answers["windows"];
+    assert_eq!(
+        windows["format"], "rine-windows-v1",
+        "the answer reports the windows format version, stderr:\n{stderr}"
+    );
+    let rows = windows["rows"].as_array().expect("the answer's rows");
+    let title_of = |row: &serde_json::Value| {
+        row["title"]
+            .as_str()
+            .expect("the row names no title of its window")
+            .to_owned()
+    };
+    let child_row = rows
+        .iter()
+        .find(|row| title_of(row) == "Query Child")
+        .expect("the child window answers as a live row");
+    assert_eq!(
+        child_row["class_name"], "QueryWindowClass",
+        "the row carries the class the window traffic spelled"
+    );
+    let parent_row = rows
+        .iter()
+        .find(|row| title_of(row) == "Query Parent")
+        .expect("the parent window answers as a live row");
+    assert_eq!(
+        child_row["parent"], parent_row["hwnd"],
+        "the child row names the window it was created under"
+    );
+    assert!(
+        parent_row["parent"].is_null(),
+        "the overlapped window answers no parent link"
+    );
+    let mut row_keys: Vec<&str> = rows[0]
+        .as_object()
+        .expect("a row object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    row_keys.sort();
+    assert_eq!(row_keys, ["class_name", "hwnd", "parent", "title"]);
+
+    // The GDI objects answer: every object the fixture created, by kind,
+    // beside the device context its `SelectObject` traffic named.
+    let objects = &answers["objects"];
+    assert_eq!(
+        objects["format"], "rine-gdi-objects-v1",
+        "the answer reports the GDI objects format version, stderr:\n{stderr}"
+    );
+    let object_rows = objects["rows"]
+        .as_array()
+        .expect("the objects answer's rows");
+    let selecting_dc = object_rows
+        .iter()
+        .find(|row| row["kind"] == "GdiBrush")
+        .expect("the fixture's brush answers as a live object row")["selected_by"]
+        .as_u64()
+        .expect("the brush row names the device context that selects it");
+    let bitmap_row = object_rows
+        .iter()
+        .find(|row| row["kind"] == "GdiBitmap" && row["selected_by"].as_u64() == Some(selecting_dc))
+        .expect("a bitmap the fixture's device context selected answers as a live row");
+    assert_eq!(
+        bitmap_row["selected_by"], selecting_dc,
+        "the bitmap row names the selecting device context"
+    );
+    let mut object_keys: Vec<&str> = object_rows[0]
+        .as_object()
+        .expect("a row object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    object_keys.sort();
+    assert_eq!(object_keys, ["handle", "kind", "selected_by"]);
+
+    // The child window's destroy lands on the answer the moment its
+    // traffic does: the fixture destroyed the child, and only the parent
+    // still answers.
+    let after = &answers["after"];
+    let after_rows = after["rows"]
+        .as_array()
+        .expect("the after-destroy rows are not an array");
+    let titles: Vec<String> = after_rows.iter().map(title_of).collect();
+    assert!(
+        titles.contains(&"Query Parent".to_owned()) && !titles.contains(&"Query Child".to_owned()),
+        "the destroyed child window is gone and the parent remains: {titles:?}"
+    );
+
+    // The cap: the row budget a query declares caps its answer's rows, and
+    // the answer names the cap beside the rows it kept.
+    let capped = &answers["capped"];
+    assert_eq!(capped["cap"], 1, "the capped query named its budget");
+    assert_eq!(
+        capped["rows"].as_array().expect("the capped rows").len(),
+        1,
+        "the answer caps at the declared budget"
+    );
+    assert_eq!(
+        capped["total_rows"].as_u64().expect("the total"),
+        after["total_rows"]
+            .as_u64()
+            .expect("the after-destroy total"),
+        "a capped answer still names every live row before the cap"
+    );
+    let capped_objects = &answers["capped_objects"];
+    assert_eq!(
+        capped_objects["cap"], 1,
+        "the capped GDI objects query named its budget"
+    );
+    assert_eq!(
+        capped_objects["rows"]
+            .as_array()
+            .expect("the capped rows")
+            .len(),
+        1,
+        "the objects answer caps at the declared budget"
+    );
+    assert_eq!(
+        capped_objects["total_rows"].as_u64().expect("the total"),
+        answers["after_objects"]["total_rows"]
+            .as_u64()
+            .expect("the live objects total"),
+        "the capped GDI objects answer still names every live row before the cap"
     );
 }

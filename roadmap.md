@@ -39,7 +39,7 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
-| R8 | **State snapshots + queries** — handles, regions and registries become answers on the dev socket | `rine-runtime-core`, `rine-types`, `rine-channel` | R4 | window/GDI registries once the traffic reports them |
+| R8 | **State snapshots + queries** — handles, regions and registries become answers on the dev socket | `rine-runtime-core`, `rine-types`, `rine-channel` | R4 | differential runner driving the query lanes (R9) |
 | R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | license check + port of `kernel32` thread tests |
 | R10 | **Per-session context** — the global registries move behind a session struct | `rine-types`, `rine-common-*`, `rine-runtime-core` | R7, R8 | inventory of the singletons with owners (audit-only PR) |
 
@@ -180,10 +180,12 @@ reports those registries. Plugin-image registry ownership stays R10's.
 
 Landed so far: the region-map answer (#72, #73 — R8a, R8b), the handle-table
 answer (#74 — R8c), the threads and children answers (#75 — R8d), the TLS
-slots and fake TEB/PEB answers (#77 — R8f) and the richer region records the
-rows carry (#78 — R8g), each on both consumer lanes for both guest arches,
-and the dashboard memory tab reading its live rows from the region-map answer
-beside the manifest fields it names (#76 — R8e).
+slots and fake TEB/PEB answers (#77 — R8f), the richer region records the
+rows carry (#78 — R8g), and the windows and GDI objects answers that carry
+each window's class, title and parent link and each GDI object's kind beside
+the device context that selects it (#79 — R8h), each on both consumer lanes
+for both guest arches, and the dashboard memory tab reading its live rows
+from the region-map answer beside the manifest fields it names (#76 — R8e).
 
 ### R9 — Differential conformance runner
 

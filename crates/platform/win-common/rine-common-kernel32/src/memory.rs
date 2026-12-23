@@ -303,7 +303,12 @@ pub fn heap_alloc(heap_handle: HANDLE, flags: u32, size: usize) -> *mut u8 {
 
     // A heap block is not a region the region table knows: its traffic names
     // no region record (issue #78, roadmap R8g).
-    rine_types::dev_notify!(on_memory_allocated(ptr as u64, size as u64, "HeapAlloc", None));
+    rine_types::dev_notify!(on_memory_allocated(
+        ptr as u64,
+        size as u64,
+        "HeapAlloc",
+        None
+    ));
 
     ptr
 }
@@ -426,15 +431,18 @@ pub unsafe fn heap_realloc(
         allocs.insert(new_ptr as usize, (actual_new_size, old_align));
     });
 
-    rine_types::dev_notify!(on_memory_freed(ptr as u64, old_size as u64, "HeapReAlloc", None));
-    rine_types::dev_notify!(
-        on_memory_allocated(
-            new_ptr as u64,
-            actual_new_size as u64,
-            "HeapReAlloc",
-            None,
-        )
-    );
+    rine_types::dev_notify!(on_memory_freed(
+        ptr as u64,
+        old_size as u64,
+        "HeapReAlloc",
+        None
+    ));
+    rine_types::dev_notify!(on_memory_allocated(
+        new_ptr as u64,
+        actual_new_size as u64,
+        "HeapReAlloc",
+        None,
+    ));
 
     new_ptr
 }
@@ -460,7 +468,12 @@ pub fn heap_destroy(heap_handle: HANDLE) -> BOOL {
                 if let Ok(layout) = Layout::from_size_align(size, align) {
                     unsafe { std::alloc::dealloc(addr as *mut u8, layout) };
                 }
-                rine_types::dev_notify!(on_memory_freed(addr as u64, size as u64, "HeapDestroy", None));
+                rine_types::dev_notify!(on_memory_freed(
+                    addr as u64,
+                    size as u64,
+                    "HeapDestroy",
+                    None
+                ));
             }
             BOOL::TRUE
         }

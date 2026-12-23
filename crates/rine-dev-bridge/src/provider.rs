@@ -18,8 +18,9 @@ use std::io::Write;
 use std::sync::{LazyLock, Mutex};
 
 use rine_channel::{
-    ChildRow, ChildrenAnswer, DevEvent, HandleRow, HandleTableAnswer, RegionMapAnswer, RegionRow,
-    TebPebAnswer, ThreadRow, ThreadsAnswer, TlsRow, TlsSlotsAnswer,
+    ChildRow, ChildrenAnswer, DevEvent, GdiObjectRow, GdiObjectsAnswer, HandleRow,
+    HandleTableAnswer, RegionMapAnswer, RegionRow, TebPebAnswer, ThreadRow, ThreadsAnswer, TlsRow,
+    TlsSlotsAnswer, WindowRow, WindowsAnswer,
 };
 
 use crate::{DevBridgeObserver, DevEventSink};
@@ -139,6 +140,7 @@ pub fn fold_relayed_event(event: &DevEvent) {
         DevEvent::ChildExited { pid, exit_code } => note_child_exit(*pid, *exit_code, false),
         DevEvent::TlsAllocated { index } => track_tls(*index, false),
         DevEvent::TlsFreed { index } => free_tls(*index, false),
+        DevEvent::ObjectSelected { dc, object } => select_object(*dc, *object, false),
         _ => {}
     }
 }
@@ -189,7 +191,10 @@ static HANDLE_TABLE: LazyLock<Mutex<HashMap<(bool, i64), TrackedHandle>>> =
 /// free text that traffic spelled beside it. A `CreateProcess` child names
 /// its host pid in the detail's `pid=` contract — and every other handle
 /// leaves the detail's rest as free text — so the fold also lands a child
-/// row when a `Process` handle spells one (issue #75, roadmap R8d).
+/// row when a `Process` handle spells one (issue #75, roadmap R8d). A
+/// `Window` handle's detail is the JSON contract user32's create site
+/// spells, so the same traffic also lands a window row (issue #79, roadmap
+/// R8h), and every `Gdi*` object kind lands a GDI object row.
 fn track_handle(handle: i64, kind: &str, detail: &str, host_local: bool) {
     HANDLE_TABLE.lock().unwrap().insert(
         (host_local, handle),
@@ -211,14 +216,25 @@ fn track_handle(handle: i64, kind: &str, detail: &str, host_local: bool) {
             },
         );
     }
+    if kind == "Window" {
+        track_window(handle, detail, host_local);
+    }
+    if is_gdi_object_kind(kind) {
+        track_gdi_object(handle, kind, host_local);
+    }
 }
 
 /// Drop one handle from its lane's half of the table as its close arrives;
 /// the close drops the child row it keyed, too, once the run closes the
-/// child handle it was handed.
+/// child handle it was handed. A closed window leaves its window row, and a
+/// closed GDI object leaves its object row — beside the selections a closed
+/// device context no longer holds (issue #79, roadmap R8h).
 fn close_handle(handle: i64, host_local: bool) {
     HANDLE_TABLE.lock().unwrap().remove(&(host_local, handle));
     CHILD_TABLE.lock().unwrap().remove(&(host_local, handle));
+    WINDOW_TABLE.lock().unwrap().remove(&(host_local, handle));
+    GDI_TABLE.lock().unwrap().remove(&(host_local, handle));
+    clear_selections_held_by(handle, host_local);
 }
 
 /// The host pid a `CreateProcess` handle-created detail spells, or `None`
@@ -243,6 +259,173 @@ pub fn handle_table_answer(max_rows: usize) -> HandleTableAnswer {
         })
         .collect();
     HandleTableAnswer::capped(rows, max_rows)
+}
+
+/// One live window of the run, as the run's window-handle traffic recorded
+/// it (issue #79, roadmap R8h): the class and title the create detail
+/// spelled, and the parent or owner link it spelled beside them.
+#[derive(Debug, Clone)]
+struct TrackedWindow {
+    hwnd: i64,
+    class_name: String,
+    title: String,
+    parent: Option<i64>,
+}
+
+/// The windows table, keyed by (host-local, HWND). The lanes keep the
+/// launcher's windows and the x86 helper's windows separate: an HWND value
+/// is a number both processes reuse, and a helper destroy must never drop
+/// the host window it lands on (issue #79, roadmap R8h).
+static WINDOW_TABLE: LazyLock<Mutex<HashMap<(bool, i64), TrackedWindow>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Fold one `Window` handle-created into its lane's half of the table,
+/// reading the class, title and parent link out of the JSON contract
+/// user32's create site spells. Traffic that names no contract — a handle
+/// whose detail the runtime spelled some other way — folds no row: the
+/// windows answer only lists windows the run really created.
+fn track_window(handle: i64, detail: &str, host_local: bool) {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(detail) else {
+        return;
+    };
+    let Some(class_name) = parsed.get("class_name").and_then(|value| value.as_str()) else {
+        return;
+    };
+    let title = parsed
+        .get("title")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let parent = match parsed.get("parent").and_then(|value| value.as_i64()) {
+        Some(0) | None => None,
+        Some(parent) => Some(parent),
+    };
+    WINDOW_TABLE.lock().unwrap().insert(
+        (host_local, handle),
+        TrackedWindow {
+            hwnd: handle,
+            class_name: class_name.to_owned(),
+            title: title.to_owned(),
+            parent,
+        },
+    );
+}
+
+/// Answer the windows query: every live window the run created, with its
+/// class, title and parent link, ordered by HWND value and capped at the
+/// query's declared row budget, with the cap named beside them (issue #79,
+/// roadmap R8h).
+pub fn windows_answer(max_rows: usize) -> WindowsAnswer {
+    let rows = WINDOW_TABLE
+        .lock()
+        .unwrap()
+        .values()
+        .map(|window| WindowRow {
+            hwnd: window.hwnd,
+            class_name: window.class_name.clone(),
+            title: window.title.clone(),
+            parent: window.parent,
+        })
+        .collect();
+    WindowsAnswer::capped(rows, max_rows)
+}
+
+/// The GDI object kinds the run's gdi32 image reports: a device context is
+/// a selector, not an object, so its `GdiDc`/`WindowDc` traffic names no
+/// object row (issue #79, roadmap R8h).
+fn is_gdi_object_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "GdiBitmap" | "GdiBrush" | "GdiPen" | "GdiFont" | "GdiStockObject"
+    )
+}
+
+/// One live GDI object of the run, as the run's GDI handle traffic recorded
+/// it, beside the device context that selects it (issue #79, roadmap R8h).
+#[derive(Debug, Clone)]
+struct TrackedGdiObject {
+    handle: i64,
+    kind: String,
+    selected_by: Option<i64>,
+}
+
+/// The GDI objects table, keyed by (host-local, handle): the launcher and
+/// the x86 helper each reuse small handle values for their own GDI objects,
+/// and a close in one lane must never drop the other lane's row it lands
+/// on.
+static GDI_TABLE: LazyLock<Mutex<HashMap<(bool, i64), TrackedGdiObject>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Fold one GDI object handle-created into its lane's half of the table,
+/// unselected until a device context selects it.
+fn track_gdi_object(handle: i64, kind: &str, host_local: bool) {
+    GDI_TABLE.lock().unwrap().insert(
+        (host_local, handle),
+        TrackedGdiObject {
+            handle,
+            kind: kind.to_owned(),
+            selected_by: None,
+        },
+    );
+}
+
+/// Fold one `SelectObject` into its lane's half of the table: the object
+/// row answers with the device context that now selects it, and the object
+/// the same device context selected in that slot before gives up its row
+/// (issue #79, roadmap R8h). Traffic naming an object the lane never
+/// created folds nothing: the object row is what a selection attaches to.
+fn select_object(dc: i64, object: i64, host_local: bool) {
+    let mut table = GDI_TABLE.lock().unwrap();
+    let kind = match table.get(&(host_local, object)) {
+        Some(row) => row.kind.clone(),
+        None => return,
+    };
+    let stale: Vec<i64> = table
+        .iter()
+        .filter(|((lane, _handle), row)| {
+            *lane == host_local && row.kind == kind && row.selected_by == Some(dc)
+        })
+        .map(|((_, handle), _)| *handle)
+        .collect();
+    for handle in stale {
+        if let Some(row) = table.get_mut(&(host_local, handle)) {
+            row.selected_by = None;
+        }
+    }
+    if let Some(row) = table.get_mut(&(host_local, object)) {
+        row.selected_by = Some(dc);
+    }
+}
+
+/// A closed device context stops selecting whatever it held (issue #79,
+/// roadmap R8h). A closed object reaches here too, and its row is already
+/// gone, so nothing it named answers.
+fn clear_selections_held_by(dc: i64, host_local: bool) {
+    for (_, row) in GDI_TABLE
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .filter(|((lane, _), row)| *lane == host_local && row.selected_by == Some(dc))
+    {
+        row.selected_by = None;
+    }
+}
+
+/// Answer the GDI objects query: every live GDI object the run created, by
+/// kind, beside the device context that selects it, ordered by handle
+/// value and capped at the query's declared row budget, with the cap named
+/// beside them (issue #79, roadmap R8h).
+pub fn gdi_objects_answer(max_rows: usize) -> GdiObjectsAnswer {
+    let rows = GDI_TABLE
+        .lock()
+        .unwrap()
+        .values()
+        .map(|object| GdiObjectRow {
+            handle: object.handle,
+            kind: object.kind.clone(),
+            selected_by: object.selected_by,
+        })
+        .collect();
+    GdiObjectsAnswer::capped(rows, max_rows)
 }
 
 /// The threads table, keyed by (host-local, thread id), holding the run's
@@ -572,6 +755,10 @@ impl DevBridgeObserver for SnapshotObserver {
 
     fn on_tls_freed(&self, _sink: &dyn DevEventSink, index: u32) {
         free_tls(index, true);
+    }
+
+    fn on_object_selected(&self, _sink: &dyn DevEventSink, dc: i64, object: i64) {
+        select_object(dc, object, true);
     }
 
     fn on_memory_allocated(
@@ -982,12 +1169,7 @@ mod tests {
             .find(|row| row.address == address)
             .expect("the heap region answers as a live row");
         assert_eq!(
-            (
-                row.protect,
-                row.state,
-                row.region_type,
-                row.allocation_base
-            ),
+            (row.protect, row.state, row.region_type, row.allocation_base),
             (None, None, None, None)
         );
         SnapshotObserver.on_memory_freed(&sink, address, 32, "HeapFree", None);
@@ -1030,10 +1212,11 @@ mod tests {
             .filter(|row| row.address == address)
             .collect();
         assert!(
-            rows.iter().any(|row| row.protect == Some(0x2)
-                && row.region_type == Some(0x1_000000))
-                && rows.iter().any(|row| row.protect == Some(0x4)
-                    && row.region_type == Some(0x2_0000)),
+            rows.iter()
+                .any(|row| row.protect == Some(0x2) && row.region_type == Some(0x1_000000))
+                && rows
+                    .iter()
+                    .any(|row| row.protect == Some(0x4) && row.region_type == Some(0x2_0000)),
             "both lanes answer the shared address with their own record: {rows:?}"
         );
 
@@ -1069,7 +1252,13 @@ mod tests {
             region_type: 0x2_0000,
             allocation_base: with_record,
         };
-        SnapshotObserver.on_memory_allocated(&sink, with_record, 4096, "VirtualAlloc", Some(region));
+        SnapshotObserver.on_memory_allocated(
+            &sink,
+            with_record,
+            4096,
+            "VirtualAlloc",
+            Some(region),
+        );
         let without_record = Box::into_raw(Box::new([0u8; 8])) as u64;
         SnapshotObserver.on_memory_allocated(&sink, without_record, 8, "HeapAlloc", None);
 
@@ -1081,7 +1270,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(std::path::Path::new(&json_path).parent().unwrap());
 
         assert!(region_count >= 2);
-        let rows = manifest["regions"].as_array().expect("manifest region rows");
+        let rows = manifest["regions"]
+            .as_array()
+            .expect("manifest region rows");
         let row = rows
             .iter()
             .find(|row| row["address"] == with_record)
@@ -1101,6 +1292,310 @@ mod tests {
         SnapshotObserver.on_memory_freed(&sink, without_record, 8, "HeapFree", None);
         let _ = unsafe { Box::from_raw(with_record as *mut u8) };
         let _ = unsafe { Box::from_raw(without_record as *mut u8) };
+    }
+
+    #[test]
+    fn the_window_fold_keeps_a_created_window_and_drops_a_destroyed_one() {
+        // Issue #79 (roadmap R8h): user32's window traffic already carries
+        // the class, title and parent link, so the fold parses that
+        // contract into a window row rather than reaching into the plugin.
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_handle_created(
+            &sink,
+            0x20_0100,
+            "Window",
+            r#"{"hwnd":2097408,"title":"Test Window","class_name":"TestWindowClass","parent":0}"#,
+        );
+        let live = windows_answer(usize::MAX);
+        let row = live
+            .rows
+            .iter()
+            .find(|row| row.hwnd == 0x20_0100)
+            .expect("the created window answers as a live row");
+        assert_eq!(row.class_name, "TestWindowClass");
+        assert_eq!(row.title, "Test Window");
+        assert_eq!(
+            row.parent, None,
+            "a top-level window answers no parent link"
+        );
+
+        SnapshotObserver.on_handle_closed(&sink, 0x20_0100);
+        let live = windows_answer(usize::MAX);
+        assert!(
+            !live.rows.iter().any(|row| row.hwnd == 0x20_0100),
+            "the fold drops the window the moment its destroy arrives"
+        );
+    }
+
+    #[test]
+    fn a_child_window_row_carries_its_parent_link() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_handle_created(
+            &sink,
+            0x20_0200,
+            "Window",
+            r#"{"hwnd":2097664,"title":"Test Window","class_name":"TestWindowClass","parent":0}"#,
+        );
+        SnapshotObserver.on_handle_created(
+            &sink,
+            0x20_0201,
+            "Window",
+            r#"{"hwnd":2097665,"title":"OK","class_name":"Button","parent":2097664}"#,
+        );
+        let live = windows_answer(usize::MAX);
+        let child = live
+            .rows
+            .iter()
+            .find(|row| row.hwnd == 0x20_0201)
+            .expect("the child window answers as a live row");
+        assert_eq!(
+            child.parent,
+            Some(0x20_0200),
+            "the child row names the window it was created under"
+        );
+        assert_eq!(child.class_name, "Button");
+
+        SnapshotObserver.on_handle_closed(&sink, 0x20_0200);
+        SnapshotObserver.on_handle_closed(&sink, 0x20_0201);
+    }
+
+    #[test]
+    fn a_relayed_window_row_folds_into_the_relayed_lane_of_a_shared_hwnd() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_handle_created(
+            &sink,
+            0x20_0300,
+            "Window",
+            r#"{"hwnd":2097920,"title":"host window","class_name":"HostClass","parent":0}"#,
+        );
+        fold_relayed_event(&DevEvent::HandleCreated {
+            handle: 0x20_0300,
+            kind: "Window".to_owned(),
+            detail:
+                r#"{"hwnd":2097920,"title":"helper window","class_name":"HelperClass","parent":0}"#
+                    .to_owned(),
+        });
+        fold_relayed_event(&DevEvent::HandleClosed { handle: 0x20_0300 });
+
+        let live = windows_answer(usize::MAX);
+        let rows: Vec<&rine_channel::WindowRow> = live
+            .rows
+            .iter()
+            .filter(|row| row.hwnd == 0x20_0300)
+            .collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the relayed close kept the host lane's window"
+        );
+        assert_eq!(rows[0].class_name, "HostClass");
+    }
+
+    #[test]
+    fn window_traffic_that_names_no_class_contract_folds_no_row() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_handle_created(&sink, 0x20_0400, "Thread", "tid=7");
+        SnapshotObserver.on_handle_created(&sink, 0x20_0401, "Window", "not-json");
+        let live = windows_answer(usize::MAX);
+        assert!(
+            !live
+                .rows
+                .iter()
+                .any(|row| row.hwnd == 0x20_0400 || row.hwnd == 0x20_0401),
+            "handle traffic that is not window traffic folds no window row"
+        );
+    }
+
+    #[test]
+    fn the_gdi_object_fold_keeps_objects_by_kind_and_moves_a_selection() {
+        // Issue #79 (roadmap R8h): gdi32's GDI handle traffic already names
+        // the object kind, and the selection traffic moves the object onto
+        // the device context that selects it.
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_handle_created(&sink, 0x2_0000, "GdiDc", r#"{"hdc":131072}"#);
+        SnapshotObserver.on_handle_created(
+            &sink,
+            0x1_0000,
+            "GdiBitmap",
+            r#"{"handle":65536,"width":64,"height":32,"bytes":8192}"#,
+        );
+        SnapshotObserver.on_handle_created(&sink, 0x1_0001, "GdiBrush", r#"{"rgb":16711680}"#);
+        SnapshotObserver.on_object_selected(&sink, 0x2_0000, 0x1_0000);
+
+        let live = gdi_objects_answer(usize::MAX);
+        let bitmap = live
+            .rows
+            .iter()
+            .find(|row| row.handle == 0x1_0000)
+            .expect("the selected bitmap answers as a live row");
+        assert_eq!(bitmap.kind, "GdiBitmap");
+        assert_eq!(
+            bitmap.selected_by,
+            Some(0x2_0000),
+            "the row names the device context that selects it"
+        );
+        let brush = live
+            .rows
+            .iter()
+            .find(|row| row.handle == 0x1_0001)
+            .expect("the brush answers as a live row");
+        assert_eq!(brush.kind, "GdiBrush");
+        assert_eq!(
+            brush.selected_by, None,
+            "an object no device context selects answers no selecting DC"
+        );
+
+        SnapshotObserver.on_object_selected(&sink, 0x2_0000, 0x1_0001);
+        let live = gdi_objects_answer(usize::MAX);
+        let bitmap = live
+            .rows
+            .iter()
+            .find(|row| row.handle == 0x1_0000)
+            .expect("the bitmap row survives");
+        assert_eq!(
+            bitmap.selected_by,
+            Some(0x2_0000),
+            "a brush selection leaves the bitmap slot of the DC alone"
+        );
+        let brush = live
+            .rows
+            .iter()
+            .find(|row| row.handle == 0x1_0001)
+            .expect("the brush answers as a live row");
+        assert_eq!(brush.selected_by, Some(0x2_0000));
+
+        SnapshotObserver.on_object_selected(&sink, 0x2_0000, 0x1_0000);
+        let live = gdi_objects_answer(usize::MAX);
+        let bitmap = live
+            .rows
+            .iter()
+            .find(|row| row.handle == 0x1_0000)
+            .expect("the bitmap answers again");
+        assert_eq!(bitmap.selected_by, Some(0x2_0000));
+        let brush = live
+            .rows
+            .iter()
+            .find(|row| row.handle == 0x1_0001)
+            .expect("the brush row survives the bitmap selection");
+        assert_eq!(
+            brush.selected_by,
+            Some(0x2_0000),
+            "a bitmap answers its own slot of the DC, not the brush's"
+        );
+
+        // A second brush into the same DC's brush slot drops the first
+        // brush's selection: one object per kind per device context.
+        SnapshotObserver.on_handle_created(&sink, 0x1_0004, "GdiBrush", r#"{"rgb":255}"#);
+        SnapshotObserver.on_object_selected(&sink, 0x2_0000, 0x1_0004);
+        let live = gdi_objects_answer(usize::MAX);
+        let first_brush = live
+            .rows
+            .iter()
+            .find(|row| row.handle == 0x1_0001)
+            .expect("the first brush row survives");
+        assert_eq!(
+            first_brush.selected_by, None,
+            "the second brush took the DC's brush slot"
+        );
+        let second_brush = live
+            .rows
+            .iter()
+            .find(|row| row.handle == 0x1_0004)
+            .expect("the second brush answers as a live row");
+        assert_eq!(second_brush.selected_by, Some(0x2_0000));
+
+        SnapshotObserver.on_handle_closed(&sink, 0x1_0000);
+        SnapshotObserver.on_handle_closed(&sink, 0x1_0001);
+        SnapshotObserver.on_handle_closed(&sink, 0x1_0004);
+        SnapshotObserver.on_handle_closed(&sink, 0x2_0000);
+    }
+
+    #[test]
+    fn a_dc_close_clears_the_selections_it_held() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_handle_created(&sink, 0x2_0001, "GdiDc", r#"{"hdc":131073}"#);
+        SnapshotObserver.on_handle_created(&sink, 0x1_0002, "GdiPen", r#"{"rgb":16711680}"#);
+        SnapshotObserver.on_object_selected(&sink, 0x2_0001, 0x1_0002);
+        SnapshotObserver.on_handle_closed(&sink, 0x2_0001);
+
+        let live = gdi_objects_answer(usize::MAX);
+        let pen = live
+            .rows
+            .iter()
+            .find(|row| row.handle == 0x1_0002)
+            .expect("the pen object outlives the DC that selected it");
+        assert_eq!(
+            pen.selected_by, None,
+            "the closed device context stops selecting the object it held"
+        );
+        SnapshotObserver.on_handle_closed(&sink, 0x1_0002);
+    }
+
+    #[test]
+    fn device_context_traffic_folds_no_object_row() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_handle_created(&sink, 0x2_0002, "GdiDc", r#"{"hdc":131074}"#);
+        SnapshotObserver.on_handle_created(
+            &sink,
+            0x2_0003,
+            "WindowDc",
+            r#"{"hdc":131075,"hwnd":2097408}"#,
+        );
+        let live = gdi_objects_answer(usize::MAX);
+        assert!(
+            !live
+                .rows
+                .iter()
+                .any(|row| row.handle == 0x2_0002 || row.handle == 0x2_0003),
+            "a device context is a selector, not a GDI object row"
+        );
+    }
+
+    #[test]
+    fn a_relayed_selection_folds_onto_the_relayed_lane_only() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_handle_created(&sink, 0x1_0003, "GdiBrush", r#"{"rgb":0}"#);
+        fold_relayed_event(&DevEvent::HandleCreated {
+            handle: 0x1_0003,
+            kind: "GdiBrush".to_owned(),
+            detail: r#"{"rgb":16711680}"#.to_owned(),
+        });
+        fold_relayed_event(&DevEvent::ObjectSelected {
+            dc: 0x2_0004,
+            object: 0x1_0003,
+        });
+
+        let live = gdi_objects_answer(usize::MAX);
+        let rows: Vec<&rine_channel::GdiObjectRow> = live
+            .rows
+            .iter()
+            .filter(|row| row.handle == 0x1_0003)
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.selected_by == Some(0x2_0004))
+                && rows.iter().any(|row| row.selected_by.is_none()),
+            "the relayed selection folds onto the relayed lane beside the host row"
+        );
+    }
+
+    #[test]
+    fn a_selection_for_an_object_nobody_created_folds_no_row() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_object_selected(&sink, 0x2_0005, 0x1_0009);
+        let live = gdi_objects_answer(usize::MAX);
+        assert!(
+            !live.rows.iter().any(|row| row.handle == 0x1_0009),
+            "a selection of an object nobody created answers as no row"
+        );
     }
 
     #[test]

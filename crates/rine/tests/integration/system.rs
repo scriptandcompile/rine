@@ -245,7 +245,11 @@ fn region_map_query_answers_over_the_dev_socket() {
         .find(|row| row.source == "VirtualAlloc")
         .expect("the guest's virtual region row");
     assert_eq!(
-        (virtual_row.protect, virtual_row.state, virtual_row.region_type),
+        (
+            virtual_row.protect,
+            virtual_row.state,
+            virtual_row.region_type
+        ),
         (Some(0x04), Some(0x3000), Some(0x20000)),
         "PAGE_READWRITE, MEM_COMMIT | MEM_RESERVE and MEM_PRIVATE ride the row",
     );
@@ -260,7 +264,12 @@ fn region_map_query_answers_over_the_dev_socket() {
         .find(|row| row.source == "HeapAlloc")
         .expect("the guest's heap region row");
     assert_eq!(
-        (heap_row.protect, heap_row.state, heap_row.region_type, heap_row.allocation_base),
+        (
+            heap_row.protect,
+            heap_row.state,
+            heap_row.region_type,
+            heap_row.allocation_base
+        ),
         (None, None, None, None),
         "a heap row names no region record",
     );
@@ -1018,6 +1027,228 @@ fn env_ops() {
          expand: ok\n\
          expand_undefined: ok\n\
          get_strings_w: ok",
+    );
+}
+
+// The windows and GDI objects answers over the dev socket (issue #79,
+// roadmap R8h): the run's window-handle traffic already spells a window's
+// class, title and parent link, and its GDI handle and SelectObject traffic
+// spell each object's kind beside the device context that selects it, so
+// the answers enumerate both without any query touching guest bytes.
+#[test]
+fn windows_and_gdi_objects_answer_over_the_dev_socket() {
+    let lane = unique_temp_dir("window-gdi-socket-lane");
+    let socket = lane.join("dev.sock");
+    let socket_path = socket.to_str().expect("a plain socket path").to_owned();
+    let reader = std::thread::spawn({
+        let socket = socket.clone();
+        move || {
+            let mut receiver =
+                rine_channel::DevReceiver::bind(&socket).expect("a bound dev socket");
+            let mut asked_while_live = false;
+            let mut asked_at_the_destroy = false;
+            let mut answers: Vec<rine_channel::QueryAnswer> = Vec::new();
+            // The run's own window and GDI traffic, in arrival order: the
+            // answers must enumerate exactly the HWNDs and objects the
+            // traffic created, and the selection must land on the object
+            // the fixture's device context selected.
+            let mut brush: Option<i64> = None;
+            let mut windows: Vec<i64> = Vec::new();
+            loop {
+                match receiver.recv_frame() {
+                    Ok(rine_channel::DevFrame::Event(event)) => {
+                        match &event {
+                            rine_channel::DevEvent::HandleCreated { kind, handle, .. } => {
+                                match kind.as_str() {
+                                    "Window" => windows.push(*handle),
+                                    "GdiBrush" => brush = Some(*handle),
+                                    _ => {}
+                                }
+                            }
+                            rine_channel::DevEvent::ObjectSelected { object, .. }
+                                if !asked_while_live && Some(*object) == brush =>
+                            {
+                                // The brush selection is the fixture's last
+                                // GDI step: the bridge folds a row before it
+                                // streams, so this frame guarantees the store
+                                // already holds the windows and objects.
+                                asked_while_live = true;
+                                receiver
+                                    .send_query(
+                                        1,
+                                        &rine_channel::StateQuery::Windows { max_rows: 8 },
+                                    )
+                                    .expect("the live windows query lands on the connection");
+                                receiver
+                                    .send_query(
+                                        2,
+                                        &rine_channel::StateQuery::GdiObjects { max_rows: 8 },
+                                    )
+                                    .expect("the live GDI objects query lands on the connection");
+                            }
+                            rine_channel::DevEvent::HandleClosed { handle }
+                                if !asked_at_the_destroy && windows.contains(handle) =>
+                            {
+                                asked_at_the_destroy = true;
+                                receiver
+                                    .send_query(
+                                        3,
+                                        &rine_channel::StateQuery::Windows { max_rows: 8 },
+                                    )
+                                    .expect(
+                                        "the post-destroy windows query lands on the connection",
+                                    );
+                            }
+                            _ => {}
+                        }
+                        if matches!(event, rine_channel::DevEvent::ProcessExited { .. }) {
+                            break;
+                        }
+                    }
+                    Ok(rine_channel::DevFrame::Answer(answer)) => answers.push(answer),
+                    Err(e) => panic!("the dev connection lived until the run ended: {e}"),
+                }
+            }
+            (answers, windows)
+        }
+    });
+    while !socket.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = run_rine_with_env(
+        &fixture("window_gdi_query"),
+        &[],
+        &[("RINE_DEV_SOCKET", socket_path.as_str())],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the window/GDI-query run over the socket keeps its exit code, stderr:\n{stderr}"
+    );
+    for line in [
+        "window_gdi_query: windows and objects live",
+        "window_gdi_query: child window destroyed",
+        "window_gdi_query: done",
+    ] {
+        assert!(
+            stdout.contains(line),
+            "the window/GDI-query run printed {line} on stdout, stdout:\n{stdout}"
+        );
+    }
+    let (answers, run_windows) = reader
+        .join()
+        .expect("the dev socket reader stayed live to the exit");
+
+    let windows_of = |id: u64| {
+        answers
+            .iter()
+            .find_map(|answer| match answer {
+                rine_channel::QueryAnswer::Answer {
+                    id: answer_id,
+                    answer: rine_channel::StateAnswer::Windows(windows),
+                } if *answer_id == id => Some(windows.clone()),
+                _ => None,
+            })
+            .expect("the consumer's windows query reads its answer frame back")
+    };
+    let objects_of = |id: u64| {
+        answers
+            .iter()
+            .find_map(|answer| match answer {
+                rine_channel::QueryAnswer::Answer {
+                    id: answer_id,
+                    answer: rine_channel::StateAnswer::GdiObjects(objects),
+                } if *answer_id == id => Some(objects.clone()),
+                _ => None,
+            })
+            .expect("the consumer's GDI objects query reads its answer frame back")
+    };
+    let live = windows_of(1);
+    let objects = objects_of(2);
+    let after_destroy = windows_of(3);
+
+    assert_eq!(
+        live.format,
+        rine_channel::WindowsAnswer::FORMAT,
+        "the socket answer names its windows format version"
+    );
+    assert_eq!(
+        live.cap, 8,
+        "the answer names the row budget the query declared"
+    );
+    assert_eq!(
+        objects.format,
+        rine_channel::GdiObjectsAnswer::FORMAT,
+        "the socket answer names its GDI objects format version"
+    );
+    assert_eq!(
+        objects.cap, 8,
+        "the objects answer names the row budget the query declared"
+    );
+
+    // The windows answer enumerates the run's two windows: the class and
+    // title the create traffic spelled, and the child's parent link beside
+    // the overlapped window that answers none.
+    let title = |row: &rine_channel::WindowRow| row.title.to_owned();
+    let parent_row = live
+        .rows
+        .iter()
+        .find(|row| title(row) == "Query Parent")
+        .expect("the overlapped window answers as a live row");
+    let child_row = live
+        .rows
+        .iter()
+        .find(|row| title(row) == "Query Child")
+        .expect("the child window answers as a live row");
+    assert_eq!(child_row.class_name, "QueryWindowClass");
+    assert_eq!(child_row.parent, Some(parent_row.hwnd));
+    assert_eq!(
+        parent_row.parent, None,
+        "the overlapped window answers no parent link"
+    );
+    let mut window_handles: Vec<i64> = live.rows.iter().map(|row| row.hwnd).collect();
+    window_handles.sort();
+    let mut created: Vec<i64> = run_windows;
+    created.sort();
+    assert_eq!(
+        window_handles, created,
+        "the windows answer enumerates exactly the HWNDs the run's traffic created"
+    );
+
+    // The GDI objects answer enumerates the fixture's objects by kind, each
+    // naming the device context its SelectObject traffic named.
+    let brush_row = objects
+        .rows
+        .iter()
+        .find(|row| row.kind == "GdiBrush")
+        .expect("the fixture's brush answers as a live object row");
+    let dc = brush_row
+        .selected_by
+        .expect("the brush row names the device context that selects it");
+    let bitmap_row = objects
+        .rows
+        .iter()
+        .find(|row| row.kind == "GdiBitmap" && row.selected_by == Some(dc))
+        .expect("a bitmap the fixture's device context selected answers as a live row");
+    assert_eq!(bitmap_row.selected_by, Some(dc));
+
+    // The child window's destroy lands on the answer the moment its traffic
+    // does: the child is gone, the overlapped window remains.
+    assert!(
+        !after_destroy
+            .rows
+            .iter()
+            .any(|row| title(row) == "Query Child"),
+        "the destroyed child window is gone: {after_destroy:?}"
+    );
+    assert!(
+        after_destroy
+            .rows
+            .iter()
+            .any(|row| title(row) == "Query Parent"),
+        "the still-open overlapped window answers on: {after_destroy:?}"
     );
 }
 
