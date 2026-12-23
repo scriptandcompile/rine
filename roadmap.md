@@ -205,6 +205,21 @@ and files divergences as coverage bugs with the R4 trace attached; replaces
 the self-asserting C fixtures over time (`tests/fixtures` currently avoid
 APIs rine lacks).
 
+Picked up as #81 (R9a): the differential runner has one synthetic case
+running under both engines end to end. `conformance/` carries the case
+sources and a MinGW cross-build producing one x64 guest EXE per case; the
+`conformance` integration target of the rine package runs each built case
+first under `wine` as the reference capture — fresh temporary `WINEPREFIX`,
+`WINEDEBUG=-all` — and then through rine's CLI process seam with the
+dev-socket capture attached, collapsing pointer-shaped answers, thread and
+process ids, and clock-dependent answers before it compares exit codes and
+whole stdout captures. Raw captures and the per-case report stay under
+`target/conformance/` for filing. The lane skips without `wine` on `PATH`
+and without built conformance binaries, the x86-helper skip story. The
+vendored Wine kernel32 thread tests, the license audit ahead of them, and
+the baseline of known divergences are the picked-up thread-port ticket's
+next cases.
+
 ### R10 — Per-session context
 
 Move `HANDLE_TABLE`, `TLS_BITMAP`, `VIRTUAL_REGIONS`/`DEFAULT_HEAP`,

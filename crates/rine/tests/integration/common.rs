@@ -77,13 +77,14 @@ fn without_stray_canonical_knobs(cmd: &mut Command) {
     cmd.env_remove("RINE_CANONICAL_CODE_PAGE");
 }
 
-/// Runs rine with stdout and stderr captured, but never waits forever: a
-/// wedged guest run (a hung x86 helper child once stalled the whole suite
-/// for hours) fails its own test instead of stalling every other one. The
+/// Runs a launched child (rine, or the differential lane's wine) with stdout
+/// and stderr captured, but never waits forever: a wedged guest run (a hung
+/// x86 helper child once stalled the whole suite for hours) fails its own
+/// test instead of stalling every other one. The
 /// run lives in its own process group, and when the beat expires — or an
 /// orphaned grandchild keeps the pipes open after rine itself exits — the
 /// whole group gets SIGKILL, so no orphan survives the failure.
-fn run_with_bounded_time(mut cmd: Command) -> Output {
+pub fn run_with_bounded_time(mut cmd: Command) -> Output {
     const BEAT: Duration = Duration::from_secs(60);
     // A second beat for the pipe readers: rine waits on its helper to
     // finish before it exits, so a reader still waiting here belongs to an
@@ -279,13 +280,14 @@ pub fn make_executable(path: &Path) {
     std::fs::set_permissions(path, perms).expect("failed to chmod helper script");
 }
 
-/// A captured run beside a bound dev socket: exit code, the guest's stdout,
-/// and every event the run streamed, following the pattern the fault-record
-/// lane set. The `ApiCall` recording lane (issue #34) and the hook-lane
-/// tests (issue #63) stream their events through here.
+/// A captured run beside a bound dev socket: exit code, the guest's stdout
+/// and stderr, and every event the run streamed, following the pattern the
+/// fault-record lane set. The `ApiCall` recording lane (issue #34) and the
+/// hook-lane tests (issue #63) stream their events through here.
 pub struct Capture {
     pub exit_code: Option<i32>,
     pub stdout_text: String,
+    pub stderr_text: String,
     pub events: Vec<rine_channel::DevEvent>,
 }
 
@@ -300,6 +302,17 @@ pub fn run_captured(fixture_name: &str) -> Capture {
 /// config file through the `--config` argument while they ride the socket.
 pub fn run_captured_with_env(
     fixture_name: &str,
+    extra_args: &[&str],
+    envs: &[(&str, &str)],
+) -> Capture {
+    run_captured_path(&fixture(fixture_name), extra_args, envs)
+}
+
+/// Runs an arbitrary guest path beside a bound dev socket: the differential
+/// lane (issue #81) drives its built conformance cases through this seam of
+/// the CLI process, where a fixture name would pin them to the fixtures dir.
+pub fn run_captured_path(
+    binary: &Path,
     extra_args: &[&str],
     envs: &[(&str, &str)],
 ) -> Capture {
@@ -321,11 +334,12 @@ pub fn run_captured_with_env(
     let mut all_envs: Vec<(&str, &str)> = envs.to_vec();
     let socket_path = socket.to_str().expect("a temp path that is plain UTF-8");
     all_envs.push(("RINE_DEV_SOCKET", socket_path));
-    let output = run_rine_with_env(&fixture(fixture_name), extra_args, &all_envs);
+    let output = run_rine_with_env(binary, extra_args, &all_envs);
     let events = receiver.join().expect("the dev socket reader");
     Capture {
         exit_code: output.status.code(),
         stdout_text: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr_text: String::from_utf8_lossy(&output.stderr).into_owned(),
         events,
     }
 }
