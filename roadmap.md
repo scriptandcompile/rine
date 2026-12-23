@@ -262,6 +262,10 @@ report that quotes it.
 
 ### R10 — Per-session context
 
+Picked up as #85: the spec slices the track audit-first, refactor-late,
+with the audit's inventory of singletons with owners as the first slice and
+the embed session lane as the test seam the refactor's answers pin.
+
 Move `HANDLE_TABLE`, `TLS_BITMAP`, `VIRTUAL_REGIONS`/`DEFAULT_HEAP`,
 window/GDI registries, version globals behind a session struct; enables
 multi-guest-per-process, replay from recorded events, and snapshot/restore.
