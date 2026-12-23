@@ -262,9 +262,12 @@ report that quotes it.
 
 ### R10 — Per-session context
 
-Picked up as #85: the spec slices the track audit-first, refactor-late,
-with the audit's inventory of singletons with owners as the first slice and
-the embed session lane as the test seam the refactor's answers pin.
+Picked up as #85, sliced into sub-issues #86–#93 in dependency order: the
+audit's inventory of singletons with owners lands first (#86), and the
+`GuestAlreadyRan` run-claim guard lifts only at the contract step (#93),
+after every state family sits inside the session — a retry would else read
+the first attempt's still-process-wide environment, registry and CRT state.
+The embed session lane is the test seam the refactor's answers pin.
 
 Move `HANDLE_TABLE`, `TLS_BITMAP`, `VIRTUAL_REGIONS`/`DEFAULT_HEAP`,
 window/GDI registries, version globals behind a session struct; enables
