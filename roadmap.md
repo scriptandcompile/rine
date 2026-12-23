@@ -39,7 +39,6 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
-| R8 | **State snapshots + queries** — handles, regions and registries become answers on the dev socket | `rine-runtime-core`, `rine-types`, `rine-channel` | R4 | differential runner driving the query lanes (R9) |
 | R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | license check + port of `kernel32` thread tests |
 | R10 | **Per-session context** — the global registries move behind a session struct | `rine-types`, `rine-common-*`, `rine-runtime-core` | R7, R8 | inventory of the singletons with owners (audit-only PR) |
 | R11 | **Dashboard field maps** — PE headers and the fake TEB/PEB blocks name their bytes in the snapshot hex view | `rine-dev`, `rine`, `rine32` | R8 | loader computes the `{name, offset, size}` field list at map time |
@@ -190,6 +189,13 @@ each window's class, title and parent link and each GDI object's kind beside
 the device context that selects it (#79 — R8h), each on both consumer lanes
 for both guest arches, and the dashboard memory tab reading its live rows
 from the region-map answer beside the manifest fields it names (#76 — R8e).
+
+Closed as #71: every answer family the track scoped — region map, handle
+table, threads and children, TLS slots, fake TEB/PEB, windows and GDI objects
+— answers on both consumer lanes, and the `/proc` sniff the Endgame's item 3
+names is replaced. What the track deliberately left out stays out: plugin-image
+registry ownership is R10's, and the differential runner that drives these
+query lanes is R9's.
 
 ### R9 — Differential conformance runner
 
