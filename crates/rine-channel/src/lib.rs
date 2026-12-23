@@ -230,7 +230,10 @@ pub struct RegionRow {
 }
 
 /// The region-map query's answer: live rows ordered by base address, capped
-/// at the query's declared row budget.
+/// at the query's declared row budget. The manifest fields the exit-time
+/// snapshot named — the run's pid and the total bytes of its regions —
+/// generalize into this answer (issue #76, roadmap R8e), so a consumer
+/// migrating from the manifest reads them out of the answer instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegionMapAnswer {
     /// The format version the region-map query names for its answer.
@@ -242,6 +245,13 @@ pub struct RegionMapAnswer {
     /// How many live rows the provider held before the cap: a consumer
     /// reads a truncated answer when this exceeds `rows.len()`.
     pub total_rows: usize,
+    /// The pid of the process whose live rows these are: the run answering
+    /// the query, spelled as the snapshot manifest spelled it.
+    pub pid: u32,
+    /// The bytes the provider's live rows carried before the cap. Guest
+    /// memory bytes never ride the answer — this totals them, it carries
+    /// none.
+    pub total_bytes: u64,
 }
 
 impl RegionMapAnswer {
@@ -249,16 +259,23 @@ impl RegionMapAnswer {
     pub const FORMAT: &'static str = "rine-region-map-v1";
 
     /// Build the answer from the provider's live rows: ordered by base
-    /// address and capped at the query's `max_rows` budget.
+    /// address and capped at the query's `max_rows` budget. The answer
+    /// names the answering process's pid and the total bytes the rows
+    /// carried before the cap.
     pub fn capped(rows: Vec<RegionRow>, max_rows: usize) -> Self {
         let mut rows = rows;
         rows.sort_by_key(|row| row.address);
+        let total_bytes = rows
+            .iter()
+            .fold(0u64, |sum, row| sum.saturating_add(row.size));
         let (rows, total_rows) = cap_rows(rows, max_rows);
         Self {
             format: Self::FORMAT.to_owned(),
             cap: max_rows,
             rows,
             total_rows,
+            pid: std::process::id(),
+            total_bytes,
         }
     }
 }
@@ -765,6 +782,52 @@ mod tests {
             addresses,
             [0x1000, 0x4000],
             "rows order by base address, then the cap keeps the front"
+        );
+    }
+
+    #[test]
+    fn a_region_map_answer_names_the_run_pid_and_total_bytes_beside_the_rows() {
+        // The manifest fields the exit-time snapshot named — pid, total
+        // bytes — generalize into the region-map answer (issue #76,
+        // roadmap R8e), so a consumer migrating from the manifest parses
+        // them out of the answer instead.
+        let answer = RegionMapAnswer::capped(
+            vec![
+                row(0x1000, 64, "HeapAlloc"),
+                row(0x4000, 4096, "VirtualAlloc"),
+            ],
+            8,
+        );
+        assert_eq!(
+            answer.pid,
+            std::process::id(),
+            "the answer names the pid of the process whose live rows these are"
+        );
+        assert_eq!(
+            answer.total_bytes, 4160,
+            "the answer totals the bytes the live rows carry"
+        );
+        let json = serde_json::to_value(&answer).expect("the answer serializes");
+        assert_eq!(json["pid"], std::process::id());
+        assert_eq!(json["total_bytes"], 4160);
+    }
+
+    #[test]
+    fn the_region_map_total_bytes_cover_the_rows_before_the_cap() {
+        // The total names the bytes the provider held before the cap, the
+        // same shape total_rows tells the row count.
+        let answer = RegionMapAnswer::capped(
+            vec![
+                row(0x1000, 10, "a"),
+                row(0x2000, 20, "b"),
+                row(0x3000, 30, "c"),
+            ],
+            2,
+        );
+        assert_eq!(answer.rows.len(), 2, "the cap kept the front rows");
+        assert_eq!(
+            answer.total_bytes, 60,
+            "the total covers every live row, capped rows included"
         );
     }
 

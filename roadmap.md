@@ -180,7 +180,9 @@ reports those registries. Plugin-image registry ownership stays R10's.
 
 Landed so far: the region-map answer (#72, #73 — R8a, R8b), the handle-table
 answer (#74 — R8c) and the threads and children answers (#75 — R8d), each on
-both consumer lanes for both guest arches.
+both consumer lanes for both guest arches, and the dashboard memory tab reading
+its live rows from the region-map answer beside the manifest fields it names
+(#76 — R8e).
 
 ### R9 — Differential conformance runner
 

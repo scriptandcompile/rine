@@ -1,4 +1,7 @@
 // Memory tab logic (formatting, rendering, export, and state hydration).
+// The live region rows come from the region-map answer the dashboard
+// queries over the dev connection (issue #76, roadmap R8e); the bytes
+// lane stays file-backed behind the `MemorySnapshotReady` paths.
 
 function toBigInt(n) {
   try {
@@ -42,54 +45,46 @@ function formatBytesWithParens(n) {
   return `${formatBytesGrouped(bytes)} bytes (${formatBytesHuman(bytes)})`;
 }
 
+// The answer's live region rows, ordered the way the answer names them:
+// every row is a region the run holds right now (issue #76, roadmap R8e).
+function liveRegionRows() {
+  const answer = state.memory_answer;
+  if (!answer) {
+    return [];
+  }
+  return answer.rows
+    .slice()
+    .sort((a, b) => Number(a.address) - Number(b.address));
+}
+
+const LIVE_REGION_STATUS = 'Live';
+
 function buildMemoryDumpData() {
   const status = state.exited == null
     ? 'running'
     : (state.exitCode == null ? 'crashed_or_disconnected' : 'exited');
 
-  const regions = state.memory_regions
-    .slice()
-    .sort((a, b) => Number(a.address) - Number(b.address))
-    .map(r => ({
-      address: r.address,
-      address_hex: hex(r.address),
-      size: r.size,
-      size_human: formatBytesHuman(r.size),
-      source: r.source,
-      status: r.freed ? 'Freed' : 'Active',
-      freed: !!r.freed,
-    }));
+  const answer = state.memory_answer;
+  const regions = liveRegionRows().map(r => ({
+    address: r.address,
+    address_hex: hex(r.address),
+    size: r.size,
+    size_human: formatBytesHuman(r.size),
+    source: r.source,
+    status: LIVE_REGION_STATUS,
+  }));
 
   return {
     generated_at: new Date().toISOString(),
     process_status: status,
     process_exit_code: state.exitCode,
-    memory_summary: {
-      current: {
-        value: state.memory_current_usage,
-        hex: hex(state.memory_current_usage),
-        human: formatBytesDetailed(state.memory_current_usage),
-      },
-      peak: {
-        value: state.memory_peak_usage,
-        hex: hex(state.memory_peak_usage),
-        human: formatBytesDetailed(state.memory_peak_usage),
-      },
-      total_allocated: {
-        value: state.memory_total_allocated,
-        hex: hex(state.memory_total_allocated),
-        human: formatBytesDetailed(state.memory_total_allocated),
-      },
-      total_freed: {
-        value: state.memory_total_freed,
-        hex: hex(state.memory_total_freed),
-        human: formatBytesDetailed(state.memory_total_freed),
-      },
-      region_count: {
-        active: regions.filter(r => !r.freed).length,
-        total: regions.length,
-      },
-    },
+    region_map: answer ? {
+      format: answer.format,
+      pid: answer.pid,
+      cap: answer.cap,
+      total_rows: answer.total_rows,
+      total_bytes: answer.total_bytes,
+    } : null,
     regions,
   };
 }
@@ -101,13 +96,12 @@ function buildMemoryTextDump() {
   lines.push(`Generated: ${dump.generated_at}`);
   lines.push(`Status: ${dump.process_status}`);
   lines.push(`Exit Code: ${dump.process_exit_code == null ? 'n/a' : dump.process_exit_code}`);
-  lines.push('');
-  lines.push('Summary');
-  lines.push(`Current: ${dump.memory_summary.current.human}`);
-  lines.push(`Peak: ${dump.memory_summary.peak.human}`);
-  lines.push(`Total Allocated: ${dump.memory_summary.total_allocated.human}`);
-  lines.push(`Total Freed: ${dump.memory_summary.total_freed.human}`);
-  lines.push(`Regions: ${dump.memory_summary.region_count.active} active / ${dump.memory_summary.region_count.total} total`);
+  if (dump.region_map) {
+    lines.push(`Format: ${dump.region_map.format}`);
+    lines.push(`Run PID: ${dump.region_map.pid}`);
+    lines.push(`Regions: ${dump.region_map.total_rows} live`);
+    lines.push(`Total Bytes: ${formatBytesDetailed(dump.region_map.total_bytes)}`);
+  }
   lines.push('');
   lines.push('Memory Regions');
   lines.push('Address | Size | Source | Status');
@@ -159,51 +153,52 @@ async function exportMemoryText() {
 
 function renderMemorySummary() {
   const el = document.getElementById('memory-summary');
-  const activeRegions = state.memory_regions.filter(r => !r.freed).length;
+  const answer = state.memory_answer;
 
-  if (state.memory_regions.length === 0) {
+  if (!answer || answer.total_rows === 0) {
     el.innerHTML = '<div class="placeholder">No memory activity yet…</div>';
     return;
   }
 
+  // The manifest fields the tab names — format, pid, region count, total
+  // bytes (issue #76, roadmap R8e) — all spell out of the answer.
+  const capNote = answer.total_rows > answer.rows.length
+    ? ` answer capped at ${answer.cap}`
+    : '';
   el.innerHTML = [
-    `<div class="memory-stat"><span class="memory-stat-label">Current Usage</span><span class="memory-stat-value">${formatBytesWithParens(state.memory_current_usage)}</span></div>`,
-    `<div class="memory-stat"><span class="memory-stat-label">Peak Usage</span><span class="memory-stat-value">${formatBytesWithParens(state.memory_peak_usage)}</span></div>`,
-    `<div class="memory-stat"><span class="memory-stat-label">Total Allocated</span><span class="memory-stat-value">${formatBytesWithParens(state.memory_total_allocated)}</span></div>`,
-    `<div class="memory-stat"><span class="memory-stat-label">Total Freed</span><span class="memory-stat-value">${formatBytesWithParens(state.memory_total_freed)}</span></div>`,
-    `<div class="memory-stat"><span class="memory-stat-label">Regions</span><span class="memory-stat-value">${activeRegions} active / ${state.memory_regions.length} total</span></div>`,
+    `<div class="memory-stat"><span class="memory-stat-label">Format</span><span class="memory-stat-value">${esc(answer.format)}</span></div>`,
+    `<div class="memory-stat"><span class="memory-stat-label">Run PID</span><span class="memory-stat-value">${answer.pid}</span></div>`,
+    `<div class="memory-stat"><span class="memory-stat-label">Regions</span><span class="memory-stat-value">${answer.total_rows} live${capNote}</span></div>`,
+    `<div class="memory-stat"><span class="memory-stat-label">Total Bytes</span><span class="memory-stat-value">${formatBytesWithParens(answer.total_bytes)}</span></div>`,
   ].join('');
 }
 
 function renderMemoryTable() {
   const tbody = document.getElementById('memory-tbody');
   const filterText = (document.getElementById('memory-filter').value || '').toLowerCase();
-  const activeOnly = document.getElementById('memory-active-only').checked;
 
-  const rows = state.memory_regions
-    .slice()
-    .sort((a, b) => Number(a.address) - Number(b.address))
-    .filter(r => {
-      if (activeOnly && r.freed) return false;
-      if (!filterText) return true;
-      return (
-        hex(r.address).toLowerCase().includes(filterText)
-        || String(r.size).toLowerCase().includes(filterText)
-        || String(r.source || '').toLowerCase().includes(filterText)
-      );
-    });
+  const rows = liveRegionRows().filter(r => {
+    if (!filterText) return true;
+    return (
+      hex(r.address).toLowerCase().includes(filterText)
+      || String(r.size).toLowerCase().includes(filterText)
+      || String(r.source || '').toLowerCase().includes(filterText)
+    );
+  });
 
   if (rows.length === 0) {
     tbody.innerHTML = '<tr><td colspan="4" class="placeholder">No matching memory regions</td></tr>';
     return;
   }
 
+  // Every row the answer carries is a live region of the run: the answer
+  // drops a row the moment the run frees its bytes.
   tbody.innerHTML = rows.map(r =>
-    `<tr class="${r.freed ? 'row-closed' : ''}">
+    `<tr>
       <td>${hex(r.address)}</td>
       <td>${formatBytesWithParens(r.size)}</td>
       <td>${esc(r.source)}</td>
-      <td class="${r.freed ? 'status-closed' : 'status-open'}">${r.freed ? 'Freed' : 'Active'}</td>
+      <td class="status-open">${LIVE_REGION_STATUS}</td>
     </tr>`
   ).join('');
 }
@@ -470,49 +465,41 @@ async function loadSnapshotHexChunk() {
   }
 }
 
+// The region-map answer the backend read off the dev connection (issue
+// #76, roadmap R8e): the live rows and manifest fields the memory tab
+// renders, restated each time an answer arrives.
+function handleRegionMapAnswer(answer) {
+  state.memory_answer = answer;
+  renderMemorySummary();
+  renderMemoryTable();
+  renderSnapshotCaptureNote();
+}
+
+// The fields the tab names beside the bytes lane: the snapshot note
+// reads its region count and total bytes from the answer, not from the
+// snapshot event or the manifest file. The counts are the last live answer,
+// not the frozen snapshot's own rows: label them as answered.
+function renderSnapshotCaptureNote() {
+  const note = document.getElementById('memory-final-note');
+  if (!note || !state.memory_snapshot || !state.memory_answer) {
+    return;
+  }
+  // The numbers spell what the region map answered, not what the manifest
+  // file froze: the last answer the run gave before it wrote the files.
+  note.textContent = `Snapshot captured: the region map answered ${state.memory_answer.total_rows} live regions, ${formatBytesWithParens(state.memory_answer.total_bytes)}.`;
+}
+
 function handleMemoryEvent(event) {
   switch (event.type) {
-    case 'MemoryAllocated':
-      state.memory_regions.push({
-        address: event.address,
-        size: event.size,
-        source: event.source,
-        freed: false,
-      });
-      state.memory_total_allocated += event.size;
-      state.memory_current_usage += event.size;
-      state.memory_peak_usage = Math.max(state.memory_peak_usage, state.memory_current_usage);
-      renderMemorySummary();
-      renderMemoryTable();
-      return true;
-    case 'MemoryFreed': {
-      let freedSize = event.size;
-      for (let i = state.memory_regions.length - 1; i >= 0; i--) {
-        const region = state.memory_regions[i];
-        if (!region.freed && region.address === event.address) {
-          region.freed = true;
-          freedSize = region.size;
-          break;
-        }
-      }
-      state.memory_total_freed += freedSize;
-      state.memory_current_usage = Math.max(0, state.memory_current_usage - freedSize);
-      renderMemorySummary();
-      renderMemoryTable();
-      return true;
-    }
     case 'MemorySnapshotReady':
+      // The bytes lane stays file-backed: this row names the manifest and
+      // blob paths the hex viewer keeps reading in chunks.
       state.memory_snapshot = {
         json_path: event.json_path,
         bin_path: event.bin_path,
-        region_count: event.region_count,
-        total_bytes: event.total_bytes,
       };
       renderFinalMemoryMapping();
-      const note = document.getElementById('memory-final-note');
-      if (note) {
-        note.textContent = `Snapshot captured: ${event.region_count} regions, ${formatBytesWithParens(event.total_bytes)}.`;
-      }
+      renderSnapshotCaptureNote();
       loadSnapshotMetaAndRegions();
       return true;
     default:
@@ -521,20 +508,8 @@ function handleMemoryEvent(event) {
 }
 
 function hydrateMemoryState(snap) {
-  if (snap.memory_regions && snap.memory_regions.length) {
-    state.memory_regions = snap.memory_regions;
-  }
-  if (typeof snap.memory_current_usage === 'number') {
-    state.memory_current_usage = snap.memory_current_usage;
-  }
-  if (typeof snap.memory_peak_usage === 'number') {
-    state.memory_peak_usage = snap.memory_peak_usage;
-  }
-  if (typeof snap.memory_total_allocated === 'number') {
-    state.memory_total_allocated = snap.memory_total_allocated;
-  }
-  if (typeof snap.memory_total_freed === 'number') {
-    state.memory_total_freed = snap.memory_total_freed;
+  if (snap.memory_answer) {
+    state.memory_answer = snap.memory_answer;
   }
   if (snap.memory_snapshot) {
     state.memory_snapshot = snap.memory_snapshot;
@@ -553,7 +528,6 @@ function bindMemoryUi() {
   });
 
   document.getElementById('memory-filter').addEventListener('input', renderMemoryTable);
-  document.getElementById('memory-active-only').addEventListener('change', renderMemoryTable);
   document.getElementById('memory-export-json').addEventListener('click', exportMemoryJson);
   document.getElementById('memory-export-text').addEventListener('click', exportMemoryText);
   document.getElementById('memory-snapshot-region').addEventListener('change', () => {

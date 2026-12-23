@@ -27,11 +27,7 @@ let state = {
   windows: [],
   dialog_calls: [],
   fault_records: [],
-  memory_regions: [],
-  memory_current_usage: 0,
-  memory_peak_usage: 0,
-  memory_total_allocated: 0,
-  memory_total_freed: 0,
+  memory_answer: null,
   memory_snapshot: null,
   memory_snapshot_meta: null,
 };
@@ -406,8 +402,9 @@ function handleEvent(event) {
     case 'TlsFreed':
       state.tls_slots = state.tls_slots.filter(i => i !== event.index);
       break;
-    case 'MemoryAllocated':
-    case 'MemoryFreed':
+    // The alloc/free rows keep their place in the event log only: the
+    // memory tab renders the region-map answer instead of folding them
+    // (issue #76, roadmap R8e).
     case 'MemorySnapshotReady':
       handleMemoryEvent(event);
       break;
@@ -468,6 +465,12 @@ function handleEvent(event) {
 // ── Wire up ────────────────────────────────────────
 listen('dev-event', (e) => {
   handleEvent(e.payload);
+});
+
+// The region-map answer the backend read off the dev connection (issue
+// #76, roadmap R8e): the memory tab's live rows, straight from the query.
+listen('memory-answer', (e) => {
+  handleRegionMapAnswer(e.payload);
 });
 
 listen('rine-disconnected', () => {

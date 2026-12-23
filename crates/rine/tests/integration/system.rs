@@ -216,6 +216,18 @@ fn region_map_query_answers_over_the_dev_socket() {
         "the answer carries the guest's heap region: {answer:?}"
     );
 
+    // The manifest fields generalize into the answer (issue #76, roadmap
+    // R8e): the run's pid beside the rows, and the total bytes they carry.
+    assert_ne!(
+        answer.pid,
+        std::process::id(),
+        "the pid the answer names belongs to the run, not the consumer reading the frame"
+    );
+    assert!(
+        answer.total_bytes >= 4096 + 64,
+        "the answer totals the bytes its live rows carry: {answer:?}",
+    );
+
     // A query the run cannot answer: typed refusal, and the very
     // connection that refused kept streaming to the run's end.
     let refusal = answers

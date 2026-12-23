@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
-use rine_channel::{DevEvent, DevReceiver, OutputStream};
+use rine_channel::{
+    DevEvent, DevFrame, DevReceiver, OutputStream, QueryAnswer, StateAnswer, StateQuery,
+};
 use rine_dev_lib::*;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, DragDropEvent, Emitter, Manager, State, WindowEvent};
@@ -228,9 +230,11 @@ fn main() {
                 });
             }
 
-            // Background thread: receive dev events from rine over the socket.
+            // Background thread: receive dev events from rine over the
+            // socket, beside the region-map answers the dashboard queries
+            // the run for (issue #76, roadmap R8e).
             std::thread::spawn(move || {
-                let receiver = match DevReceiver::bind(&socket) {
+                let mut receiver = match DevReceiver::bind(&socket) {
                     Ok(r) => r,
                     Err(e) => {
                         eprintln!("rine-dev: failed to bind socket: {e}");
@@ -238,21 +242,59 @@ fn main() {
                     }
                 };
 
-                for result in receiver.into_stream() {
-                    match result {
-                        Ok(ref event) => {
+                let mut memory_lane = MemoryQueryLane::default();
+                loop {
+                    match receiver.recv_frame() {
+                        Ok(DevFrame::Event(event)) => {
+                            // The run streamed alloc/free traffic: the
+                            // memory tab renders live region rows from the
+                            // query answer, so the rows nudge a refresh of
+                            // the lane rather than fold into it.
+                            if is_region_traffic(&event) {
+                                memory_lane.note_traffic();
+                                memory_lane.write_next_query(&mut receiver);
+                            }
                             if let Some(state) = handle.try_state::<AppState>() {
                                 let mut snap = state.0.lock().unwrap();
-                                apply_event(&mut snap, event);
+                                apply_event(&mut snap, &event);
                             }
                             // A run's PE arrived: the window names the run too.
-                            if let DevEvent::PeLoaded { exe_path, .. } = event
+                            if let DevEvent::PeLoaded { exe_path, .. } = &event
                                 && let Some(window) = handle.get_webview_window("main")
                             {
                                 let _ = window
                                     .set_title(&run_window_title(std::path::Path::new(exe_path)));
                             }
-                            let _ = handle.emit("dev-event", event);
+                            let _ = handle.emit("dev-event", &event);
+                        }
+                        Ok(DevFrame::Answer(answer)) => {
+                            let (id, map) = match answer {
+                                QueryAnswer::Answer {
+                                    id,
+                                    answer: StateAnswer::RegionMap(map),
+                                } => (id, map),
+                                // A refusal for the lane's own query releases
+                                // its slot, so the next traffic nudge asks
+                                // again instead of waiting out a stuck query.
+                                QueryAnswer::Refused { id, query, reason } => {
+                                    if memory_lane.settle_query(id) {
+                                        eprintln!(
+                                            "rine-dev: region-map query refused: {query}: {reason}"
+                                        );
+                                    }
+                                    continue;
+                                }
+                                _ => continue,
+                            };
+                            if memory_lane.settle_query(id) {
+                                if let Some(state) = handle.try_state::<AppState>() {
+                                    state.0.lock().unwrap().memory_answer = Some(map.clone());
+                                }
+                                let _ = handle.emit("memory-answer", &map);
+                                // Coalesced traffic re-attaches right away,
+                                // so the tab never settles on a stale answer.
+                                memory_lane.write_next_query(&mut receiver);
+                            }
                         }
                         Err(e) => {
                             eprintln!("rine-dev: recv error: {e}");
@@ -281,6 +323,81 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running rine-dev");
+}
+
+/// The dashboard's region-map refresh lane (issue #76, roadmap R8e):
+/// the run's alloc/free traffic nudges a region-map query over the
+/// connection the events already ride, and the lane keeps one query in
+/// flight at a time, coalescing the traffic that streams behind it so a
+/// flood of alloc rows never floods the socket with queries.
+#[derive(Default)]
+struct MemoryQueryLane {
+    next_id: u64,
+    pending: Option<u64>,
+    dirty: bool,
+}
+
+impl MemoryQueryLane {
+    /// The row budget a refresh names: capped like the call lane bounds a
+    /// long run (issue #47), so one big region map never overflows a frame.
+    const MAX_ROWS: usize = 1_000;
+
+    /// The run streamed an alloc or free row.
+    fn note_traffic(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Write the lane's next query frame, when it has one, on the
+    /// connection the events ride. A send failure rides out through the
+    /// next read error.
+    fn write_next_query(&mut self, receiver: &mut DevReceiver) {
+        if let Some((id, query)) = self.next_query()
+            && let Err(e) = receiver.send_query(id, &query)
+        {
+            eprintln!("rine-dev: failed to ask for the region map: {e}");
+        }
+    }
+
+    /// The query frame to write next: none while a query is in flight or
+    /// no traffic streamed since the last answer.
+    fn next_query(&mut self) -> Option<(u64, StateQuery)> {
+        if self.pending.is_some() || !self.dirty {
+            return None;
+        }
+        self.dirty = false;
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.pending = Some(id);
+        Some((
+            id,
+            StateQuery::RegionMap {
+                max_rows: Self::MAX_ROWS,
+            },
+        ))
+    }
+
+    /// The frame named the query the lane has outstanding — its answer
+    /// arrived, or the run refused it. Clears the slot so the next traffic
+    /// nudge writes a fresh query. False when the id names a query the lane
+    /// never wrote.
+    fn settle_query(&mut self, id: u64) -> bool {
+        if self.pending == Some(id) {
+            self.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// The rows whose traffic the memory tab renders as live region rows from
+/// the region-map answer, rather than folding as events (issue #76, roadmap
+/// R8e).
+fn is_region_traffic(event: &DevEvent) -> bool {
+    matches!(
+        event,
+        DevEvent::MemoryAllocated { .. } | DevEvent::MemoryFreed { .. }
+    )
 }
 
 fn is_exe_path(path: &std::path::Path) -> bool {
@@ -583,51 +700,21 @@ fn apply_event(snap: &mut StateSnapshot, event: &DevEvent) {
         DevEvent::TlsFreed { index } => {
             snap.tls_slots.retain(|i| i != index);
         }
-        DevEvent::MemoryAllocated {
-            address,
-            size,
-            source,
-        } => {
-            snap.memory_regions.push(rine_dev_lib::MemoryRegionInfo {
-                address: *address,
-                size: *size,
-                source: source.clone(),
-                freed: false,
-            });
-            snap.memory_total_allocated = snap.memory_total_allocated.saturating_add(*size);
-            snap.memory_current_usage = snap.memory_current_usage.saturating_add(*size);
-            snap.memory_peak_usage = snap.memory_peak_usage.max(snap.memory_current_usage);
-        }
-        DevEvent::MemoryFreed {
-            address,
-            size,
-            source: _,
-        } => {
-            let mut freed_size = *size;
-            if let Some(region) = snap
-                .memory_regions
-                .iter_mut()
-                .rev()
-                .find(|r| r.address == *address && !r.freed)
-            {
-                region.freed = true;
-                freed_size = region.size;
-            }
-
-            snap.memory_total_freed = snap.memory_total_freed.saturating_add(freed_size);
-            snap.memory_current_usage = snap.memory_current_usage.saturating_sub(freed_size);
-        }
+        // The memory tab renders the region-map answer, not these rows:
+        // the alloc/free traffic only nudges the query (issue #76,
+        // roadmap R8e).
+        DevEvent::MemoryAllocated { .. } | DevEvent::MemoryFreed { .. } => {}
         DevEvent::MemorySnapshotReady {
             json_path,
             bin_path,
-            region_count,
-            total_bytes,
+            ..
         } => {
+            // The bytes lane stays file-backed: this row names the manifest
+            // and blob paths the dashboard's hex viewer later opens through
+            // `load_memory_snapshot_meta` and `read_memory_snapshot_chunk`.
             snap.memory_snapshot = Some(rine_dev_lib::MemorySnapshotInfo {
                 json_path: json_path.clone(),
                 bin_path: bin_path.clone(),
-                region_count: *region_count,
-                total_bytes: *total_bytes,
             });
         }
         DevEvent::DialogOpened {
@@ -700,5 +787,86 @@ fn apply_event(snap: &mut StateSnapshot, event: &DevEvent) {
             // The state provider stamps its child rows from this traffic;
             // the dashboard itself shows no child pane yet.
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MemoryQueryLane;
+    use rine_channel::StateQuery;
+
+    #[test]
+    fn the_first_memory_traffic_opens_a_region_map_query_and_more_coalesces_behind_it() {
+        let mut lane = MemoryQueryLane::default();
+        lane.note_traffic();
+        let (id, query) = lane
+            .next_query()
+            .expect("the first row opens a refresh query");
+        assert_eq!(
+            query,
+            StateQuery::RegionMap {
+                max_rows: MemoryQueryLane::MAX_ROWS
+            },
+            "the refresh names the region-map query with the lane's row budget"
+        );
+
+        lane.note_traffic();
+        assert!(
+            lane.next_query().is_none(),
+            "rows streamed behind a query in flight coalesce into it"
+        );
+
+        assert!(
+            lane.settle_query(id),
+            "the lane takes the answer its own query asked for"
+        );
+        let (again, _) = lane
+            .next_query()
+            .expect("the coalesced traffic re-attaches a query right away");
+        assert_ne!(again, id, "the re-attached query rides a fresh id");
+    }
+
+    #[test]
+    fn a_refusal_settles_the_lane_so_the_next_traffic_nudge_asks_again() {
+        let mut lane = MemoryQueryLane::default();
+        lane.note_traffic();
+        let (id, _) = lane
+            .next_query()
+            .expect("the nudge opened a query for the lane");
+
+        // The run refused the query: the lane releases the slot rather than
+        // waiting out a query that never answers.
+        assert!(
+            lane.settle_query(id),
+            "a refusal for the lane's own id settles it"
+        );
+        lane.note_traffic();
+        let (again, _) = lane
+            .next_query()
+            .expect("the lane asks again after a refusal");
+        assert_ne!(again, id, "the retry rides a fresh id");
+    }
+
+    #[test]
+    fn the_lane_writes_no_query_without_traffic_and_answers_no_foreign_id() {
+        let mut lane = MemoryQueryLane::default();
+        assert!(
+            lane.next_query().is_none(),
+            "no memory traffic means no query"
+        );
+
+        lane.note_traffic();
+        let (id, _) = lane
+            .next_query()
+            .expect("the nudge opened a query for the lane");
+        assert!(
+            !lane.settle_query(id.wrapping_add(1)),
+            "an answer for an id the lane never wrote is not the lane's"
+        );
+        assert!(lane.settle_query(id), "the lane's own id still answers");
+        assert!(
+            lane.next_query().is_none(),
+            "traffic that arrived answered stays quiet after its answer"
+        );
     }
 }

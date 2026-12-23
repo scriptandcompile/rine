@@ -14,11 +14,10 @@ pub struct StateSnapshot {
     /// capped to the most recent rows (issue #47).
     pub calls: Vec<ApiCallInfo>,
     pub tls_slots: Vec<u32>,
-    pub memory_regions: Vec<MemoryRegionInfo>,
-    pub memory_current_usage: u64,
-    pub memory_peak_usage: u64,
-    pub memory_total_allocated: u64,
-    pub memory_total_freed: u64,
+    /// The last region-map answer read off the dev connection (issue #76,
+    /// roadmap R8e): the memory tab renders its live rows instead of
+    /// folding alloc/free events itself.
+    pub memory_answer: Option<rine_channel::RegionMapAnswer>,
     pub memory_snapshot: Option<MemorySnapshotInfo>,
     pub dialog_calls: Vec<DialogCallInfo>,
     /// Every fault the dispatcher named, in stream order (issue #29).
@@ -96,21 +95,16 @@ pub struct ApiCallInfo {
     pub thread_id: u32,
 }
 
-/// A tracked memory region.
-#[derive(Debug, Clone, Serialize)]
-pub struct MemoryRegionInfo {
-    pub address: u64,
-    pub size: u64,
-    pub source: String,
-    pub freed: bool,
-}
-
+/// The exit-time snapshot's file-backed lane (issue #76, roadmap R8e): the
+/// manifest and blob paths the `MemorySnapshotReady` row named, kept so the
+/// dashboard's hex viewer keeps reading them in chunks — through
+/// `load_memory_snapshot_meta` and `read_memory_snapshot_chunk` — unchanged.
+/// The region rows themselves now come from the region-map answer beside
+/// them, not from the manifest file.
 #[derive(Debug, Clone, Serialize)]
 pub struct MemorySnapshotInfo {
     pub json_path: String,
     pub bin_path: String,
-    pub region_count: usize,
-    pub total_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]

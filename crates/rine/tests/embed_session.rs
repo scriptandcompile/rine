@@ -1152,6 +1152,25 @@ fn a_region_map_query_answers_the_live_region_rows_mid_run() {
         row_for("HeapAlloc").expect("the guest's heap region answers while the run is in flight");
     assert_eq!(heap_alloc["size"], 64);
 
+    // The manifest fields generalize into the answer (issue #76, roadmap
+    // R8e): the provider process's pid beside the rows, and the total
+    // bytes the rows carry.
+    let total_bytes = full["total_bytes"]
+        .as_u64()
+        .expect("a total the answer names");
+    let rows_sum: u64 = rows
+        .iter()
+        .map(|row| row["size"].as_u64().expect("a size each region row names"))
+        .sum();
+    assert_eq!(
+        total_bytes, rows_sum,
+        "the answer totals the bytes of its live rows, stderr:\n{stderr}"
+    );
+    assert!(
+        full["pid"].as_u64().expect("a pid the answer names") > 0,
+        "the answer names the pid of the process the rows live in, stderr:\n{stderr}"
+    );
+
     // A row's fields are its typed state alone: no field carries guest
     // memory bytes.
     let mut keys: Vec<&str> = rows[0]
