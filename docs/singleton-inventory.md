@@ -40,15 +40,15 @@ mutable state and carry no rows. The fixture providers under
 
 | Static | Module | What it records | Disposition |
 |---|---|---|---|
-| `HANDLE_TABLE` | `crates/rine-types/src/handles/handle_tables.rs` | The kernel handle space itself: every `HANDLE` → `HandleEntry` row the guest's file, waitable, process, heap, registry-key, window, and accelerator APIs open or create, plus the three pre-registered I/O handles | per-session (R10b) |
+| `HANDLE_TABLE` | retired with issue #87; the space now lives in the session's bundle (`crates/rine-types/src/session_state.rs`), and `handle_table()` resolves it | The kernel handle space itself: every `HANDLE` → `HandleEntry` row the guest's file, waitable, process, heap, registry-key, window, and accelerator APIs open or create, plus the three pre-registered I/O handles | moved (R10b, issue #87) |
 | `NEXT_THREAD_ID` | `crates/platform/win-common/rine-common-kernel32/src/thread.rs` | The counter that hands out the run's fake thread ids | per-session (R10b) |
 
 ## TLS slots
 
 | Static | Module | What it records | Disposition |
 |---|---|---|---|
-| `TLS_BITMAP` | `crates/platform/win-common/shared/threading-runtime/src/lib.rs` | The `TlsAlloc` slot-index allocation bitmap | per-session (R10b) |
-| `TLS_VALUES` | same file (thread_local) | Each thread's TLS slot values | thread-local (Win32 contract: `TlsGetValue` names the calling thread) |
+| `TLS_BITMAP` | retired with issue #87; the bitmap now lives in the session's bundle (`crates/rine-types/src/session_state.rs`) | The `TlsAlloc` slot-index allocation bitmap | moved (R10b, issue #87) |
+| `TLS_VALUES` | same, retired with issue #87; the bundle's TLS values map keeps a thread key per entry | Each thread's TLS slot values | moved (R10b, issue #87) — the bundle owns the values and keys them by the calling thread, so `TlsGetValue` still names the calling thread |
 
 ## Region table and default heap
 
@@ -157,6 +157,17 @@ fold into the session that relayed them.
 | `TLS_TABLE` | same file | Allocated TLS slot indices | per-session (R10c) |
 | `FAKE_BLOCKS` | same file | The run's fake TEB/PEB block addresses | per-session (R10c) |
 
+## The session's state bundle (R10b, issue #87)
+
+The two families above moved inside it. The statics that reach it, in order
+of how they get there:
+
+| Static | Module | What it records | Disposition |
+|---|---|---|---|
+| `ACTIVE_SESSION_STATE` | `crates/rine-types/src/session_state.rs` | The install slot holding the active session's bundle, so the host's `rine_session_state_acquire` accessor hands it out | process-wide (the one install slot the family keeps; it addresses no handle space itself, and the session owns what it points at) |
+| `LOCAL_SESSION_STATE` | same file (fn-local) | This image's private bundle, standing in for the retired R10b statics where no host accessor resolves: unit tests, statically linked tools, and provider images the host never installs a run for | process-wide (fallback of the retired statics) |
+| `LOCATED` (session accessor) | same file (fn-local) | This image's resolved pointer to the host's session accessor | already threaded (accessor seam over `ACTIVE_SESSION_STATE`; the bundle address itself is never cached, so the answer follows the installed session) |
+
 ## Statics that stay process-wide (named reasons)
 
 | Static | Module | Reason it stays process-wide |
@@ -175,7 +186,7 @@ fold into the session that relayed them.
 | `MAIN_IMAGE` / `MAIN_IMAGE_SIZE` | same file | The launcher's published environment names this process's main image; one image per process |
 | `CURSOR_PROVIDER`, `ENABLED` (user32 log toggles) | user32 files above | Host-environment switches, chosen outside the run; no run-state rows |
 | `HOST_ACCESSORS` | `crates/rine-types/src/last_error.rs` | Already threaded: one host binary owns the shared thread-local last-error storage per process |
-| `FIRST_SESSION_RUN` | `crates/rine/src/session.rs` | The run-claim guard over the registries; it retires when they move per-session (R10b lifts the `GuestAlreadyRan` refusal) |
+| `FIRST_SESSION_RUN` | `crates/rine/src/session.rs` | The run-claim guard over the registries still process-wide today; issue #87 moved the kernel handle space and TLS slots inside the session's bundle without lifting the `GuestAlreadyRan` refusal, and the guard's lift rides the contract ticket (#93) |
 
 ## Already-threaded last-error storage
 

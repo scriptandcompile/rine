@@ -43,6 +43,16 @@ pub extern "C" fn rine_gdi_state_acquire() -> *const core::ffi::c_void {
     rine_common_gdi32::host_gdi_state_cell() as *const _ as *const core::ffi::c_void
 }
 
+/// Accessor for the run's state bundle (issue #87, roadmap R10b), mirroring
+/// the launcher's export: this helper's provider images resolve the run's
+/// kernel handle space and TLS index space through this symbol, so host and
+/// providers answer from the one bundle installed below instead of each
+/// keeping a copy of the runtime's process statics.
+#[unsafe(no_mangle)]
+pub extern "C" fn rine_session_state_acquire() -> *const core::ffi::c_void {
+    rine_types::session_state::acquired_session_state() as *const _ as *const core::ffi::c_void
+}
+
 /// Accessors for the one last-error value (issue #5).
 ///
 /// Every reimplemented DLL image resolves the calling thread's last-error
@@ -510,6 +520,16 @@ fn run(
         &app_config,
         &config_file,
     );
+
+    // Install the run's state bundle before any provider library opens
+    // (issue #87): the run's kernel handle space and TLS index space live
+    // in the one bundle, this helper's own runtime copy reads its install
+    // slot outright, and every provider `.so` opened below answers through
+    // the `rine_session_state_acquire` export above, so host and providers
+    // share one state. The helper's run ends with the process exiting, and
+    // the bundle lives as long as the installed slot points at it.
+    let session_state = std::sync::Arc::new(rine_types::session_state::SessionState::new());
+    rine_types::session_state::install_session_state(&session_state);
 
     // Publish the run's config-file providers before any provider library
     // opens. Every provider `.so` opened afterwards installs them into its

@@ -2683,3 +2683,205 @@ fn windows_and_gdi_objects_answer_the_run_state_mid_run() {
         "the capped GDI objects answer still names every live row before the cap"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────
+// Issue #87 (roadmap R10b): the session owns one state bundle per run, and
+// the run's kernel handle space and TLS index space answer from it.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// The child test's name for the session-state-bundle re-exec lane.
+const SESSION_STATE_CHILD_TEST: &str = "session_state_bundle_child_run";
+
+/// The child side: this image's copy of the runtime answers from its private
+/// bundle before any session runs, a first attempt then fails before its
+/// claim installs anything, and the attempt that follows answers fresh kernel
+/// handle values and TLS indices through the bundle the session installed.
+/// The answers the child took land in the lane's JSON, where the parent
+/// reads them.
+#[test]
+fn session_state_bundle_child_run() {
+    // The interim global-state rule, as for every in-process embed test.
+    let _lane = SESSION_PROCESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let Some(answers_file) = std::env::var_os("RINE_SESSION_STATE_ANSWERS") else {
+        // The harness ran this lane helper on its own: no parent asked for
+        // a child run, so there is nothing to run.
+        return;
+    };
+    let answers_file = PathBuf::from(answers_file);
+
+    // This image keeps private kernel handle and TLS index spaces where no
+    // session bundle is handed out (issue #87: today's process-static
+    // behavior, kept for images the host never installs a run for). Dirty
+    // them first, so the fresh spaces the session hands out cannot be
+    // inherited by accident.
+    let dirty_handle =
+        rine_types::handles::handle_table().insert(rine_types::handles::HandleEntry::File(41));
+    let dirty_index =
+        rine_types::session_state::tls_alloc().expect("the private index space hands one out");
+    assert!(rine_types::session_state::tls_set_value(dirty_index, 9));
+
+    let dir = std::env::temp_dir().join("embed-session");
+    std::fs::create_dir_all(&dir).expect("a lane temp dir");
+    let guest = dir.join("session_state_lane.exe");
+    write_minimal_probe_pe64(&guest);
+
+    // The first attempt: a malformed canonical knob refuses the run at
+    // validation, before the attempt claims the process or installs a
+    // bundle. SAFETY: the mutex serializes every session test in this
+    // target, so no other session test races the environment.
+    unsafe {
+        std::env::set_var(
+            rine_types::canonical_env::ENV_CANONICAL_OS_BUILD,
+            "not-a-build-number",
+        )
+    };
+    let refused = GuestSession::new(&guest)
+        .with_config(AppConfig::default())
+        .with_run_record_destination(Destination::Stdout)
+        .run()
+        .expect_err("a malformed canonical knob refuses the run");
+    assert!(
+        matches!(refused, SessionError::CanonicalEnvironment(_)),
+        "the malformed knob refuses the run with the named error, not {refused}"
+    );
+    let installed_by_refusal = rine_types::session_state::acquired_session_state().is_null();
+    // SAFETY: the mutex serializes every session test in this target.
+    unsafe { std::env::remove_var(rine_types::canonical_env::ENV_CANONICAL_OS_BUILD) };
+
+    // The second attempt claims the process and installs its bundle, then
+    // returns before the guest's entry: the minimal probe image never maps.
+    let session = GuestSession::new(&guest)
+        .with_config(AppConfig::default())
+        .with_run_record_destination(Destination::Stdout);
+    let error = session
+        .run()
+        .expect_err("the probe image ends the run before entry");
+    assert!(
+        !matches!(error, SessionError::GuestAlreadyRan { .. }),
+        "the refused first attempt claimed nothing, so the second attempt claims: {error}"
+    );
+
+    // The run answers its own spaces through the installed bundle: the
+    // first handle id and the first TLS index, with no row of the private
+    // spaces in the answer.
+    let installed = !rine_types::session_state::acquired_session_state().is_null();
+    // The row the private space holds answers nothing in the installed
+    // table: the bundle inherits no private row, it only restarts its
+    // counter at the same base. Probe before the bundle hands out its own
+    // row at 0x1000, where the dirty handle's id would collide.
+    let dirty_row_gone = rine_types::handles::handle_table()
+        .get_fd(dirty_handle)
+        .is_none();
+    let fresh_handle =
+        rine_types::handles::handle_table().insert(rine_types::handles::HandleEntry::File(43));
+    let fresh_index = rine_types::session_state::tls_alloc();
+    let fresh_value = rine_types::session_state::tls_get_value(dirty_index);
+
+    // The session retiring clears its install slot: no image answers a
+    // bundle behind a freed one.
+    drop(session);
+    let cleared = rine_types::session_state::acquired_session_state().is_null();
+
+    let answers = std::fs::File::create(&answers_file).expect("the answers lane is writable");
+    serde_json::to_writer(
+        std::io::BufWriter::new(answers),
+        &serde_json::json!({
+            "refused_before_claim": installed_by_refusal,
+            "installed": installed,
+            "fresh_handle_base": fresh_handle.as_raw(),
+            "dirty_row_gone": dirty_row_gone,
+            "fresh_index": fresh_index,
+            "fresh_value": fresh_value,
+            "cleared_on_drop": cleared,
+        }),
+    )
+    .expect("the answers serialize");
+}
+
+/// One embedded session per re-exec for the state-bundle lane: the child is
+/// this same test binary, asked for the state-bundle child by name.
+fn spawn_session_state_child(answers_file: &Path, home: &Path) -> std::process::Output {
+    let mut child = std::process::Command::new(
+        std::env::current_exe().expect("the test binary re-execs itself"),
+    );
+    child
+        .arg("--exact")
+        .arg(SESSION_STATE_CHILD_TEST)
+        .arg("--nocapture")
+        .env("HOME", home)
+        .env("RINE_PLUGIN_DIR", plugin_dir_for_arch())
+        .env("RINE_SESSION_STATE_ANSWERS", answers_file)
+        .env_remove("RINE_DEV_SOCKET")
+        .env_remove("RINE_RUN_RECORD")
+        .env_remove("RINE_STATE_DIR")
+        .env_remove("RINE_CANONICAL_OS_BUILD")
+        .env_remove("RINE_CANONICAL_LOCALE")
+        .env_remove("RINE_CANONICAL_CODE_PAGE");
+    child
+        .output()
+        .expect("could not re-exec the test binary for one state-bundle session")
+}
+
+/// The parent side: a process whose private runtime statics are dirty sees a
+/// first attempt that fails before claiming, then a second attempt that
+/// installs its bundle and answers fresh kernel handle values and TLS
+/// indices — the bundle rides the claim, and the session that owns it retires
+/// it.
+#[test]
+fn a_second_attempt_in_one_process_answers_fresh_kernel_handle_values_and_tls_indices() {
+    let lane = unique_temp_dir("embed-session-state-lane");
+    let home = lane.join("home");
+    std::fs::create_dir_all(&home).expect("a lane home");
+    let answers_file = lane.join("session-state-answers.json");
+
+    let child = spawn_session_state_child(&answers_file, &home);
+    let stderr = String::from_utf8_lossy(&child.stderr).into_owned();
+    assert_eq!(
+        child.status.code(),
+        Some(0),
+        "the state-bundle child run ends green, stderr:\n{stderr}"
+    );
+
+    let answers: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&answers_file).expect("the child did not write the answers file"),
+    )
+    .expect("the answers lane carries JSON");
+
+    assert_eq!(
+        answers["refused_before_claim"], true,
+        "the refused attempt installed no bundle, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["installed"], true,
+        "the second attempt's bundle rides the claim, stderr:\n{stderr}"
+    );
+    // The fresh spaces hand out their first values: the kernel handle space
+    // starts at the 0x1000 base, and the row the private spaces hold answers
+    // nothing there.
+    assert_eq!(
+        answers["fresh_handle_base"].as_i64(),
+        Some(0x1000),
+        "the installed bundle hands out its own first handle id, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["dirty_row_gone"], true,
+        "the installed bundle answers no row of the private spaces, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["fresh_index"].as_u64(),
+        Some(0),
+        "the installed bundle's TLS index space starts fresh, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["fresh_value"].as_u64(),
+        Some(0),
+        "and carries no value the private spaces set, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["cleared_on_drop"], true,
+        "the session retiring its bundle clears the install slot, stderr:\n{stderr}"
+    );
+}

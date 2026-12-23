@@ -1,0 +1,460 @@
+//! The per-session state bundle (issue #87, roadmap R10b): one
+//! [`SessionState`] holding the kernel handle space and the TLS slot
+//! index space a single guest run answers from.
+//!
+//! The session owns one bundle per run and installs it beside the run's
+//! claim on the process; every runtime image — the host binary and each
+//! dlopen'd provider image — reaches the run's kernel handle space and
+//! TLS slots through one host accessor, `rine_session_state_acquire`,
+//! which hands out the *installed* bundle rather than a process static.
+//! The accessor follows the GdiState-cell precedent (issue #2): its
+//! contract is a `#[no_mangle] extern "C"` symbol exported by the host
+//! binaries that own sessions, and where no symbol resolves — the x86
+//! helper's provider images until the helper installs a bundle, unit
+//! tests, statically linked tools — an image keeps its image-private
+//! bundle instead, today's process-static behavior.
+//!
+//! The bundle lands beside the process-wide registries the later R10
+//! slices contract away (docs/singleton-inventory.md): the kernel handle
+//! space and the TLS slots — their bitmap and thread-keyed values —
+//! live inside it. The region table and module table join with issues
+//! #88 and #89, and the provider tables key by session with issue #90.
+
+use std::collections::HashMap;
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::handles::HandleTable;
+
+// TLS slot index space sizing, unchanged since R10a's audit named the
+// bitmap: the available minimum plus the expansion ceiling.
+const TLS_MIN_AVAILABLE: usize = 64;
+const TLS_EXPANSION: usize = 1024;
+const TLS_MAX_SLOTS: usize = TLS_MIN_AVAILABLE + TLS_EXPANSION;
+
+/// The run's TLS slot index space: the bitmap hands out and reclaims
+/// indices, and each slot's values are keyed by the thread that set them
+/// — the Win32 contract `TlsGetValue` names the calling thread.
+#[derive(Debug)]
+struct TlsSlots {
+    bitmap: [bool; TLS_MAX_SLOTS],
+    values: HashMap<usize, Vec<usize>>,
+}
+
+impl TlsSlots {
+    /// A TLS index space with every slot free and no thread's values yet.
+    fn new() -> Self {
+        Self {
+            bitmap: [false; TLS_MAX_SLOTS],
+            values: HashMap::new(),
+        }
+    }
+}
+
+/// The state bundle one session owns for one run: the kernel handle
+/// space the guest's file, waitable, process, heap, registry-key, window
+/// and accelerator APIs land their handles in, and the TLS slot index
+/// space the `TlsAlloc`/`TlsFree` pair hands indices out of.
+///
+/// Owner: the `GuestSession` (GLOSSARY: session) that owns the run, and
+/// only while that session holds the run's claim on the process. A
+/// test-built bundle has its own kernel handle space and TLS index
+/// space, so it cannot collide with another test's — the GdiState
+/// precedent.
+#[derive(Debug)]
+pub struct SessionState {
+    handle_table: HandleTable,
+    tls: Mutex<TlsSlots>,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionState {
+    /// A fresh bundle: a kernel handle space whose first value answers
+    /// from the `0x1000` base today's process statics started at, and a
+    /// TLS index space with every slot free.
+    pub fn new() -> Self {
+        Self {
+            handle_table: HandleTable::new(),
+            tls: Mutex::new(TlsSlots::new()),
+        }
+    }
+
+    /// The run's kernel handle space.
+    pub fn handle_table(&self) -> &HandleTable {
+        &self.handle_table
+    }
+
+    /// Take the first free TLS slot index, or `None` once the space is
+    /// exhausted.
+    pub fn tls_alloc(&self) -> Option<u32> {
+        let mut tls = self.tls.lock().unwrap();
+        let index = (0..TLS_MAX_SLOTS).find(|index| !tls.bitmap[*index])?;
+        tls.bitmap[index] = true;
+        Some(index as u32)
+    }
+
+    /// Reclaim a live index, clearing the calling thread's value for it.
+    pub fn tls_free(&self, index: u32) -> bool {
+        let index = index as usize;
+        if index >= TLS_MAX_SLOTS {
+            return false;
+        }
+        let mut tls = self.tls.lock().unwrap();
+        if !tls.bitmap[index] {
+            return false;
+        }
+        tls.bitmap[index] = false;
+        if let Some(values) = tls.values.get_mut(&thread_key())
+            && let Some(slot) = values.get_mut(index)
+        {
+            *slot = 0;
+        }
+
+        true
+    }
+
+    /// The calling thread's value for a slot: 0 for a slot the thread has
+    /// never set, and 0 out of range answers as today's runtime does.
+    pub fn tls_get_value(&self, index: u32) -> usize {
+        let index = index as usize;
+        if index >= TLS_MAX_SLOTS {
+            return 0;
+        }
+        let tls = self.tls.lock().unwrap();
+        tls.values
+            .get(&thread_key())
+            .and_then(|values| values.get(index))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Set the calling thread's value for a slot.
+    pub fn tls_set_value(&self, index: u32, value: usize) -> bool {
+        let index = index as usize;
+        if index >= TLS_MAX_SLOTS {
+            return false;
+        }
+        let mut tls = self.tls.lock().unwrap();
+        let values = tls.values.entry(thread_key()).or_default();
+        values.resize(TLS_MAX_SLOTS, 0);
+        values[index] = value;
+        true
+    }
+}
+
+/// The calling thread's key into the TLS values. The C library names the
+/// thread identically across every image in the process, so a provider
+/// image's `TlsSetValue` lands on the same entry a guest's
+/// `TlsGetValue` reads from the host's installed bundle.
+fn thread_key() -> usize {
+    // SAFETY: `pthread_self` reads the calling thread's own identity and
+    // answers a value whose only job is to key a map.
+    unsafe { libc::pthread_self() as usize }
+}
+
+// ---------------------------------------------------------------------------
+// The runtime's handle-table and TLS entry points, answered from the active
+// session's bundle
+// ---------------------------------------------------------------------------
+
+/// The active session's kernel handle space: every `HANDLE` row the guest's
+/// file, waitable, process, heap, registry-key, window and accelerator APIs
+/// open or create, and the handle values it hands out.
+pub fn handle_table() -> &'static HandleTable {
+    session_state_or_local().handle_table()
+}
+
+/// Allocate a TLS slot index in the active session's bundle.
+pub fn tls_alloc() -> Option<u32> {
+    session_state_or_local().tls_alloc()
+}
+
+/// Reclaim a TLS slot index in the active session's bundle.
+pub fn tls_free(index: u32) -> bool {
+    session_state_or_local().tls_free(index)
+}
+
+/// Read the calling thread's TLS slot value from the active session's
+/// bundle.
+pub fn tls_get_value(index: u32) -> usize {
+    session_state_or_local().tls_get_value(index)
+}
+
+/// Set the calling thread's TLS slot value in the active session's
+/// bundle.
+pub fn tls_set_value(index: u32, value: usize) -> bool {
+    session_state_or_local().tls_set_value(index, value)
+}
+
+// ---------------------------------------------------------------------------
+// The install slot and the host accessor over it
+// ---------------------------------------------------------------------------
+
+// Owner: the install slot over the session's bundle: the one process
+// static the family keeps, holding the installed bundle's address so the
+// host accessor can hand it out. Already threaded (disposition): it
+// addresses no handle space itself; it points at the bundle the session
+// owns (docs/singleton-inventory.md).
+static ACTIVE_SESSION_STATE: AtomicPtr<SessionState> = AtomicPtr::new(ptr::null_mut());
+
+/// Install the bundle of the session that just claimed the run, retiring
+/// any bundle a finished attempt left installed.
+///
+/// An installed bundle stays handed out until the session that owns it
+/// drops, which uninstalls it; a run diverges into the guest and ends at
+/// the exit seam, so an installed bundle is only ever replaced by its
+/// owner's uninstall or by the next attempt the run-claim guard allows.
+pub fn install_session_state(bundle: &Arc<SessionState>) {
+    let installed = Arc::into_raw(Arc::clone(bundle)) as *mut SessionState;
+    let previous = ACTIVE_SESSION_STATE.swap(installed, Ordering::AcqRel);
+    if !previous.is_null() {
+        // SAFETY: the swap handed the previous bundle's ownership here,
+        // and only this slot ever takes it back out; a concurrent run is
+        // the run-claim guard's business until contract ticket #93 lifts
+        // it.
+        drop(unsafe { Arc::from_raw(previous) });
+    }
+}
+
+/// Uninstall `bundle` if it is the installed one: a session dropping
+/// clears the slot so no image resolves a freed bundle behind it.
+pub fn uninstall_session_state_if(bundle: &Arc<SessionState>) {
+    let expected = Arc::as_ptr(bundle) as *mut SessionState;
+    if ACTIVE_SESSION_STATE
+        .compare_exchange(
+            expected,
+            ptr::null_mut(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        // SAFETY: the exchange won the race to retire this bundle's
+        // install, which took the `Arc`'s ownership.
+        drop(unsafe { Arc::from_raw(expected) });
+    }
+}
+
+/// The host accessor's answer: the installed bundle's address, or null
+/// when no session has one installed. Every runtime image resolves
+/// `rine_session_state_acquire` to reach this.
+pub fn acquired_session_state() -> *const SessionState {
+    ACTIVE_SESSION_STATE.load(Ordering::Acquire)
+}
+
+/// Whether `bundle` is the one the install slot hands out today.
+pub fn session_state_is_installed(bundle: &Arc<SessionState>) -> bool {
+    std::ptr::eq(
+        ACTIVE_SESSION_STATE.load(Ordering::Acquire),
+        Arc::as_ptr(bundle),
+    )
+}
+
+/// The active session's bundle: the one this image owns when a session
+/// installed it here, or the host binary's installed bundle reached through
+/// the accessor.
+fn active_session_state() -> Option<&'static SessionState> {
+    // The host image that owns the session reads its own install slot
+    // outright; a provider image's copy of this static never answers, so it
+    // falls through to the accessor the host exports.
+    let bundle = if !ACTIVE_SESSION_STATE.load(Ordering::Acquire).is_null() {
+        acquired_session_state()
+    } else {
+        host_session_state_accessor()?()
+    };
+    // SAFETY: the accessor hands out the address of a bundle its owner
+    // keeps alive while installed; the owner uninstalls before the
+    // bundle frees, and the run-claim guard keeps image traffic
+    // serialized per run until contract ticket #93 lifts it.
+    (!bundle.is_null()).then(|| unsafe { &*bundle })
+}
+
+/// The bundle this run answers from: the session's installed bundle, or
+/// this image's private bundle where no host accessor resolves — unit
+/// tests, statically linked tools, and the x86 helper's provider images
+/// before the helper installs a bundle keep today's process-static
+/// behavior.
+fn session_state_or_local() -> &'static SessionState {
+    active_session_state().unwrap_or_else(local_session_state)
+}
+
+/// This image's private bundle, standing in for the process statics of
+/// today's behavior wherever no session bundle is handed out.
+///
+/// Owner: the image itself, serving every stateless seam: the kernel
+/// handle space and TLS index space this copy of the runtime keeps when
+/// no host accessor resolves an installed bundle. Disposition: the
+/// fallback of the R10b statics it replaces (docs/singleton-inventory.md).
+fn local_session_state() -> &'static SessionState {
+    static LOCAL_SESSION_STATE: OnceLock<SessionState> = OnceLock::new();
+    LOCAL_SESSION_STATE.get_or_init(SessionState::new)
+}
+
+/// This image's resolved pointer to the host's session accessor — an
+/// accessor seam over the installed bundle, not a state row; already
+/// threaded. The bundle address itself is *not* cached: the accessor is
+/// called on each use, so the answer follows the installed session.
+fn host_session_state_accessor() -> Option<extern "C" fn() -> *const SessionState> {
+    static LOCATED: OnceLock<Option<extern "C" fn() -> *const SessionState>> = OnceLock::new();
+    *LOCATED.get_or_init(locate_host_session_state)
+}
+
+/// Looks up the host binary's `rine_session_state_acquire` accessor.
+///
+/// The accessor must point at a [`SessionState`] built by the same build
+/// of this crate. The workspace always builds the host and every
+/// provider together, so their layouts agree — the same guarantee the
+/// dynamic-provider descriptor ABI and the GdiState cell rely on.
+#[cfg(unix)]
+fn locate_host_session_state() -> Option<extern "C" fn() -> *const SessionState> {
+    let symbol = std::ffi::CString::new("rine_session_state_acquire").ok()?;
+    // SAFETY: `symbol` is a valid NUL-terminated C string; a null return
+    // is the ordinary "no host accessor here" answer.
+    let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr()) };
+    if found.is_null() {
+        tracing::warn!(
+            "no host `rine_session_state_acquire` accessor in global symbol scope; \
+             this image keeps a private session state bundle (expected only in unit \
+             tests, statically linked tools, and images the host never installs a run for)"
+        );
+        return None;
+    }
+    // SAFETY: the host-export contract above pins the accessor's signature.
+    let acquire: extern "C" fn() -> *const SessionState = unsafe { std::mem::transmute(found) };
+    Some(acquire)
+}
+
+#[cfg(not(unix))]
+fn locate_host_session_state() -> Option<extern "C" fn() -> *const SessionState> {
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handles::HandleEntry;
+
+    #[test]
+    fn two_test_built_bundles_answer_their_own_spaces() {
+        // The GdiState precedent: each constructed bundle carries its own
+        // kernel handle space and TLS index space, so no test needs a
+        // shared-static guard for the moved registries.
+        let first = SessionState::new();
+        let second = SessionState::new();
+
+        let first_handle = first.handle_table().insert(HandleEntry::File(1));
+        let second_handle = second.handle_table().insert(HandleEntry::File(2));
+        // Both spaces hand out their first value, and the values name
+        // the same fresh id because neither space inherited the other's.
+        assert_eq!(first_handle, second_handle);
+        // Each space answers the entry it inserted there, and a bundle
+        // never sees another bundle's rows.
+        assert_eq!(first.handle_table().get_fd(first_handle), Some(1));
+        assert_eq!(second.handle_table().get_fd(second_handle), Some(2));
+        // The ids collide by design; the maps do not. Dropping a bundle's
+        // row leaves the other bundle's row under the same id alone.
+        assert!(second.handle_table().remove(second_handle).is_some());
+        assert_eq!(first.handle_table().get_fd(first_handle), Some(1));
+
+        assert_eq!(first.tls_alloc(), Some(0));
+        assert_eq!(second.tls_alloc(), Some(0));
+
+        first.tls_set_value(0, 7);
+        assert_eq!(first.tls_get_value(0), 7);
+        assert_eq!(second.tls_get_value(0), 0, "values are the bundle's own");
+    }
+
+    #[test]
+    fn tls_slots_answer_alloc_free_and_values() {
+        let state = SessionState::new();
+        let index = state.tls_alloc().expect("a fresh index");
+        assert_eq!(state.tls_get_value(index), 0);
+        assert!(state.tls_set_value(index, 42));
+        assert_eq!(state.tls_get_value(index), 42);
+        assert!(state.tls_free(index));
+        assert_eq!(state.tls_get_value(index), 0);
+        assert!(!state.tls_free(index), "a double free answers false");
+        let reused = state.tls_alloc().expect("the freed index answers fresh");
+        assert_eq!(reused, index);
+    }
+
+    #[test]
+    fn tls_values_answer_the_calling_thread_alone() {
+        // The Win32 contract survives the bundle owning the values: a
+        // value one thread sets is 0 in the next.
+        let state = Arc::new(SessionState::new());
+        state.tls_alloc().expect("the slot the value names");
+        state.tls_set_value(0, 7);
+        let shared = Arc::clone(&state);
+        let seen = std::thread::spawn(move || {
+            let first = shared.tls_get_value(0);
+            shared.tls_set_value(0, 9);
+            (first, shared.tls_get_value(0))
+        });
+        let seen = seen.join().unwrap();
+        assert_eq!(seen, (0, 9), "the spawned thread saw its own values only");
+        assert_eq!(
+            state.tls_get_value(0),
+            7,
+            "the setting thread kept its value"
+        );
+    }
+
+    #[test]
+    fn a_fresh_bundle_hands_each_index_out_once() {
+        let state = SessionState::new();
+        let first = state.tls_alloc().expect("the first index");
+        let second = state.tls_alloc().expect("the second index");
+        assert_ne!(first, second);
+        // The freed index answers fresh, as the old runtime's reuse lane
+        // showed.
+        assert!(state.tls_free(first));
+        assert_eq!(state.tls_alloc(), Some(first));
+        assert!(state.tls_free(second));
+    }
+
+    #[test]
+    fn a_free_of_an_unallocated_index_answers_false() {
+        let state = SessionState::new();
+        assert!(!state.tls_free(123));
+    }
+
+    #[test]
+    fn out_of_range_tls_indices_answer_like_todays_runtime() {
+        let state = SessionState::new();
+        assert_eq!(state.tls_get_value(u32::MAX), 0);
+        assert!(!state.tls_set_value(u32::MAX, 99));
+        assert!(!state.tls_free(u32::MAX));
+    }
+
+    #[test]
+    fn the_install_slot_hands_out_the_installed_bundle() {
+        let first = Arc::new(SessionState::new());
+        let second = Arc::new(SessionState::new());
+
+        install_session_state(&first);
+        assert_eq!(acquired_session_state(), Arc::as_ptr(&first));
+
+        // A second install replaces the answer, retiring the old bundle.
+        install_session_state(&second);
+        assert_eq!(acquired_session_state(), Arc::as_ptr(&second));
+
+        // The first bundle's owner dropping clears nothing: only the
+        // installed bundle's owner uninstalls it.
+        uninstall_session_state_if(&first);
+        assert_eq!(acquired_session_state(), Arc::as_ptr(&second));
+
+        uninstall_session_state_if(&second);
+        assert!(acquired_session_state().is_null());
+    }
+}

@@ -1,6 +1,7 @@
-//! The host-seam accessors the DLL plugins resolve (issues #2 and #5) must
-//! land in the dynamic symbol table of the launcher image that dlopens the
-//! plugins. Issue #65 moves the run path into `crates/rine`'s lib target, and
+//! The host-seam accessors the DLL plugins resolve (the GDI state cell and
+//! last-error value from issues #2 and #5, the session's state bundle from
+//! issue #87) must land in the dynamic symbol table of the launcher image
+//! that dlopens the plugins. Issue #65 moves the run path into `crates/rine`'s lib target, and
 //! a symbol that no launcher code calls could still fall out of the link; this
 //! lane pins the export surface the plugin `.so` images resolve against.
 
@@ -22,6 +23,7 @@ fn the_launcher_image_exports_the_host_seam_accessors() {
         "rine_gdi_state_acquire",
         "rine_last_error_set",
         "rine_last_error_get",
+        "rine_session_state_acquire",
     ] {
         assert!(
             exported.contains(&accessor),

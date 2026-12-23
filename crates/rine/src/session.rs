@@ -37,8 +37,6 @@
 //! rejects a second run attempt by name.
 
 use std::path::PathBuf;
-
-#[cfg(feature = "dev")]
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -50,6 +48,7 @@ use rine_runtime_core::loader::{entry::EntryError, memory::LoaderError, resolver
 use rine_runtime_core::pe::parser::{ParsedPe, PeError};
 use rine_types::config::{AppConfig, ConfigError};
 use rine_types::run_record::{self, Destination};
+use rine_types::session_state::SessionState;
 use tracing::info;
 
 use crate::config::manager::ConfigManager;
@@ -100,12 +99,31 @@ pub struct GuestSession {
     /// when it seeds the guest store.
     host_env_allowlist: Vec<String>,
     record_destination: Option<Destination>,
+    /// The state bundle this session owns for its run (issue #87, roadmap
+    /// R10b): the run's kernel handle space and TLS slot index space. The
+    /// run installs it beside its claim on the process, and every runtime
+    /// image — the host binary and each dlopen'd provider image — reaches
+    /// it through the host's `rine_session_state_acquire` accessor, so a
+    /// second attempt in one process answers fresh handles and TLS indices
+    /// rather than a process static the first attempt left behind.
+    session_state: Arc<SessionState>,
     /// The in-process dev sink the driver registered (issue #67, roadmap
     /// R7c). Debug names only whether a sink is registered, not which
     /// one: what a sink does with the events is the driver's business,
     /// not the run's.
     #[cfg(feature = "dev")]
     dev_sink: Option<Arc<dyn rine_dev_bridge::DevEventSink>>,
+}
+
+impl Drop for GuestSession {
+    fn drop(&mut self) {
+        // A session that ends without running, or a run that returned
+        // before the guest's entry, clears its install slot: no image
+        // resolves a bundle behind a freed one. A run that diverged into
+        // the guest ends at the exit seam, where the process's address
+        // space retires the bundle with everything else.
+        rine_types::session_state::uninstall_session_state_if(&self.session_state);
+    }
 }
 
 impl std::fmt::Debug for GuestSession {
@@ -117,7 +135,11 @@ impl std::fmt::Debug for GuestSession {
             .field("config", &self.config)
             .field("injected_env", &self.injected_env)
             .field("host_env_allowlist", &self.host_env_allowlist)
-            .field("record_destination", &self.record_destination);
+            .field("record_destination", &self.record_destination)
+            .field(
+                "session_state_installed",
+                &rine_types::session_state::session_state_is_installed(&self.session_state),
+            );
         #[cfg(feature = "dev")]
         fields.field("dev_sink", &self.dev_sink.is_some());
         fields.finish()
@@ -134,6 +156,7 @@ impl GuestSession {
             injected_env: Vec::new(),
             host_env_allowlist: Vec::new(),
             record_destination: None,
+            session_state: Arc::new(SessionState::new()),
             #[cfg(feature = "dev")]
             dev_sink: None,
         }
@@ -513,6 +536,14 @@ impl GuestSession {
                 first_run,
             });
         }
+
+        // The run's state bundle goes in beside the claim (issue #87,
+        // roadmap R10b): the kernel handle space and the TLS slot index
+        // space answer from it, never a process static. A refused attempt
+        // installs nothing, and the attempt that follows a rejected one
+        // installs its own fresh bundle, so the second run sees fresh
+        // handle values and TLS indices.
+        rine_types::session_state::install_session_state(&self.session_state);
 
         // ── Dev channel setup ──────────────────────────────────────────
         // The channel takes both sink seams (issue #67): the socket the

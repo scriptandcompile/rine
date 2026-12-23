@@ -131,7 +131,7 @@ where
 /// # Returns
 /// A TLS index, or `TLS_OUT_OF_INDEXES` (0xFFFFFFFF) on failure.
 pub fn tls_alloc() -> u32 {
-    match threading::tls_alloc() {
+    match rine_types::session_state::tls_alloc() {
         Some(idx) => {
             debug!(index = idx, "TlsAlloc");
             rine_types::dev_notify!(on_tls_allocated(idx));
@@ -156,7 +156,7 @@ pub fn tls_alloc() -> u32 {
 /// # Returns
 /// `BOOL::TRUE` on success, `BOOL::FALSE` on failure (e.g., invalid index).
 pub fn tls_free(tls_index: u32) -> BOOL {
-    if threading::tls_free(tls_index) {
+    if rine_types::session_state::tls_free(tls_index) {
         rine_types::dev_notify!(on_tls_freed(tls_index));
         BOOL::TRUE
     } else {
@@ -181,7 +181,7 @@ pub fn tls_free(tls_index: u32) -> BOOL {
 /// error and a valid 0 value if needed.
 /// Currently, we do not set `GetLastError` to provide more information.
 pub fn tls_get_value(tls_index: u32) -> usize {
-    threading::tls_get_value(tls_index)
+    rine_types::session_state::tls_get_value(tls_index)
 }
 
 /// Set the current thread's value for a slot.
@@ -204,7 +204,7 @@ pub fn tls_get_value(tls_index: u32) -> usize {
 /// Missing implementation features:
 /// - No Win32-accurate `GetLastError` mapping is provided for invalid TLS index failures.
 pub fn tls_set_value(tls_index: u32, value: usize) -> BOOL {
-    if threading::tls_set_value(tls_index, value) {
+    if rine_types::session_state::tls_set_value(tls_index, value) {
         BOOL::TRUE
     } else {
         BOOL::FALSE

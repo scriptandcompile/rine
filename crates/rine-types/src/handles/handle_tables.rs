@@ -9,7 +9,6 @@
 //! in the table by [`HandleTable::init`].
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
 use std::sync::Mutex;
 
 use crate::registry::RegistryKeyState;
@@ -78,28 +77,16 @@ pub struct FindEntry {
 }
 
 /// Global handle table — maps `Handle` → `HandleEntry`.
+#[derive(Debug)]
 pub struct HandleTable {
     inner: Mutex<HandleTableInner>,
 }
 
+#[derive(Debug)]
 struct HandleTableInner {
     map: HashMap<isize, HandleEntry>,
     next_id: isize,
 }
-
-/// The process-wide handle table.
-//
-// Owner: the kernel, in the runtime image serving the guest's handle APIs.
-// This table IS the kernel handle space: every file, waitable, process,
-// heap, registry-key, window, and accelerator handle the run opens or
-// creates lands in it, and the values it hands out are the handles.
-// Process-wide today; per-session per roadmap R10b (docs/singleton-inventory.md).
-static HANDLE_TABLE: LazyLock<HandleTable> = LazyLock::new(|| HandleTable {
-    inner: Mutex::new(HandleTableInner {
-        map: HashMap::new(),
-        next_id: 0x1000,
-    }),
-});
 
 impl Default for HandleTable {
     fn default() -> Self {
@@ -222,9 +209,14 @@ impl HandleTable {
     }
 }
 
-/// Access the process-wide handle table.
+/// Access the active session's kernel handle space (issue #87, roadmap R10b).
+///
+/// The run's [`crate::session_state`] bundle owns the table; where no session
+/// bundle answers the process — unit tests, statically linked tools, and
+/// provider images the host never installs a run for — the call lands on this
+/// image's private bundle, which is today's process-static behavior.
 pub fn handle_table() -> &'static HandleTable {
-    &HANDLE_TABLE
+    crate::session_state::handle_table()
 }
 
 // ---------------------------------------------------------------------------

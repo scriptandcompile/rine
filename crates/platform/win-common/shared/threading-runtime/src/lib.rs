@@ -1,34 +1,18 @@
-//! Shared TLS slot management and wait execution helpers.
+//! Shared wait execution helpers.
 //!
 //! This crate owns the mutable runtime behavior used by the Windows DLL
 //! implementations while leaving the public waitable data structures in
-//! `rine-types`.
+//! `rine-types`. The `TlsAlloc`/`TlsFree` slot index space and its values
+//! left for the session's state bundle with issue #87
+//! (`rine_types::session_state`).
 
-use std::cell::RefCell;
-use std::sync::{Condvar, LazyLock, Mutex};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const INFINITE: u32 = 0xFFFF_FFFF;
 const WAIT_OBJECT_0: u32 = 0x0000_0000;
 const WAIT_TIMEOUT: u32 = 0x0000_0102;
-
-const TLS_MIN_AVAILABLE: usize = 64;
-const TLS_EXPANSION: usize = 1024;
-const TLS_MAX_SLOTS: usize = TLS_MIN_AVAILABLE + TLS_EXPANSION;
-
-// Owner: the threading runtime, which the `TlsAlloc`/`TlsFree` pair drives.
-// It owns the TLS slot index space: the bitmap hands out and reclaims those
-// indices. Process-wide today; per-session per roadmap R10b
-// (docs/singleton-inventory.md).
-static TLS_BITMAP: LazyLock<Mutex<[bool; TLS_MAX_SLOTS]>> =
-    LazyLock::new(|| Mutex::new([false; TLS_MAX_SLOTS]));
-
-thread_local! {
-    // Owner: this thread's TLS slot values. Disposition: thread-local —
-    // `TlsGetValue` names the calling thread by Win32 contract.
-    static TLS_VALUES: RefCell<Vec<usize>> = RefCell::new(vec![0; TLS_MAX_SLOTS]);
-}
 
 pub trait MutexStateLike {
     fn owner(&self) -> Option<thread::ThreadId>;
@@ -73,64 +57,6 @@ pub trait WaitableLike {
     type MutexState: MutexStateLike;
 
     fn as_wait_ref(&self) -> WaitRef<'_, Self::MutexState>;
-}
-
-pub fn tls_alloc() -> Option<u32> {
-    let mut bitmap = TLS_BITMAP.lock().unwrap();
-    for (index, slot) in bitmap.iter_mut().enumerate() {
-        if !*slot {
-            *slot = true;
-            return Some(index as u32);
-        }
-    }
-    None
-}
-
-pub fn tls_free(index: u32) -> bool {
-    let idx = index as usize;
-    if idx >= TLS_MAX_SLOTS {
-        return false;
-    }
-
-    let mut bitmap = TLS_BITMAP.lock().unwrap();
-    if !bitmap[idx] {
-        return false;
-    }
-
-    bitmap[idx] = false;
-    TLS_VALUES.with(|values| {
-        let mut values = values.borrow_mut();
-        if idx < values.len() {
-            values[idx] = 0;
-        }
-    });
-
-    true
-}
-
-pub fn tls_get_value(index: u32) -> usize {
-    let idx = index as usize;
-    if idx >= TLS_MAX_SLOTS {
-        return 0;
-    }
-
-    TLS_VALUES.with(|values| values.borrow().get(idx).copied().unwrap_or(0))
-}
-
-pub fn tls_set_value(index: u32, value: usize) -> bool {
-    let idx = index as usize;
-    if idx >= TLS_MAX_SLOTS {
-        return false;
-    }
-
-    TLS_VALUES.with(|values| {
-        let mut values = values.borrow_mut();
-        if idx < values.len() {
-            values[idx] = value;
-        }
-    });
-
-    true
 }
 
 pub fn wait_on<W>(waitable: &W, timeout_ms: u32) -> u32
@@ -309,7 +235,6 @@ fn wait_semaphore(count: &Mutex<i32>, condvar: &Condvar, timeout_ms: u32) -> u32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
@@ -418,75 +343,6 @@ mod tests {
                 condvar: &self.condvar,
             })
         }
-    }
-
-    #[test]
-    #[serial]
-    fn tls_round_trip() {
-        let index = tls_alloc().unwrap();
-        assert_eq!(tls_get_value(index), 0);
-        assert!(tls_set_value(index, 42));
-        assert_eq!(tls_get_value(index), 42);
-        assert!(tls_free(index));
-        assert_eq!(tls_get_value(index), 0);
-    }
-
-    #[test]
-    #[serial]
-    fn sequential_tls_alloc_indices_differ() {
-        let first = tls_alloc().unwrap();
-        let second = tls_alloc().unwrap();
-        assert_ne!(first, second);
-        assert!(tls_free(first));
-        assert!(tls_free(second));
-    }
-
-    #[test]
-    #[serial]
-    fn tls_free_unallocated_returns_false() {
-        assert!(!tls_free(u32::MAX));
-    }
-
-    #[test]
-    #[serial]
-    fn tls_double_free_returns_false() {
-        let index = tls_alloc().unwrap();
-        assert!(tls_free(index));
-        assert!(!tls_free(index));
-    }
-
-    #[test]
-    #[serial]
-    fn tls_out_of_range_index_returns_zero_or_false() {
-        assert_eq!(tls_get_value(u32::MAX), 0);
-        assert!(!tls_set_value(u32::MAX, 99));
-    }
-
-    #[test]
-    #[serial]
-    fn tls_realloc_reuses_freed_slot() {
-        let first = tls_alloc().unwrap();
-        assert!(tls_free(first));
-        let second = tls_alloc().unwrap();
-        assert!(second < u32::MAX);
-        assert!(tls_free(second));
-    }
-
-    #[test]
-    #[serial]
-    fn tls_is_thread_local() {
-        let index = tls_alloc().unwrap();
-        assert!(tls_set_value(index, 7));
-
-        let child = std::thread::spawn(move || {
-            let seen = tls_get_value(index);
-            assert!(tls_set_value(index, 9));
-            (seen, tls_get_value(index))
-        });
-
-        assert_eq!(child.join().unwrap(), (0, 9));
-        assert_eq!(tls_get_value(index), 7);
-        assert!(tls_free(index));
     }
 
     fn make_event(manual_reset: bool, initial: bool) -> EventFixture {

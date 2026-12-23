@@ -14,15 +14,20 @@ use rine::commands::{
     uninstall_context_menu_cmd, uninstall_desktop_cmd,
 };
 
-/// Pins the host-seam accessors the DLL plugin images resolve (issues #2 and
-/// #5) into this executable's symbol table. Nothing here calls them, so an
-/// unused lib-target definition would otherwise fall out of the link; the
-/// plugin images resolve them by name against the launcher image that
-/// dlopens them, so they must land in the dynamic symbol table the build
-/// script's `--export-dynamic` argument publishes.
+/// Pins the host-seam accessors the DLL plugin images resolve (the GDI
+/// state cell and last-error value from issues #2 and #5, the session's
+/// state bundle from issue #87) into this executable's symbol table.
+/// Nothing here calls them, so an unused lib-target definition would
+/// otherwise fall out of the link; the plugin images resolve them by name
+/// against the launcher image that dlopens them, so they must land in the
+/// dynamic symbol table the build script's `--export-dynamic` argument
+/// publishes.
 #[used]
 static GDI_STATE_ACCESSOR: extern "C" fn() -> *const core::ffi::c_void =
     rine::rine_gdi_state_acquire;
+#[used]
+static SESSION_STATE_ACCESSOR: extern "C" fn() -> *const core::ffi::c_void =
+    rine::rine_session_state_acquire;
 #[used]
 static LAST_ERROR_SET_ACCESSOR: extern "C" fn(u32) = rine::rine_last_error_set;
 #[used]

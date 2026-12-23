@@ -12,6 +12,7 @@ pub mod process_exit_hook;
 pub mod registry;
 #[cfg(feature = "run_record")]
 pub mod run_record;
+pub mod session_state;
 pub mod strings;
 pub mod sync;
 pub mod threading;

@@ -47,6 +47,23 @@ pub extern "C" fn rine_gdi_state_acquire() -> *const core::ffi::c_void {
     rine_common_gdi32::host_gdi_state_cell() as *const _ as *const core::ffi::c_void
 }
 
+/// Accessor for the active session's state bundle (issue #87, roadmap R10b).
+///
+/// The loader dlopens each reimplemented DLL as its own shared object; the
+/// provider images resolve the run's kernel handle space and TLS slot index
+/// space through this symbol, so host and providers answer from one bundle
+/// instead of each keeping a copy of the runtime's process statics. The
+/// bundle itself, its owner, and the accessor's fallback rules are
+/// documented on [`rine_types::session_state`].
+///
+/// The launcher binary pins this export into its own image (see
+/// `crates/rine/src/main.rs`), so the plugin lookups resolve it even though
+/// no launcher code calls it.
+#[unsafe(no_mangle)]
+pub extern "C" fn rine_session_state_acquire() -> *const core::ffi::c_void {
+    rine_types::session_state::acquired_session_state() as *const _ as *const core::ffi::c_void
+}
+
 /// Accessors for the one last-error value (issue #5).
 ///
 /// Every reimplemented DLL image resolves the calling thread's last-error
