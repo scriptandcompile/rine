@@ -42,6 +42,7 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 | R8 | **State snapshots + queries** — handles, regions and registries become answers on the dev socket | `rine-runtime-core`, `rine-types`, `rine-channel` | R4 | differential runner driving the query lanes (R9) |
 | R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | license check + port of `kernel32` thread tests |
 | R10 | **Per-session context** — the global registries move behind a session struct | `rine-types`, `rine-common-*`, `rine-runtime-core` | R7, R8 | inventory of the singletons with owners (audit-only PR) |
+| R11 | **Dashboard field maps** — PE headers and the fake TEB/PEB blocks name their bytes in the snapshot hex view | `rine-dev`, `rine`, `rine32` | R8 | loader computes the `{name, offset, size}` field list at map time |
 
 ## Ordering rationale
 
@@ -64,6 +65,9 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 - **R9** makes conformance work self-steering: divergence diffs pick the next
   API targets, and each divergence carries its exact call + maturity tag.
 - **R10** is long-horizon; do the singleton audit early, the refactor late.
+- **R11** rides R8's snapshot lane rather than waiting on it: the hex view, the
+  blob and the region dropdown all exist, and the only datum missing is where a
+  header field sits in the region. It is dashboard ergonomics, not engine work.
 
 ## Track briefs
 
@@ -200,6 +204,49 @@ APIs rine lacks).
 Move `HANDLE_TABLE`, `TLS_BITMAP`, `VIRTUAL_REGIONS`/`DEFAULT_HEAP`,
 window/GDI registries, version globals behind a session struct; enables
 multi-guest-per-process, replay from recorded events, and snapshot/restore.
+
+### R11 — Dashboard field maps
+
+Not picked up; no issue yet. The memory tab's snapshot viewer already renders a
+region's bytes — address, hex, ASCII — for the region the dropdown names, and the
+region list comes from the region-map answer (#76). For one region, the loader's
+own image, those bytes are a header the loader just parsed; nothing names them.
+
+The spec: give the snapshot viewer a **field map** beside the hex grid — a list of
+`{name, offset, size}` descriptors for the region's known layout, where hovering a
+row highlights the bytes it names in the hex and ASCII columns. The value each
+field carries reads out of the blob the viewer already fetches, so only the
+descriptors cross the wire and no guest byte does — the bytes-lane rule holds.
+
+Only two regions have a layout worth mapping, and both are already known by
+construction:
+
+- **PE Image** — the mapped main image. The loader read DOS header, signature,
+  file header, optional header, data directories and the section table to map it,
+  and `DevEvent::PeLoaded` already streams image base, image size, entry RVA,
+  relocation delta and the section list. What is missing is the offset of each
+  header field inside the region: today nothing spells it. The map is a list the
+  loader computes once at map time, beside the parse it already performs.
+- **The fake TEB and PEB blocks** — the x86 helper's threading layer writes these
+  at offsets it chooses itself, so a descriptor list is a few lines at the single
+  site that fills them. For a CRT-startup divergence this is more diagnostic value
+  per byte of work than the PE map.
+
+Everything else — heap blocks, `VirtualAlloc` regions, the stack, section
+contents — has no layout to name. Those keep the plain offset and line selection
+the hex view already implements, and no generic "annotate any region" mechanism
+grows for them.
+
+Half the UI already exists: each byte is its own span with `data-byte-offset`,
+each row carries `data-line-start`/`data-line-end`, and a selection state tags
+byte, line and address with the selection classes the hover would drive
+(`crates/rine-dev/frontend/dist/js/memory-tab.js`, selection helpers). The hover
+replaces a click's trigger, not the mechanism.
+
+The cost is elsewhere: the viewer caps a rendered region at 2048 bytes, so a
+field beyond the rendered window needs the viewer to scroll to the field's range
+or fetch another chunk through `read_memory_snapshot_chunk`. That is the work,
+along with the loader emitting the list.
 
 ## Endgame — definition of done for the oracle objective
 
