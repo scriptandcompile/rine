@@ -193,6 +193,9 @@ fn covering_mut(
 /// The main image's record enters the table once, from the base and size the
 /// launcher publishes. The kernel32 image's plugin copy never sees the
 /// launcher's mapping, so the environment is the channel (see `main_image_base`).
+// Owner: the region table's main-image insert, fired once from the
+// launcher's published base and size; it guards no handle space beyond the
+// table itself. Process-wide today; per-session per roadmap R10b.
 static MAIN_IMAGE_REGION: Once = Once::new();
 
 /// Records an image region the loader mapped, so a query inside it answers an
@@ -223,6 +226,11 @@ fn seed_main_image_region() {
 
 /// The default process heap, used by HeapAlloc with a null heap handle.
 /// This is lazily initialized on first use.
+//
+// Owner: the memory module, which `HeapAlloc`/`HeapFree` drive; the cell
+// holds the default heap's handle — the value of the row the kernel handle
+// space keeps — taken at the first use. Process-wide today; per-session per
+// roadmap R10b.
 pub static DEFAULT_HEAP: LazyLock<HANDLE> = LazyLock::new(|| {
     handle_table().insert(HandleEntry::Heap(HeapState {
         allocations: Mutex::new(HashMap::new()),

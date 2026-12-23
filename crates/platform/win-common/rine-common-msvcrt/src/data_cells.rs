@@ -13,6 +13,9 @@ fn leaked_usize(initial: usize) -> *mut usize {
     Box::into_raw(Box::new(initial))
 }
 
+// Owner: the CRT data cells the msvcrt exports hand out (`_commode`,
+// `_fmode`, `_environ`): leaked cells, no handle space. Process-wide
+// today; per-session per roadmap R10e (docs/singleton-inventory.md).
 static COMMODE_PTR: LazyLock<SyncPtr<*mut i32>> = LazyLock::new(|| SyncPtr(leaked_i32(0)));
 static FMODE_PTR: LazyLock<SyncPtr<*mut i32>> = LazyLock::new(|| SyncPtr(leaked_i32(0)));
 static INITENV_PTR: LazyLock<SyncPtr<*mut usize>> = LazyLock::new(|| SyncPtr(leaked_usize(0)));
@@ -63,6 +66,8 @@ pub fn initenv_ptr() -> *mut usize {
     INITENV_PTR.0
 }
 
+// Owner: the CRT `_wenviron` data cell, beside the narrow one; same family
+// and disposition — per-session per roadmap R10e.
 static WINITENV_PTR: LazyLock<SyncPtr<*mut usize>> = LazyLock::new(|| SyncPtr(leaked_usize(0)));
 
 /// Get a pointer to the wide-character environment variable array.
@@ -84,6 +89,8 @@ pub fn winitenv_ptr() -> *mut usize {
     WINITENV_PTR.0
 }
 
+// Owner: the CRT `_wcmdln` data cell: the joined command line, leaked for
+// the run. Addresses no handle space. Per-session per roadmap R10e.
 static WCMDLN_STRING: LazyLock<Vec<u16>> = LazyLock::new(|| {
     let args: Vec<String> = std::env::args().collect();
     let joined = args
@@ -100,6 +107,9 @@ static WCMDLN_STRING: LazyLock<Vec<u16>> = LazyLock::new(|| {
     joined.encode_utf16().chain(std::iter::once(0)).collect()
 });
 
+// Owner: the CRT `_wcmdln` pointer cell: a pointer to the command-line
+// string above, itself a leaked cell. Addresses no handle space.
+// Per-session per roadmap R10e.
 static WCMDLN_PTR: LazyLock<SyncPtr<*mut usize>> = LazyLock::new(|| {
     let ptr = wcmdln_str() as usize;
     SyncPtr(leaked_usize(ptr))

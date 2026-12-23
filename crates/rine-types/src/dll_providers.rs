@@ -18,6 +18,12 @@ use crate::config::DllConfig;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The dll config installed in this copy of the module's slot.
+//
+// Owner: the runtime that published the run's dll config — the launcher's
+// copy, and the host function every plugin image's copy installs. It
+// addresses no handle space: one leaked `DllConfig` pointer. Stays
+// process-wide: a published config seam plugins read before a run
+// (docs/singleton-inventory.md).
 static DLL_PROVIDER_CONFIG: AtomicUsize = AtomicUsize::new(0);
 
 /// The installed dll config, if any: a plugin's copy of the DLL registry

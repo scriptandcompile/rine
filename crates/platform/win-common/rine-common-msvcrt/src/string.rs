@@ -2,6 +2,7 @@ use core::ffi::c_char;
 use std::cell::UnsafeCell;
 
 thread_local! {
+    // Owner: this thread's `strerror` buffer. Disposition: thread-local.
     static STRERROR_BUF: UnsafeCell<[u8; 1024]> = const { UnsafeCell::new([0u8; 1024]) };
 }
 

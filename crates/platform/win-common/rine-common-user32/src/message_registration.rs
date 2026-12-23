@@ -31,6 +31,10 @@ impl RegisteredMessageTable {
     }
 }
 
+// Owner: the message-registration module, `RegisterWindowMessage`. The
+// table owns the registered-message id space; those ids join the message
+// space, not the kernel handle space. Process-wide today; per-session per
+// roadmap R10d.
 static REGISTERED_MESSAGES: LazyLock<Mutex<RegisteredMessageTable>> = LazyLock::new(|| {
     Mutex::new(RegisteredMessageTable {
         by_name: HashMap::new(),

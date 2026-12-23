@@ -15,6 +15,9 @@ struct SyncPtr(*mut u16);
 unsafe impl Send for SyncPtr {}
 unsafe impl Sync for SyncPtr {}
 
+// Owner: the environment module's cached wide environment block, which
+// `GetEnvironmentStringsW` answers. It addresses no handle space: one
+// leaked block. Process-wide today; per-session per roadmap R10e.
 static ENV_BLOCK_W: OnceLock<SyncPtr> = OnceLock::new();
 
 /// Get the environment strings for the current process.

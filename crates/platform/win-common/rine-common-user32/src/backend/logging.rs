@@ -1,6 +1,9 @@
 use std::sync::OnceLock;
 
 pub(super) fn user32_debug_enabled() -> bool {
+    // Owner: the user32 backend log switch, read once from the host's env.
+    // Stays process-wide: a log toggle chosen outside the run, not run
+    // state, addressing no handle space.
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("RINE_USER32_DEBUG")

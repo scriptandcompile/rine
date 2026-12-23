@@ -51,6 +51,8 @@ pub const VERSION_PATTERN: &str = r"^rine (\d+\.\d+\.\d+)\+([0-9a-f]{4,40}|unkno
 /// build script stamped. Built once because clap takes a `&'static str` for
 /// `--version`, and prints the command name ahead of it.
 pub fn version_string() -> &'static str {
+    // Owner: the launcher's `--version` lane. Stays process-wide: build
+    // identity — one stamp describes the build, not a run. No handle space.
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| stamped_version(CRATE_VERSION, BUILD_REVISION, BUILD_DIRTY))
 }

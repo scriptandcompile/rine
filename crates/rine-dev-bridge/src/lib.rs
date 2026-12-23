@@ -330,6 +330,10 @@ pub(crate) fn register_provider_hook(hook: &ChannelDevHook) {
     }
 }
 
+// Owner: the host binary's dashboard bridge. Stays process-wide: one bridge
+// serves the process's providers — the dev bridge's named reason. It
+// addresses no handle space: the slot holds a channel-hook clone
+// (docs/singleton-inventory.md).
 static HOST_CHANNEL_HOOK: std::sync::OnceLock<ChannelDevHook> = std::sync::OnceLock::new();
 
 /// A fresh heap copy of the host channel, for one provider to own.

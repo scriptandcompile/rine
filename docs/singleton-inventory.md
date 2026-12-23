@@ -1,0 +1,185 @@
+# Singleton inventory — every process-wide mutable static (roadmap R10a, issue #86)
+
+This is the inventory the R10 audit (issue #86, parent issue #85) names as its
+first step: every mutable static in the shipped crates, its owner, what it
+records, and exactly one planned disposition. It exists so the full cost of
+the per-session refactor is visible before any behavior changes, and so the
+interim global-state rule in `docs/standards.md` stays true straight from the
+code: every static in this table carries its owner comment beside its
+definition.
+
+## How to keep this true
+
+- A new process-wide mutable static lands only with an `// Owner:` comment
+  naming its owner and its handle space (or stating that it addresses none),
+  plus its disposition. Add its row to this file in the same PR.
+- An R10 slice that moves a family per-session flips the family's rows to
+  `moved` and drops the owner comments' "process-wide today" wording, in that
+  slice's PR.
+
+## Reading the dispositions
+
+- **per-session (slice)** — moves inside the session's state bundle when that
+  family's slice lands: R10b kernel/CRT-side families, R10c the state
+  provider, R10d the window/GDI family, R10e the remaining families.
+- **process-wide (reason)** — stays a process static; the reason is named.
+- **thread-local** — already per thread by design (Win32 contract or host
+  accessor ownership); R10 does not move these.
+- **already threaded** — a resolved pointer or accessor seam over another
+  row's state, not state itself.
+
+Test-only statics — the `TEST_MUTEX` lane serializations and test counters —
+are not inventoried here: they are the interim global-state rule's lanes, not
+run state, and they retire as their family moves. Immutable statics (the
+bitness loaders' `LOADER_ABI`, the published accessor function pointers in
+`crates/rine/src/main.rs`, the built-once provider descriptors) hold no
+mutable state and carry no rows. The fixture providers under
+`tests/fixtures/` keep their statics to themselves.
+
+## The kernel handle space
+
+| Static | Module | What it records | Disposition |
+|---|---|---|---|
+| `HANDLE_TABLE` | `crates/rine-types/src/handles/handle_tables.rs` | The kernel handle space itself: every `HANDLE` → `HandleEntry` row the guest's file, waitable, process, heap, registry-key, window, and accelerator APIs open or create, plus the three pre-registered I/O handles | per-session (R10b) |
+| `NEXT_THREAD_ID` | `crates/platform/win-common/rine-common-kernel32/src/thread.rs` | The counter that hands out the run's fake thread ids | per-session (R10b) |
+
+## TLS slots
+
+| Static | Module | What it records | Disposition |
+|---|---|---|---|
+| `TLS_BITMAP` | `crates/platform/win-common/shared/threading-runtime/src/lib.rs` | The `TlsAlloc` slot-index allocation bitmap | per-session (R10b) |
+| `TLS_VALUES` | same file (thread_local) | Each thread's TLS slot values | thread-local (Win32 contract: `TlsGetValue` names the calling thread) |
+
+## Region table and default heap
+
+| Static | Module | What it records | Disposition |
+|---|---|---|---|
+| `VIRTUAL_REGIONS` | `crates/platform/win-common/rine-common-kernel32/src/memory.rs` | Every region of the guest address space the memory APIs and the loader know about; `VirtualQuery` answers from it | per-session (R10b) |
+| `MAIN_IMAGE_REGION` | same file | Once-guard inserting the main image's record into the table | per-session (R10b; guard travels with the table) |
+| `DEFAULT_HEAP` | same file | The default heap's `HANDLE` — one row of the kernel handle space, taken at the first `HeapAlloc` | per-session (R10b) |
+
+## Module table and plugin image registry
+
+| Static | Module | What it records | Disposition |
+|---|---|---|---|
+| `MODULE_TABLE` | `crates/platform/win-common/rine-common-kernel32/src/process.rs` | The loader's mapped modules; its handle space is the module handles, whose value is the module base address | per-session (R10b) |
+| `DLL_PLUGINS` | same file | This image's copy of the `DllRegistry`: plugin-backed DLLs and their providers | per-session (R10b) |
+| `PLUGIN_EXPORT_ADDRESSES` | same file | Plugin export address → owning module handle, the `GetModuleHandleExW(FROM_ADDRESS)` index | per-session (R10b) |
+| `PLUGIN_EXPORT_INDEXED_DLLS` | same file | Which DLL names that index has already filled | per-session (R10b) |
+| `REPATCHED_PROVIDER_INSTALLS` | same file | Provider installs the lazy re-patch pass last saw | per-session (R10b) |
+| `LAST_UNIMPLEMENTED_SLOT` | `crates/rine-dlls/src/registry.rs` | The last unimplemented lookup the registry served, named for the fault record | per-session (R10b) |
+
+The process-wide keeps in this family — `MAIN_IMAGE`/`MAIN_IMAGE_SIZE`,
+`STUB_DISPOSITION`, `UNIMPLEMENTED_EXPORT_FAULT`, and the `HOST_DEV_HOOK`,
+`HOST_PROCESS_EXIT_HOOK`, and `HOST_DLL_PROVIDER_CONFIG` install slots in
+`crates/rine-dlls/src/dynamic_provider.rs` — each carry exactly one row in
+"Statics that stay process-wide" below.
+
+## Version globals
+
+| Static | Module | What it records | Disposition |
+|---|---|---|---|
+| `VERSION` | `crates/rine-types/src/os.rs` | The spoofed `VersionInfo` every version API answers from | per-session (R10b) |
+
+## Window, class, GDI, device-context, paint, accelerator, and message registries
+
+| Static | Module | What it records | Disposition |
+|---|---|---|---|
+| `WINDOW_MANAGER` | `crates/rine-types/src/windows/user32.rs` | The window handle space: `HWND` → window state, control ids, the next-hwnd counter, focus and foreground rows | per-session (R10d) |
+| `WINDOW_CLASS_REGISTRY` | same file | The registered window classes keyed by name | per-session (R10d) |
+| `PAINT_SESSIONS` | `crates/platform/win-common/rine-common-user32/src/device_context.rs` | Live paint sessions: `HDC` → window begun for | per-session (R10d) |
+| `ACCELERATOR_CACHE` | `crates/platform/win-common/rine-common-user32/src/accelerator.rs` | Loaded accelerator tables, keyed by owning image + ordinal base | per-session (R10d) |
+| `SHIFT_DOWN` / `CONTROL_DOWN` / `ALT_DOWN` | same file | The modifier-key snapshot accelerator matching reads | per-session (R10d) |
+| `REGISTERED_MESSAGES` | `crates/platform/win-common/rine-common-user32/src/message_registration.rs` | `RegisterWindowMessage` names → assigned message ids | per-session (R10d) |
+| `STORE` (edit, static: fonts; button: font + pressed) | `crates/platform/win-common/rine-common-user32/src/controls/{edit_control,static_control,button_control}.rs` | Control state keyed by `HWND` | per-session (R10d) |
+| `INIT` | `crates/platform/win-common/rine-common-user32/src/class_registration.rs` | Once-guard registering the built-in classes into the class registry | per-session (R10d; guard travels with the registry) |
+| `LOCAL_GDI_STATE` | `crates/platform/win-common/rine-common-gdi32/src/state.rs` | The single GDI/device-context handle space: the DC table, the object handle allocator, selected objects, window surfaces | per-session (R10d) |
+| `SHARED` | same file (fn-local) | This image's resolved pointer to the host's GdiState cell | already threaded (accessor seam over `LOCAL_GDI_STATE`) |
+| `CACHE` (font faces) | `crates/platform/win-common/rine-common-gdi32/src/fonts.rs` | Host font faces by family/weight/italic | process-wide — a pure cache of host font faces; no GDI handle-space rows live here |
+| `LAST_ERROR` (dialogs) | `crates/platform/win-common/rine-common-comdlg32/src/error.rs` | `CommDlgExtendedError` cell | per-session (R10d) |
+| `ANSI_CODE_PAGE` | `crates/platform/win-common/rine-common-user32/src/char_navigation.rs` | The ACP cached from the hermetic registry's `Nls\CodePage` key | per-session (R10e; read from the per-session registry) |
+| `THREAD_MESSAGE_QUEUE` | `crates/platform/win-common/rine-common-user32/src/queue_core.rs` (thread_local) | Each thread's message queue | thread-local (Win32 contract) |
+| `WINIT_BACKEND` | `crates/platform/win-common/rine-common-user32/src/backend/runtime.rs` (thread_local) | Each thread's window-backend state | thread-local |
+
+This family's process-wide keeps — `CURSOR_PROVIDER` and the two `ENABLED`
+debug-log switches in `message_queue.rs` and `backend/logging.rs` — each
+carry exactly one row in "Statics that stay process-wide" below.
+
+## Environment and hermetic registry store
+
+| Static | Module | What it records | Disposition |
+|---|---|---|---|
+| `ENV` | `crates/platform/win-common/shared/environment-runtime/src/lib.rs` | The run's environment store: host allowlist seeds plus injected config/session values | per-session (R10e) |
+| `ENV_BLOCK_W` | `crates/platform/win-common/rine-common-kernel32/src/environment.rs` | The cached wide environment block `GetEnvironmentStringsW` answers | per-session (R10e) |
+| `REGISTRY_STORE` | `crates/platform/win-common/shared/registry-runtime/src/lib.rs` | The hermetic registry store the `Reg*` APIs answer from | per-session (R10e) |
+
+## Virtual clock
+
+| Static | Module | What it records | Disposition |
+|---|---|---|---|
+| `CLOCK` | `crates/platform/win-common/rine-common-kernel32/src/date_time.rs` (fn-local) | This image's `VirtualClock`, built from the config the launcher published | per-session (R10e) |
+| `PROCESS_START` | same file | The run's start instant, the `GetTickCount` baseline when no clock epoch is spelled | per-session (R10e) |
+
+## CRT tables
+
+| Static | Module | What it records | Disposition |
+|---|---|---|---|
+| `MAIN_ARGS` / `WIDE_MAIN_ARGS` | `crates/platform/win-common/rine-common-msvcrt/src/args.rs` | The `argc`/`argv`/`envp` arrays `main` gets | per-session (R10e) |
+| `CMD_LINE` | `crates/platform/win-common/rine-common-kernel32/src/process.rs` | The `GetCommandLine*` strings cached from argv | per-session (R10e) |
+| `COMMODE_PTR` / `FMODE_PTR` / `INITENV_PTR` / `WINITENV_PTR` / `WCMDLN_STRING` / `WCMDLN_PTR` | `crates/platform/win-common/rine-common-msvcrt/src/data_cells.rs` | The CRT data cells: `_commode`, `_fmode`, `_environ`, `_wenviron`, `_wcmdln` | per-session (R10e) |
+| `ONEXIT_HANDLERS` / `ONEXIT_DRAINED` | `crates/platform/win-common/rine-common-msvcrt/src/crt_support.rs` | The `_onexit` chain and its drain flag | per-session (R10e) |
+| `CRT_LOCKS` | same file | The CRT `_lock`/`_unlock` table | per-session (R10e) |
+| `FAKE_IOB_32` / `FAKE_IOB_64` | same file | The fake `FILE` structs standing in for stdin/stdout/stderr | per-session (R10e) |
+| `APP_TYPE` | same file | The `_get_app_type`/`_set_app_type` cell — the tree's one `static mut` | per-session (R10e) |
+| `USER_MATH_ERR_HANDLER` | same file | The CRT math error hook slot | per-session (R10e) |
+| `SHARED_STREAM` | `crates/platform/win-common/rine-common-msvcrt/src/random.rs` | The run's seeded `rand`/`srand` stream | per-session (R10e) |
+| `LCONV` | `crates/platform/win-common/rine-common-msvcrt/src/locale.rs` | The C-locale `lconv` table | per-session (R10e) |
+| `LC_CODEPAGE` | same file | The `_get_current_lc_code_cp` data cell | per-session (R10e) |
+| `CRT_ALLOCATIONS` | `crates/platform/win-common/rine-common-msvcrt/src/memory.rs` | The CRT allocation tracker dev tools read | per-session (R10e) |
+| `STRERROR_BUF` | `crates/platform/win-common/rine-common-msvcrt/src/string.rs` (thread_local) | Each thread's `strerror` buffer | thread-local |
+
+## State-provider tables (dev bridge)
+
+The dev bridge's provider tables fold the run's registry traffic into rows
+the dev socket answers (issue #73's pattern). Today their lanes key by
+host-local flag so the launcher and the x86 helper keep disjoint rows; R10c
+keys the rows by owning session instead, and rows relayed from the helper
+fold into the session that relayed them.
+
+| Static | Module | What it records | Disposition |
+|---|---|---|---|
+| `MEMORY_REGIONS` | `crates/rine-dev-bridge/src/provider.rs` | Region rows folded from the run's alloc/free traffic | per-session (R10c) |
+| `HANDLE_TABLE` (bridge) | same file | Kernel-handle rows, with the kind naming the handle space | per-session (R10c) |
+| `WINDOW_TABLE` | same file | Window rows folded from the run's window traffic | per-session (R10c) |
+| `GDI_TABLE` | same file | GDI object rows folded from the run's object traffic | per-session (R10c) |
+| `THREAD_TABLE` | same file | Thread rows stamped beside the run's `GetCurrentThreadId` answers | per-session (R10c) |
+| `CHILD_TABLE` | same file | Child-process rows folded from `CreateProcess` handle traffic | per-session (R10c) |
+| `TLS_TABLE` | same file | Allocated TLS slot indices | per-session (R10c) |
+| `FAKE_BLOCKS` | same file | The run's fake TEB/PEB block addresses | per-session (R10c) |
+
+## Statics that stay process-wide (named reasons)
+
+| Static | Module | Reason it stays process-wide |
+|---|---|---|
+| `DEV_HOOK` | `crates/rine-types/src/dev_hooks.rs` | The one global dev hook (glossary: one per process); R10 does not split it |
+| `HOST_CHANNEL_HOOK` | `crates/rine-dev-bridge/src/lib.rs` | The dev bridge/socket: one bridge serves the process's providers |
+| `VERSION` (build identity) | `crates/rine/src/build_identity.rs` | Build identity: one stamp describes the build, not a run |
+| `DIALOG_POLICY` | `crates/rine/src/subsys/dialogs.rs` | Published config seam: resolved before PE entry, read by the dialog images after |
+| `TRANSLATOR` | `crates/rine-types/src/filesystem.rs` | Published config seam: the path translator is built once from the run config file's drive mappings, before any file opens |
+| `DLL_PROVIDER_CONFIG` + `HOST_DLL_PROVIDER_CONFIG` | `crates/rine-types/src/dll_providers.rs`, `crates/rine-dlls/src/dynamic_provider.rs` | Published config seam (issue #59): the launcher publishes the run's dll config before opening providers |
+| `PROCESS_EXIT_HOOK` + `HOST_PROCESS_EXIT_HOOK` | `crates/rine-types/src/process_exit_hook.rs`, `crates/rine-dlls/src/dynamic_provider.rs` | Published seam (ADR-0001): the host's exit-code stage, installed into each plugin image |
+| `STUB_DISPOSITION`, `UNIMPLEMENTED_EXPORT_FAULT` | `crates/rine-dlls/src/registry.rs` | Published config seams (ADR-0001, issue #32): published before the guest runs, read at fallback-slot call time |
+| `HOST_DEV_HOOK` | `crates/rine-dlls/src/dynamic_provider.rs` | Published seam: each provider installs a copy of the host's one dev hook |
+| `STAGED_RECORD`, `RECORD_WRITTEN`, `EXIT_SEAM` | `crates/rine-types/src/run_record.rs` | The run-record staging slot that feeds the exit seam: staged once before PE entry, written at the exit call |
+| `UNHANDLED_EXCEPTION_FILTER`, `FAULT_HANDLER_GUARD`, `FAULT_DISPATCHER_CLAIMED` | `crates/platform/win-common/rine-common-kernel32/src/process.rs` | One fault dispatcher per process: the harness crash path (`SetUnhandledExceptionFilter` → `TerminateProcess`, exit 133) rides the process signal chain |
+| `MAIN_IMAGE` / `MAIN_IMAGE_SIZE` | same file | The launcher's published environment names this process's main image; one image per process |
+| `CURSOR_PROVIDER`, `ENABLED` (user32 log toggles) | user32 files above | Host-environment switches, chosen outside the run; no run-state rows |
+| `HOST_ACCESSORS` | `crates/rine-types/src/last_error.rs` | Already threaded: one host binary owns the shared thread-local last-error storage per process |
+| `FIRST_SESSION_RUN` | `crates/rine/src/session.rs` | The run-claim guard over the registries; it retires when they move per-session (R10b lifts the `GuestAlreadyRan` refusal) |
+
+## Already-threaded last-error storage
+
+`LOCAL_LAST_ERROR` (`crates/rine-types/src/last_error.rs`, thread_local) is
+each thread's Win32 last-error value in this image's storage; the host
+accessors export one shared value per thread across all images (issue #5).
+Disposition: thread-local — R10 does not move it.

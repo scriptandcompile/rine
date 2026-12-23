@@ -11,6 +11,10 @@ use threading_runtime as threading;
 use tracing::{debug, warn};
 
 const CREATE_SUSPENDED: u32 = 0x04;
+// Owner: the thread module, which `CreateThread` and `GetCurrentThreadId`
+// drive. It owns the fake thread-id space the run answers with, beside the
+// kernel handle space's thread rows. Process-wide today; per-session per
+// roadmap R10b.
 static NEXT_THREAD_ID: AtomicU32 = AtomicU32::new(1000);
 
 /// Create and start a new thread.

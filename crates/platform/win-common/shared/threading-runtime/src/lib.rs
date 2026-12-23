@@ -17,10 +17,16 @@ const TLS_MIN_AVAILABLE: usize = 64;
 const TLS_EXPANSION: usize = 1024;
 const TLS_MAX_SLOTS: usize = TLS_MIN_AVAILABLE + TLS_EXPANSION;
 
+// Owner: the threading runtime, which the `TlsAlloc`/`TlsFree` pair drives.
+// It owns the TLS slot index space: the bitmap hands out and reclaims those
+// indices. Process-wide today; per-session per roadmap R10b
+// (docs/singleton-inventory.md).
 static TLS_BITMAP: LazyLock<Mutex<[bool; TLS_MAX_SLOTS]>> =
     LazyLock::new(|| Mutex::new([false; TLS_MAX_SLOTS]));
 
 thread_local! {
+    // Owner: this thread's TLS slot values. Disposition: thread-local —
+    // `TlsGetValue` names the calling thread by Win32 contract.
     static TLS_VALUES: RefCell<Vec<usize>> = RefCell::new(vec![0; TLS_MAX_SLOTS]);
 }
 

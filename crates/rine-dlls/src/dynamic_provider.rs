@@ -43,6 +43,9 @@ pub fn set_host_dev_hook_supplier(supplier: fn() -> HostDevHookPtr) {
 /// The plugin export every loaded provider calls to install the host hook.
 const HOST_DEV_HOOK_INSTALL: &[u8] = b"rine_install_host_dev_hook\0";
 
+// Owner: the host binary's dev-hook supplier, installed through the export
+// every provider loads. Stays process-wide: a published seam over the one
+// global dev hook, addressing no handle space.
 static HOST_DEV_HOOK: std::sync::OnceLock<fn() -> HostDevHookPtr> = std::sync::OnceLock::new();
 
 /// The host's exit-code stage (see `rine_types::process_exit_hook`): the
@@ -55,6 +58,9 @@ pub fn set_host_process_exit_hook(hook: rine_types::process_exit_hook::ProcessEx
     HOST_PROCESS_EXIT_HOOK.store(slot, std::sync::atomic::Ordering::Release);
 }
 
+// Owner: the host's exit-code stage, published by the launcher and
+// installed into each plugin image. Stays process-wide: a published seam,
+// one function address, no handle space.
 static HOST_PROCESS_EXIT_HOOK: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -81,6 +87,9 @@ pub fn set_host_dll_providers(config: &rine_types::config::DllConfig) {
 const DLL_PROVIDER_CONFIG_INSTALL: &[u8] =
     rine_types::dll_providers::RINE_HOST_DLL_PROVIDERS_EXPORT;
 
+// Owner: the run's dll config, published by the launcher and installed
+// into each plugin image. Stays process-wide: a published config seam, one
+// leaked config pointer, no handle space.
 static HOST_DLL_PROVIDER_CONFIG: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 

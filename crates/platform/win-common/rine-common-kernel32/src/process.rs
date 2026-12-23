@@ -29,8 +29,17 @@ pub struct CmdLineCache {
     pub wide: Vec<u16>,
 }
 
+// Owner: the process module's command-line cache, the `GetCommandLine*`
+// pair. Addresses no handle space: cached strings. Process-wide today;
+// per-session per roadmap R10e.
 static CMD_LINE: OnceLock<CmdLineCache> = OnceLock::new();
+// Owner: the guest's `SetUnhandledExceptionFilter` cell, the chain hook for
+// this process's one fault dispatcher. Stays process-wide: one dispatcher
+// per process carries the harness crash path (the exit-133 contract); the
+// slot holds one function address, no handle space.
 static UNHANDLED_EXCEPTION_FILTER: AtomicUsize = AtomicUsize::new(0);
+// Owner: the fault dispatcher's install guard, pairing with the claim
+// beside it. Stays process-wide with the single dispatcher.
 static FAULT_HANDLER_GUARD: Mutex<()> = Mutex::new(());
 
 const UNHANDLED_EXCEPTION_FILTER_ENV: &[u8] = b"RINE_UNHANDLED_EXCEPTION_FILTER_PTR\0";
@@ -487,6 +496,10 @@ pub struct LoaderAbi {
 /// plugin asks the dynamic linker which file hosts its code, and registers
 /// that file as a dynamic provider: guest DLL imports of the provided
 /// names then resolve to the plugin's own exports.
+// Owner: the loader, which registers plugin-backed DLLs in this image's
+// copy and answers guest imports from them; the plugin DLL handles name
+// MODULE_TABLE's handle space. Process-wide today; per-session per roadmap
+// R10b.
 static DLL_PLUGINS: LazyLock<DllRegistry> = LazyLock::new(|| {
     let mut registry = DllRegistry::new_lazy();
     // The launcher installs the run's config-file providers into this image
@@ -561,6 +574,9 @@ static DLL_PLUGINS: LazyLock<DllRegistry> = LazyLock::new(|| {
 /// re-patch pass ran. A lazy provider opens on the first lookup that names
 /// its DLL, and the count moves there, not at plugin-directory registration
 /// (issue #62).
+// Owner: the loader's lazy re-patch pass, counting the providers this
+// image installed. The count guards no handle space beyond the DLL plugin
+// registry itself. Process-wide today; per-session per roadmap R10b.
 static REPATCHED_PROVIDER_INSTALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// A provider the launcher never registered can still stand in this image:
@@ -2181,6 +2197,9 @@ struct ExceptionPointers {
 /// to) re-enters the dispatcher below; the outer claim on the stack already
 /// names the record and will end the run, so the re-entry just answers the
 /// chain and returns.
+// Owner: the kernel32 fault dispatcher, claiming the one fault frame this
+// process can host. Stays process-wide with the single dispatcher; the
+// claim holds a frame identity, no handle space.
 static FAULT_DISPATCHER_CLAIMED: AtomicUsize = AtomicUsize::new(0);
 
 /// The dispatcher (ADR-0001): a host fatal signal reaching it names the
@@ -2397,11 +2416,19 @@ fn mapped_module_handle_for_address(address: usize) -> Option<usize> {
 /// every registered export address of every plugin-backed module in the
 /// table to that module's handle, filled once per DLL name at the first
 /// address query that needs it.
+// Owner: the loader's `GetModuleHandleExW(FROM_ADDRESS)` lane — every
+// registered export address of every plugin-backed module maps to its
+// module handle, a row of MODULE_TABLE's handle space. Process-wide today;
+// per-session per roadmap R10b.
 static PLUGIN_EXPORT_ADDRESSES: LazyLock<Mutex<HashMap<usize, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The DLL names whose registered export addresses the index already
 /// carries: a later query asks the DLL registry once per name.
+///
+/// Owner: the same `GetModuleHandleExW(FROM_ADDRESS)` index bookkeeping —
+/// which DLL names it has filled. It addresses no handle space of its own;
+/// process-wide today; per-session per roadmap R10b.
 static PLUGIN_EXPORT_INDEXED_DLLS: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
@@ -2450,6 +2477,9 @@ pub fn main_image_handle() -> usize {
 /// The main image's guest-visible base, read once from the launcher's
 /// published environment.
 fn main_image_base() -> usize {
+    // Owner: the launcher's published environment channel. Stays
+    // process-wide: it names this process's own main image, one image per
+    // process; the cell holds a base address, no handle space.
     static MAIN_IMAGE: OnceLock<usize> = OnceLock::new();
     *MAIN_IMAGE.get_or_init(|| {
         std::env::var("RINE_MAIN_IMAGE_BASE")
@@ -2475,6 +2505,8 @@ pub fn main_image_region() -> (usize, usize) {
 /// the launcher publishes beside the base. An address belongs to the image
 /// only inside both bounds (issue #18).
 fn main_image_size() -> usize {
+    // Owner: the launcher's published environment channel, beside the
+    // base; stays process-wide. A size, no handle space.
     static MAIN_IMAGE_SIZE: OnceLock<usize> = OnceLock::new();
     *MAIN_IMAGE_SIZE.get_or_init(|| {
         std::env::var("RINE_MAIN_IMAGE_SIZE")

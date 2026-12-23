@@ -87,5 +87,8 @@ impl Default for MessageQueue {
 }
 
 thread_local! {
+    // Owner: this thread's message queue. Disposition: thread-local — the
+    // Win32 message queue is owned by the thread pumping it, and R10 does
+    // not move it.
     pub(crate) static THREAD_MESSAGE_QUEUE: MessageQueue = MessageQueue::new();
 }

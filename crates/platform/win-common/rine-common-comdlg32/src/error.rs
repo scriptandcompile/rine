@@ -1,5 +1,8 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
+// Owner: the common-dialog runtime's extended-error cell, which
+// `CommDlgExtendedError` answers. It addresses no handle space. Process-wide
+// today; per-session per roadmap R10d (docs/singleton-inventory.md).
 static LAST_ERROR: AtomicU32 = AtomicU32::new(DialogErrorCode::None as u32);
 
 /// Common dialog extended error codes (subset).

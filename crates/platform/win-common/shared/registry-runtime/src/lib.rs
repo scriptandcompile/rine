@@ -290,6 +290,11 @@ fn populate_hkcu(root: &mut RegistryKey) {
     );
 }
 
+// Owner: the registry runtime's hermetic store, which the `Reg*` APIs answer
+// from. Its open keys enter the kernel handle space only as
+// `HandleEntry::RegistryKey` rows in the handle table; the store itself maps
+// key paths to values. Process-wide today; per-session per roadmap R10e
+// (docs/singleton-inventory.md).
 static REGISTRY_STORE: OnceLock<RegistryStore> = OnceLock::new();
 
 /// Access the process-wide registry store.

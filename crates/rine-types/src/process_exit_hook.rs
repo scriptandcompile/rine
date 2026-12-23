@@ -21,6 +21,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub type ProcessExitHook = unsafe extern "C" fn(exit_code: i32) -> !;
 
 /// The process-exit hook installed in this module's copy of the slot.
+//
+// Owner: the launcher's exit-code stage, published as a plain function
+// pointer and installed by the exported installer into each image's copy.
+// Stays process-wide: a published seam holding one host function address,
+// no handle space (docs/singleton-inventory.md).
 static PROCESS_EXIT_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// The installed hook, if any: the plugin copy's `TerminateProcess` drives

@@ -50,6 +50,11 @@ struct TrackedMemoryRegion {
 /// launcher's address space and the x86 helper's separate: the helper
 /// reuses the launcher's base addresses all the time, and a helper row
 /// must never overwrite or drop the host row it lands on.
+///
+/// Owner: the state provider, folding the run's region traffic into dev
+/// socket rows. The handle space is the region table the runtime's kernel32
+/// image owns; these rows mirror its answers. Per-session per roadmap R10c,
+/// which keys rows by owning session (docs/singleton-inventory.md).
 static MEMORY_REGIONS: LazyLock<Mutex<HashMap<(bool, u64), TrackedMemoryRegion>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -183,6 +188,11 @@ struct TrackedHandle {
 /// value is a small number both processes reuse for different objects, so
 /// a helper close must never drop the host handle it lands on (issue #74,
 /// roadmap R8c).
+///
+/// Owner: the state provider, folding the run's handle traffic into dev
+/// socket rows. The handle space is the kernel handle space, mirrored; the
+/// row's kind names the space the object came from. Per-session per
+/// roadmap R10c.
 static HANDLE_TABLE: LazyLock<Mutex<HashMap<(bool, i64), TrackedHandle>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -276,6 +286,10 @@ struct TrackedWindow {
 /// launcher's windows and the x86 helper's windows separate: an HWND value
 /// is a number both processes reuse, and a helper destroy must never drop
 /// the host window it lands on (issue #79, roadmap R8h).
+///
+/// Owner: the state provider, folding the run's window traffic into dev
+/// socket rows. The handle space is the window handle space, mirrored; HWND
+/// values are numbers the lanes reuse. Per-session per roadmap R10c.
 static WINDOW_TABLE: LazyLock<Mutex<HashMap<(bool, i64), TrackedWindow>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -352,6 +366,10 @@ struct TrackedGdiObject {
 /// the x86 helper each reuse small handle values for their own GDI objects,
 /// and a close in one lane must never drop the other lane's row it lands
 /// on.
+///
+/// Owner: the state provider, folding the run's GDI object traffic into dev
+/// socket rows. The handle space is the GDI object handle space, mirrored;
+/// small values are the lanes' own. Per-session per roadmap R10c.
 static GDI_TABLE: LazyLock<Mutex<HashMap<(bool, i64), TrackedGdiObject>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -435,6 +453,10 @@ pub fn gdi_objects_answer(max_rows: usize) -> GdiObjectsAnswer {
 /// their rows. A thread never closes its own row: the exit code lands on
 /// the row the moment the thread-exited traffic names it, and the row
 /// answers on.
+///
+/// Owner: the state provider, stamping thread rows beside the run's
+/// `GetCurrentThreadId` answers. The thread-id space exists in these rows;
+/// per-session per roadmap R10c.
 static THREAD_TABLE: LazyLock<Mutex<HashMap<(bool, u32), ThreadRow>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -484,6 +506,11 @@ pub fn threads_answer(max_rows: usize) -> ThreadsAnswer {
 /// number both lanes and processes reuse. So the fold keeps the lanes
 /// separate (issue #74, roadmap R8c), and closes drop one child handle
 /// without hiding a sibling.
+///
+/// Owner: the state provider, folding the run's `CreateProcess` handle
+/// traffic into child rows. The rows carry kernel-handle-space
+/// process-shaped handles; the values are the lanes' own. Per-session per
+/// roadmap R10c.
 static CHILD_TABLE: LazyLock<Mutex<HashMap<(bool, i64), ChildRow>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -517,6 +544,10 @@ pub fn children_answer(max_rows: usize) -> ChildrenAnswer {
 /// by (host-local, index): the launcher and the x86 helper each own a slot
 /// table whose low indices are the same small numbers, and a free in one
 /// lane must never drop the other lane's slot it lands on.
+///
+/// Owner: the state provider, marking the TLS slots the run allocated and
+/// has not freed. The TLS slot index space, mirrored; the indices are the
+/// lanes' own. Per-session per roadmap R10c.
 static TLS_TABLE: LazyLock<Mutex<std::collections::HashSet<(bool, u32)>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
@@ -559,6 +590,10 @@ pub fn tls_slots_answer(max_rows: usize) -> TlsSlotsAnswer {
 /// pair into the store its runtime owns: the launcher records its run's
 /// blocks in its own store, and the x86 helper records its guest's blocks
 /// in the helper's store, where that runtime's bridge answers them.
+///
+/// Owner: the runtime hosting the bridge, recording its own run's fake
+/// TEB/PEB blocks. The cell holds an address pair, not a kernel handle
+/// space row. Per-session per roadmap R10c.
 static FAKE_BLOCKS: LazyLock<Mutex<Option<FakeBlocks>>> = LazyLock::new(|| Mutex::new(None));
 
 /// The scalars of the fake thread block and of the block it points at.

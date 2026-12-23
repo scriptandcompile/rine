@@ -62,6 +62,9 @@ fn initial_state() -> u32 {
 /// The run's seeded random stream: one stream every `rand` and `srand`
 /// call in the image shares, locked because guest threads overlap freely
 /// on the CRT.
+// Owner: the CRT random module, the `rand`/`srand` pair. It addresses no
+// handle space: the run's seeded stream. Process-wide today; per-session
+// per roadmap R10e.
 static SHARED_STREAM: LazyLock<Mutex<RandStream>> =
     LazyLock::new(|| Mutex::new(RandStream::seeded(initial_state())));
 

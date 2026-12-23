@@ -6,13 +6,26 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
+// Owner: the CRT support module both msvcrt bitnesses share. The fake iob
+// structs stand in for stdin/stdout/stderr and address no handle space.
+// Process-wide today; per-session per roadmap R10e
+// (docs/singleton-inventory.md).
 static FAKE_IOB_32: LazyLock<Box<[u8; 96]>> = LazyLock::new(build_fake_iob::<96, 32>);
 static FAKE_IOB_64: LazyLock<Box<[u8; 144]>> = LazyLock::new(build_fake_iob::<144, 48>);
+// Owner: the CRT lock table, the `_lock`/`_unlock` helpers' domain. Lock
+// ids are the CRT's own, not kernel handles. Per-session per roadmap R10e.
 static CRT_LOCKS: LazyLock<Mutex<HashMap<i32, Arc<RecursiveMutex>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+// Owner: the CRT `_onexit` chain, which `atexit` feeds, and its drain
+// guard. Addresses no handle space. Per-session per roadmap R10e.
 static ONEXIT_HANDLERS: LazyLock<Mutex<Vec<usize>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 static ONEXIT_DRAINED: AtomicBool = AtomicBool::new(false);
+// Owner: the CRT math error hook slot — one function address. Per-session
+// per roadmap R10e.
 static USER_MATH_ERR_HANDLER: AtomicUsize = AtomicUsize::new(0);
+// Owner: the CRT support module, the app-type cell — the tree's only
+// mutable `static mut` form, a plain Rust `static mut` cell. No handle
+// space. Per-session per roadmap R10e.
 static mut APP_TYPE: LazyLock<AppType> = LazyLock::new(|| AppType::ConsoleApp);
 const AMSG_EXIT_PREFIX: &[u8] = b"\nruntime error R6";
 

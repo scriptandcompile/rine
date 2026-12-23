@@ -150,6 +150,9 @@ pub fn set_cursor(cursor: u32) -> Option<u32> {
 
 // ── Provider selection ───────────────────────────────────────────────
 
+// Owner: the cursor module's provider strategy, chosen at first use from
+// the host's env knobs. Stays process-wide: a provider strategy, not run
+// state, addressing no handle space.
 static CURSOR_PROVIDER: OnceLock<Box<dyn CursorProvider + Send + Sync>> = OnceLock::new();
 
 fn cached_mode_forced() -> bool {

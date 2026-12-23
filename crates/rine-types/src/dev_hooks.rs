@@ -148,6 +148,10 @@ pub trait DevHook: Send + Sync {
     fn on_process_exiting(&self, exit_code: i32);
 }
 
+// Owner: the runtime that installs the hook, before PE entry. Stays
+// process-wide: the glossary keeps one global dev hook per process. It
+// addresses no handle space — the slot holds the boxed hook itself
+// (docs/singleton-inventory.md).
 static DEV_HOOK: OnceLock<Box<dyn DevHook>> = OnceLock::new();
 
 /// Install the global dev hook.  Must be called at most once (before PE

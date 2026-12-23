@@ -21,6 +21,9 @@ use crate::backend::present_native_window;
 // Paint-session state (the only DC bookkeeping user32 owns)
 // ---------------------------------------------------------------------------
 
+// Owner: the device-context module, the `BeginPaint`/`EndPaint` pair. Each
+// row names a live session in the device-context handle space: the `HDC`
+// begun for a window. Process-wide today; per-session per roadmap R10d.
 static PAINT_SESSIONS: OnceLock<Mutex<HashMap<HDC, HWND>>> = OnceLock::new();
 
 fn paint_sessions() -> &'static Mutex<HashMap<HDC, HWND>> {

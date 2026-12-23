@@ -9,6 +9,10 @@ use rine_types::strings::LPCSTR;
 const DEFAULT_ANSI_CODE_PAGE: u32 = 1252;
 const ANSI_CODE_PAGE_REG_PATH: &str = "SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage";
 
+// Owner: the character-navigation helpers' cached ANSI code page, read once
+// from the hermetic registry's `Nls\CodePage` key. It addresses no handle
+// space: one code-page number. Process-wide today; per-session per roadmap
+// R10e with the registry it reads.
 static ANSI_CODE_PAGE: OnceLock<u32> = OnceLock::new();
 
 /// CharNextA-compatible advancement over an ANSI string.

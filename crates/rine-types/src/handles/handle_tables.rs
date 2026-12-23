@@ -88,6 +88,12 @@ struct HandleTableInner {
 }
 
 /// The process-wide handle table.
+//
+// Owner: the kernel, in the runtime image serving the guest's handle APIs.
+// This table IS the kernel handle space: every file, waitable, process,
+// heap, registry-key, window, and accelerator handle the run opens or
+// creates lands in it, and the values it hands out are the handles.
+// Process-wide today; per-session per roadmap R10b (docs/singleton-inventory.md).
 static HANDLE_TABLE: LazyLock<HandleTable> = LazyLock::new(|| HandleTable {
     inner: Mutex::new(HandleTableInner {
         map: HashMap::new(),

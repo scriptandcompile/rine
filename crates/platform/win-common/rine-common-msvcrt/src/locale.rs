@@ -16,6 +16,8 @@ fn make_c_str(s: &str) -> *mut libc::c_char {
 
 /// Static `lconv` describing the C locale conventions. Leaked string
 /// buffers live for the process lifetime.
+// Owner: the CRT locale module, the C-locale `lconv` table. Addresses no
+// handle space. Process-wide today; per-session per roadmap R10e.
 static LCONV: LazyLock<lconv> = LazyLock::new(|| lconv {
     decimal_point: make_c_str("."),
     thousands_sep: make_c_str(""),
@@ -48,6 +50,8 @@ struct SyncPtr<T>(T);
 unsafe impl<T> Sync for SyncPtr<T> {}
 unsafe impl<T> Send for SyncPtr<T> {}
 
+// Owner: the CRT `_get_current_lc_code_cp` data cell, holding one code-page
+// number. Addresses no handle space. Per-session per roadmap R10e.
 static LC_CODEPAGE: LazyLock<SyncPtr<*mut u32>> =
     LazyLock::new(|| SyncPtr(Box::into_raw(Box::new(DEFAULT_ANSI_CODE_PAGE))));
 

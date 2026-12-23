@@ -13,6 +13,8 @@ fn host_socket_path() -> Option<String> {
 }
 
 thread_local! {
+    // Owner: the thread driving the message loop, through the window
+    // backend. Disposition: thread-local; R10 does not move it.
     static WINIT_BACKEND: RefCell<BackendState> = const { RefCell::new(BackendState::Uninitialized) };
 }
 

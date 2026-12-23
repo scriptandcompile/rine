@@ -152,9 +152,17 @@ pub struct PaintStruct {
     pub rgb_reserved: [u8; 32],
 }
 
+// Owner: the user32 window-class layer, `RegisterClass*` and friends. The
+// class registry holds class atoms, not handles of the kernel handle space;
+// windows name that space through `WINDOW_MANAGER` below. Process-wide
+// today; per-session per roadmap R10d (docs/singleton-inventory.md).
 pub static WINDOW_CLASS_REGISTRY: LazyLock<Arc<WindowClassRegistry>> =
     LazyLock::new(|| Arc::new(WindowClassRegistry::new()));
 
+// Owner: the user32 window APIs, the `CreateWindow`/`EnumWindows` pair.
+// This owns the window handle space: `HWND` rows and their control ids,
+// plus focus and foreground rows. Process-wide today; per-session per
+// roadmap R10d.
 pub static WINDOW_MANAGER: LazyLock<Arc<WindowManager>> =
     LazyLock::new(|| Arc::new(WindowManager::new()));
 

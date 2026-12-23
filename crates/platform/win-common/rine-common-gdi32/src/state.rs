@@ -124,6 +124,9 @@ impl GdiState {
     }
 }
 
+// Owner: the host binary's accessor cell — the one GDI/device-context
+// handle space the module header names, shared across host and provider
+// images. Process-wide today; per-session per roadmap R10d.
 static LOCAL_GDI_STATE: OnceLock<Mutex<GdiState>> = OnceLock::new();
 
 /// The one [`GdiState`] for this process.
@@ -146,6 +149,9 @@ pub fn host_gdi_state_cell() -> &'static Mutex<GdiState> {
 }
 
 fn gdi_state() -> &'static Mutex<GdiState> {
+    // Owner: this image's resolved pointer to the host's `GdiState` cell —
+    // the accessor seam over the owner cell, not a state row; already
+    // threaded.
     static SHARED: OnceLock<Option<&'static Mutex<GdiState>>> = OnceLock::new();
     match *SHARED.get_or_init(locate_host_gdi_state) {
         Some(shared) => shared,

@@ -8,6 +8,9 @@ use crate::device_context::{begin_paint, end_paint};
 use crate::window_lifecycle::invalidate_rect;
 
 fn font_store() -> &'static Mutex<HashMap<HWND, usize>> {
+    // Owner: the edit control module, one font handle per control window.
+    // The store keys the windows' font handles into the window handle
+    // space. Process-wide today; per-session per roadmap R10d.
     static STORE: OnceLock<Mutex<HashMap<HWND, usize>>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }

@@ -4,6 +4,10 @@ use rine_types::config::{
     DialogConfig, DialogTheme, EmulatedDialogTheme, NativeDialogBackend, WindowsVersion,
 };
 
+// Owner: the launcher, resolving the dialog policy from config and the
+// desktop before PE entry. Stays process-wide: a published config seam the
+// dialog images read after the run opens them. It addresses no handle
+// space (docs/singleton-inventory.md).
 static DIALOG_POLICY: OnceLock<ResolvedDialogPolicy> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

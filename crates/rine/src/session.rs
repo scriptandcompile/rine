@@ -1135,6 +1135,12 @@ impl GuestSession {
 // The process runs one guest: set once the first session run begins staging
 // process-wide state. Roadmap R10 moves these registries per-session and
 // lifts the guard; until then a second attempt answers with the named error.
+//
+// Owner: the embed session's run-claim guard (`claim_or_reject`). It names
+// the first run's guest path rather than addressing a handle space, and it
+// retires with the registries it guards: roadmap R10b lifts the
+// `GuestAlreadyRan` refusal once the registries live inside the session
+// (docs/singleton-inventory.md).
 static FIRST_SESSION_RUN: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Write the session's typed config where the run's published seams and the

@@ -170,6 +170,10 @@ fn num_cpus() -> usize {
         .unwrap_or(1)
 }
 
+// Owner: the environment runtime, which the `GetEnvironment*`/
+// `SetEnvironment*` APIs answer from. It addresses no handle space: the
+// store maps names to values. Process-wide today; per-session per roadmap
+// R10e (docs/singleton-inventory.md).
 static ENV: LazyLock<Mutex<EnvStore>> = LazyLock::new(|| Mutex::new(EnvStore::new()));
 
 /// Retrieve a Windows environment variable (case-insensitive).

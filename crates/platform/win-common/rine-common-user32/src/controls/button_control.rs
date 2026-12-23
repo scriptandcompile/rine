@@ -14,6 +14,9 @@ struct ButtonState {
 }
 
 fn state_store() -> &'static Mutex<HashMap<HWND, ButtonState>> {
+    // Owner: the button control module, font and pressed flags per control
+    // window, keyed into the window handle space. Process-wide today;
+    // per-session per roadmap R10d.
     static STORE: OnceLock<Mutex<HashMap<HWND, ButtonState>>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }

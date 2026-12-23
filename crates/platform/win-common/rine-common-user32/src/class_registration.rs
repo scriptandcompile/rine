@@ -17,6 +17,9 @@ pub(crate) fn is_internal_default_wnd_proc(proc_fn: usize) -> bool {
 }
 
 pub(crate) fn ensure_builtin_classes_registered() {
+    // Owner: the window class registry's built-in classes, registered into
+    // it once. The guard addresses no handle space itself; it travels with
+    // the registry (per-session per roadmap R10d).
     static INIT: Once = Once::new();
     INIT.call_once(register_builtin_control_classes);
 }

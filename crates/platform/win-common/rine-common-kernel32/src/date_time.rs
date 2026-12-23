@@ -132,6 +132,10 @@ impl VirtualClock {
 /// published before PE entry — the way the guest file layer reads the
 /// `[filesystem]` section (issue #51).
 fn clock() -> &'static VirtualClock {
+    // Owner: this image's date_time module, built from the config the
+    // launcher published before PE entry. The clock answers the run's
+    // times; no handle space. Process-wide today; per-session per roadmap
+    // R10e.
     static CLOCK: LazyLock<VirtualClock> = LazyLock::new(VirtualClock::new);
     &CLOCK
 }
@@ -147,6 +151,9 @@ fn host_now_100ns() -> u64 {
 /// The run's start, the `GetTickCount` baseline for a run that spells no
 /// clock epoch: the clock has no fixed epoch to start at, so the elapsed
 /// count tracks the run itself.
+//
+// Owner: the date_time module's elapsed-count baseline, no handle space.
+// Process-wide today; per-session per roadmap R10e.
 static PROCESS_START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
 
 /// The clock instant in FILETIME 100 ns units as a UTC datetime, or nothing

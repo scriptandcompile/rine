@@ -16,9 +16,16 @@ const RES_ENTRY_SIZE: usize = 8;
 const RES_DATA_ENTRY_SIZE: usize = 16;
 const ACCEL_TABLE_ENTRY_SIZE: usize = 8;
 
+// Owner: the accelerator module, `LoadAccelerators` and friends. The cache
+// keys loaded tables by owning image + ordinal base; the accelerator handle
+// space names the tables the module hands out. Process-wide today;
+// per-session per roadmap R10d.
 static ACCELERATOR_CACHE: LazyLock<Mutex<HashMap<(usize, u16), HACCEL>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+// Owner: the accelerator module's modifier-key snapshot, matching reads on
+// translation. The snapshot addresses no handle space; process-wide today;
+// per-session per roadmap R10d.
 static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
 static CONTROL_DOWN: AtomicBool = AtomicBool::new(false);
 static ALT_DOWN: AtomicBool = AtomicBool::new(false);

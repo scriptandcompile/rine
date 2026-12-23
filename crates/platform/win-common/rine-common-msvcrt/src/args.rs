@@ -26,6 +26,9 @@ impl MainArgs {
 unsafe impl Send for MainArgs {}
 unsafe impl Sync for MainArgs {}
 
+// Owner: the CRT startup cell for `main`'s argc/argv/envp arrays, built
+// from the process's own argv. Addresses no handle space. Process-wide
+// today; per-session per roadmap R10e.
 static MAIN_ARGS: OnceLock<MainArgs> = OnceLock::new();
 
 pub fn cached_main_args() -> &'static MainArgs {
@@ -98,6 +101,8 @@ impl MainArgsW {
 unsafe impl Send for MainArgsW {}
 unsafe impl Sync for MainArgsW {}
 
+// Owner: the CRT startup cell's wide mirror, `wmain`'s argv arrays.
+// Addresses no handle space. Per-session per roadmap R10e.
 static WIDE_MAIN_ARGS: OnceLock<MainArgsW> = OnceLock::new();
 
 /// Convert a Rust `&str` into a null-terminated UTF-16 `Vec<u16>`.

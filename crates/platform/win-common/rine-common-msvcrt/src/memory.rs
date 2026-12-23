@@ -8,6 +8,10 @@ use crate::AllocationTracker;
 /// CRT memory allocation tracking for debugging purposes.
 /// This is used to track allocations made through our custom `malloc`, `calloc`, and `realloc` implementations,
 /// so that we can notify the dev tools about memory usage and potential leaks.
+//
+// Owner: the CRT memory module's tracker, which dev tools read. It
+// addresses no handle space. Process-wide today; per-session per roadmap
+// R10e.
 pub static CRT_ALLOCATIONS: LazyLock<AllocationTracker> = LazyLock::new(AllocationTracker::new);
 
 /// Allocate a block of memory.

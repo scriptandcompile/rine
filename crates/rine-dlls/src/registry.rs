@@ -33,6 +33,10 @@ pub type WinApiFunc = unsafe extern "C" fn();
 /// published once by the launcher from the config file's runtime section
 /// before the guest runs (ADR-0001, issue #32). Every fallback slot reads
 /// it at call time.
+///
+/// Owner: the launcher, publishing the run's config. Stays process-wide: a
+/// published config seam, holding one disposition byte and no handle space
+/// (docs/singleton-inventory.md).
 static STUB_DISPOSITION: AtomicU8 = AtomicU8::new(StubDisposition::Terminate.to_u8());
 
 /// Publish the configured disposition for calls into the registry's
@@ -68,6 +72,9 @@ pub fn publish_stub_disposition_and_fault(
 /// through the exit-code stage inside the chain head.
 pub type UnimplementedExportFault = unsafe extern "C" fn(record: &FaultRecord) -> i32;
 
+// Owner: the launcher publishing the chain head as a plain function
+// pointer, installed before providers open. Stays process-wide: a published
+// seam, one function address, no handle space.
 static UNIMPLEMENTED_EXPORT_FAULT: AtomicUsize = AtomicUsize::new(0);
 
 /// Publish the chain head a `raise` disposition drives. A registry build
@@ -135,6 +142,11 @@ pub unsafe extern "C" fn rine_install_host_stub_disposition(
 /// A run with a single unimplemented call — the acceptance fixture — names
 /// the export it called; a run with several names the last one its delay
 /// pass resolved, whichever slot it then calls.
+///
+/// Owner: the registry itself, recording the last unimplemented lookup it
+/// served so the `raise` fault record names the DLL and function. It
+/// addresses no handle space of its own. Process-wide today; per-session
+/// per roadmap R10b.
 static LAST_UNIMPLEMENTED_SLOT: LazyLock<Mutex<Option<SlotIdentity>>> =
     LazyLock::new(|| Mutex::new(None));
 

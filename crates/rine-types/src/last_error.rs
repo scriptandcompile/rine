@@ -17,6 +17,9 @@ use std::sync::OnceLock;
 use crate::errors::ERROR_SUCCESS;
 
 thread_local! {
+    // Owner: this thread's Win32 last-error value, in this image's storage.
+    // Disposition: thread-local — `GetLastError` names the calling thread by
+    // Win32 contract, and R10 does not move it.
     static LOCAL_LAST_ERROR: Cell<u32> = const { Cell::new(ERROR_SUCCESS) };
 }
 
@@ -38,6 +41,10 @@ pub fn get_thread_last_error() -> u32 {
 /// The host binary's accessors, once resolved through the global symbol
 /// scope. A host without the exports (or a non-Unix build) leaves every
 /// image on its own storage.
+// Owner: the host binary, whose exports these accessors are. Stays
+// process-wide: one host binary owns the shared per-thread last-error
+// storage per process — already threaded, two function addresses, no
+// handle space.
 static HOST_ACCESSORS: OnceLock<Option<HostAccessors>> = OnceLock::new();
 
 struct HostAccessors {

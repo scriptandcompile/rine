@@ -40,7 +40,7 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
 | R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | the x86 run through the rine32 helper, then retiring baseline entries as the ported case's imports land |
-| R10 | **Per-session context** — the global registries move behind a session struct | `rine-types`, `rine-common-*`, `rine-runtime-core` | R7, R8 | inventory of the singletons with owners (audit-only PR) |
+| R10 | **Per-session context** — the global registries move behind a session struct | `rine-types`, `rine-common-*`, `rine-runtime-core` | R7, R8 | R10b — the session struct and the kernel-side families: handle space, TLS slots, region table and default heap, module table and plugin image registry, version globals |
 | R11 | **Dashboard field maps** — PE headers and the fake TEB/PEB blocks name their bytes in the snapshot hex view | `rine-dev`, `rine`, `rine32` | R8 | loader computes the `{name, offset, size}` field list at map time |
 
 ## Ordering rationale
@@ -263,7 +263,9 @@ report that quotes it.
 ### R10 — Per-session context
 
 Picked up as #85, sliced into sub-issues #86–#93 in dependency order: the
-audit's inventory of singletons with owners lands first (#86), and the
+audit's inventory of singletons with owners lands first (#86, kept at
+`docs/singleton-inventory.md`, with an `// Owner:` comment beside every
+process-wide static it inventories), and the
 `GuestAlreadyRan` run-claim guard lifts only at the contract step (#93),
 after every state family sits inside the session — a retry would else read
 the first attempt's still-process-wide environment, registry and CRT state.

@@ -110,6 +110,10 @@ impl Default for VersionInfo {
     }
 }
 
+// Owner: the launcher, which spoofs the guest's version from config before
+// PE entry. It addresses no handle space: the cell holds the `VersionInfo`
+// every version API answers from. Process-wide today; per-session per
+// roadmap R10b (docs/singleton-inventory.md).
 static VERSION: LazyLock<RwLock<VersionInfo>> =
     LazyLock::new(|| RwLock::new(VersionInfo::default()));
 

@@ -11,6 +11,9 @@ use crate::class_registration::is_internal_default_wnd_proc;
 use crate::queue_core::THREAD_MESSAGE_QUEUE;
 
 pub fn user32_debug_enabled() -> bool {
+    // Owner: the user32 debug-log switch, read once from the host's env.
+    // Stays process-wide: a log toggle chosen outside the run, not run
+    // state, addressing no handle space.
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("RINE_USER32_DEBUG")
