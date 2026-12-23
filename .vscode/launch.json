@@ -3,7 +3,7 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "Debug executable 'rine' dev",
+            "name": "Debug executable 'rine'",
             "type": "lldb",
             "request": "launch",
             "preLaunchTask": "stage rine32 helper (debug)",
@@ -16,7 +16,6 @@
             },
             "args": [
                 "--dev",
-                "/home/arthur/Programming/Personal_Projects/sample_programs/NOTEPAD.EXE"
             ]
         },
         {
