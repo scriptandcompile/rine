@@ -139,7 +139,7 @@ mod tests {
     use super::*;
     use crate::{
         ChildRow, ChildrenAnswer, HandleRow, HandleTableAnswer, QueryFrame, RegionMapAnswer,
-        RegionRow, ThreadRow, ThreadsAnswer,
+        RegionRow, TebPebAnswer, ThreadRow, ThreadsAnswer, TlsRow, TlsSlotsAnswer,
     };
 
     fn region_map_handler(query: StateQuery) -> Result<StateAnswer, String> {
@@ -181,6 +181,15 @@ mod tests {
                 }],
                 max_rows,
             ))),
+            StateQuery::TlsSlots { max_rows } => Ok(StateAnswer::TlsSlots(TlsSlotsAnswer::capped(
+                vec![TlsRow { index: 3 }, TlsRow { index: 0 }],
+                max_rows,
+            ))),
+            StateQuery::TebPeb {} => Ok(StateAnswer::TebPeb(TebPebAnswer {
+                format: TebPebAnswer::FORMAT.to_owned(),
+                teb: Some(0x7_0000_1000),
+                peb: Some(0x7_0000_2000),
+            })),
         }
     }
 
@@ -300,6 +309,59 @@ mod tests {
                 );
             }
             other => panic!("the query answers: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_tls_slots_query_frame_gets_its_typed_answer_back() {
+        let frame = serde_json::to_vec(&QueryFrame {
+            id: 14,
+            query: StateQuery::TlsSlots { max_rows: 4 },
+        })
+        .expect("the query frame converts to JSON");
+        let answer = answer_query(&frame, &handler()).expect("the tls-slots query gets its answer");
+        match answer {
+            QueryAnswer::Answer {
+                id: 14,
+                answer: StateAnswer::TlsSlots(ref slots),
+            } => {
+                assert_eq!(slots.cap, 4, "the answer reports the query's budget");
+                assert_eq!(slots.rows.len(), 2);
+                assert_eq!(
+                    slots.rows[0].index, 0,
+                    "the rows list the live slot indices, lowest first"
+                );
+            }
+            other => panic!("the tls-slots query got a different answer: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_fake_teb_peb_query_frame_gets_its_typed_answer_back() {
+        let frame = serde_json::to_vec(&QueryFrame {
+            id: 15,
+            query: StateQuery::TebPeb {},
+        })
+        .expect("the query frame converts to JSON");
+        let answer =
+            answer_query(&frame, &handler()).expect("the fake TEB/PEB query gets its answer");
+        match answer {
+            QueryAnswer::Answer {
+                id: 15,
+                answer: StateAnswer::TebPeb(ref blocks),
+            } => {
+                assert_eq!(
+                    blocks.teb,
+                    Some(0x7_0000_1000),
+                    "the answer carries the fake thread block's base"
+                );
+                assert_eq!(
+                    blocks.peb,
+                    Some(0x7_0000_2000),
+                    "the answer carries the fake process block's base"
+                );
+            }
+            other => panic!("the fake TEB/PEB query got a different answer: {other:?}"),
         }
     }
 

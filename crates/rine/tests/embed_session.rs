@@ -1827,3 +1827,272 @@ fn threads_and_children_answer_the_run_state_mid_run() {
         "every stamped ApiCall id names a thread the answer enumerated"
     );
 }
+
+/// The child test's name for the TLS-query re-exec lane.
+const TLS_CHILD_TEST: &str = "embedded_tls_query_child_run";
+
+/// The child side: one embedded session whose guest allocates three TLS
+/// slots and frees them in steps, and whose driver thread answers the
+/// TLS slots and fake TEB/PEB queries from the session's state provider
+/// while the run is in flight. The answers the driver thread took land in
+/// the lane's JSON, where the parent reads them.
+#[test]
+fn embedded_tls_query_child_run() {
+    // The interim global-state rule, as for every in-process embed test.
+    let _lane = SESSION_PROCESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let Some(guest) = std::env::var_os("RINE_EMBED_TLS_GUEST") else {
+        // The harness ran this lane helper on its own: no parent asked for
+        // a child run, so there is nothing to run.
+        return;
+    };
+    let record =
+        std::env::var_os("RINE_EMBED_TLS_RECORD").expect("the parent names the record's place");
+    let answers_file =
+        std::env::var_os("RINE_EMBED_TLS_ANSWERS").expect("the parent names the answers lane");
+    let answers_file = PathBuf::from(answers_file);
+
+    // A typed config keeps the run hermetic (issue #50), and the dev sink
+    // is what arms the global dev hook: its rows — the launcher's own TLS
+    // traffic, or the x86 helper's rows as the session relays them — fold
+    // into the run's state provider. The sink itself drops rows: the TLS
+    // slots answers, not the event stream, pin this lane.
+    let session = std::sync::Arc::new(
+        GuestSession::new(guest)
+            .with_config(AppConfig::default())
+            .with_run_record_destination(Destination::File(PathBuf::from(record)))
+            .with_dev_event_sink(|_event: DevEvent| {}),
+    );
+
+    // The driver thread: the TLS slots and fake TEB/PEB queries are typed
+    // methods on the session, callable while the run is in flight. Poll
+    // until both of the fixture's live slots show up, then again after
+    // the first free shrinks the answer, and write every answer out.
+    let driver = std::thread::spawn({
+        let session = session.clone();
+        move || {
+            let started = std::time::Instant::now();
+            // Poll until the store shows both slots the fixture keeps
+            // live. The row count alone cannot gate the loop: the three
+            // allocs fold one by one, and a window of two rows can be a
+            // half-allocated store, not the fixture's two-live window.
+            let live = loop {
+                let live = session.query_tls_slots(StateQuery::TlsSlots {
+                    max_rows: usize::MAX,
+                });
+                let has = |index: u32| live.rows.iter().any(|row| row.index == index);
+                if has(1) && has(2) {
+                    break live;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "the fixture's slots never showed up as live rows within 30 seconds"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            let blocks = session.query_teb_peb(StateQuery::TebPeb {});
+            let after = loop {
+                let after = session.query_tls_slots(StateQuery::TlsSlots {
+                    max_rows: usize::MAX,
+                });
+                if after.rows.len() == 1 {
+                    break after;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "the answer never shrank to one slot within 30 seconds of the first free"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            let capped = session.query_tls_slots(StateQuery::TlsSlots { max_rows: 1 });
+            let file = std::fs::File::create(&answers_file).expect("the answers lane is writable");
+            serde_json::to_writer(
+                std::io::BufWriter::new(file),
+                &serde_json::json!({
+                    "live": live,
+                    "blocks": blocks,
+                    "after": after,
+                    "capped": capped,
+                }),
+            )
+            .expect("the answers serialize");
+        }
+    });
+    drop(driver);
+
+    let error = session.run().expect_err("the run diverges into the guest");
+    panic!("the run returned before the guest's exit ended it: {error}");
+}
+
+/// One embedded TLS-query session per re-exec: the child is this same test
+/// binary, asked for the TLS child by name.
+fn spawn_tls_child(
+    guest: &Path,
+    record: &Path,
+    answers_file: &Path,
+    home: &Path,
+) -> std::process::Output {
+    let mut child = std::process::Command::new(
+        std::env::current_exe().expect("the test binary re-execs itself"),
+    );
+    child
+        .arg("--exact")
+        .arg(TLS_CHILD_TEST)
+        .arg("--nocapture")
+        .env("HOME", home)
+        .env("RINE_PLUGIN_DIR", plugin_dir_for_arch())
+        .env("RINE_EMBED_TLS_GUEST", guest)
+        .env("RINE_EMBED_TLS_RECORD", record)
+        .env("RINE_EMBED_TLS_ANSWERS", answers_file)
+        .env_remove("RINE_DEV_SOCKET")
+        .env_remove("RINE_RUN_RECORD")
+        .env_remove("RINE_STATE_DIR")
+        .env_remove("RINE_CANONICAL_OS_BUILD")
+        .env_remove("RINE_CANONICAL_LOCALE")
+        .env_remove("RINE_CANONICAL_CODE_PAGE");
+    // An x86 guest inside an embedded session routes to the helper
+    // runtime, whose TLS traffic the session relays into its state
+    // provider — and whose threading layer records the guest's fake
+    // blocks in the helper runtime's own store.
+    if let Some(helper) = x86_helper() {
+        child.env("RINE_RINE32_HELPER", helper);
+    }
+    child
+        .output()
+        .expect("could not re-exec the test binary for one TLS-query session")
+}
+
+/// The parent side: an embedded session on the lane's arch, asked for the
+/// TLS slots and the fake TEB/PEB scalars by a driver thread while the
+/// run is in flight. The TLS answer enumerates exactly the indices the
+/// run's TlsAlloc traffic allocated and its TlsFree traffic has not
+/// dropped, and the fake-block answer names the two scalars the run's
+/// threading layer installed beside the block its self-pointer points at.
+#[test]
+fn tls_slots_and_fake_blocks_answer_the_run_state_mid_run() {
+    // The lane drives both arches: the x64 launcher folds its own TLS
+    // traffic into the provider store, and an x86 session relays the
+    // helper runtime's rows into the same store.
+    if fixture_arch() == "x86" && x86_helper().is_none() {
+        panic!(
+            "the x86 TLS-query lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    }
+
+    let lane = unique_temp_dir("embed-tls-lane");
+    let home = lane.join("home");
+    std::fs::create_dir_all(&home).expect("a lane home");
+    let guest = fixture_path("tls_query");
+    let record = lane.join("tls-run.json");
+    let answers_file = lane.join("tls-answers.json");
+
+    let child = spawn_tls_child(&guest, &record, &answers_file, &home);
+    let stderr = String::from_utf8_lossy(&child.stderr).into_owned();
+    let stdout = String::from_utf8_lossy(&child.stdout).into_owned();
+    assert_eq!(
+        child.status.code(),
+        Some(0),
+        "the TLS-query run keeps the guest's exit code, stderr:\n{stderr}"
+    );
+    for line in [
+        "tls_query: first slot freed",
+        "tls_query: two slots live",
+        "tls_query: second slot freed",
+        "tls_query: done",
+    ] {
+        assert!(
+            stdout.contains(line),
+            "the TLS-query run printed {line} on stdout, stdout:\n{stdout}"
+        );
+    }
+
+    let answers: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&answers_file)
+            .expect("the driver thread did not write the answers file"),
+    )
+    .expect("the answers lane carries JSON");
+
+    // The live-slots answer mid-run: the two slots the fixture keeps
+    // live through its first window answer as rows, and a row's fields
+    // are its typed state alone: no field carries guest TLS bytes.
+    let live = &answers["live"];
+    assert_eq!(
+        live["format"], "rine-tls-slots-v1",
+        "the answer reports the TLS slots format version, stderr:\n{stderr}"
+    );
+    let rows = live["rows"].as_array().expect("the answer's rows");
+    let index_of = |row: &serde_json::Value| row["index"].as_u64().expect("the row has no index");
+    let indices: Vec<u64> = rows.iter().map(index_of).collect();
+    assert!(
+        indices.contains(&1) && indices.contains(&2),
+        "the answer lists the slots the run allocated: {indices:?}"
+    );
+    let mut row_keys: Vec<&str> = rows[0]
+        .as_object()
+        .expect("a row object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    row_keys.sort();
+    assert_eq!(row_keys, ["index"]);
+
+    // The fake-block answer: the scalars the run's threading layer
+    // installed beside the block the thread block points at. The x64
+    // launcher installs its guest's blocks into its own store; an x86
+    // guest's blocks live in the helper runtime's store, so the session's
+    // own answer carries the launcher's pair whole or not at all.
+    let blocks = &answers["blocks"];
+    assert_eq!(
+        blocks["format"], "rine-teb-peb-v1",
+        "the answer reports the fake TEB/PEB format version, stderr:\n{stderr}"
+    );
+    let pair = (blocks["teb"].as_u64(), blocks["peb"].as_u64());
+    if fixture_arch() == "x64" {
+        assert!(
+            pair.0.is_some_and(|teb| teb != 0) && pair.1.is_some_and(|peb| peb != 0),
+            "the launcher's store has the fake-block bases it installed: {blocks}"
+        );
+    } else {
+        assert_eq!(
+            pair.0.is_some(),
+            pair.1.is_some(),
+            "the answer carries an installed fake-block pair whole: {blocks}"
+        );
+    }
+
+    // The first free lands on the answer the moment its traffic does:
+    // the fixture's second free dropped the slot at index 1, and only
+    // index 2 still answers.
+    let after = &answers["after"];
+    let after_rows = after["rows"]
+        .as_array()
+        .expect("the after-free rows are not an array");
+    assert_eq!(
+        after_rows.len(),
+        1,
+        "the answer kept exactly one slot after the fixture's first free: {after_rows:?}"
+    );
+    assert_eq!(
+        after_rows[0]["index"].as_u64(),
+        Some(2),
+        "the freed slot is gone and the kept slot remains"
+    );
+
+    // The cap: the row budget a query declares caps its answer's rows,
+    // and the answer names the cap beside the rows it kept.
+    let capped = &answers["capped"];
+    assert_eq!(capped["cap"], 1, "the capped query named its budget");
+    assert_eq!(
+        capped["rows"].as_array().expect("the capped rows").len(),
+        1,
+        "the answer caps at the declared budget"
+    );
+    assert_eq!(
+        capped["total_rows"].as_u64().expect("the total"),
+        after["total_rows"].as_u64().expect("the after-free total"),
+        "a capped answer still names every live row before the cap"
+    );
+}

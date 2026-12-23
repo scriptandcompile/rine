@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use super::common::{assert_run, fixture, run_rine, run_rine_with_env, unique_temp_dir};
+use super::common::{
+    assert_run, fixture, fixture_arch, run_rine, run_rine_with_env, unique_temp_dir,
+};
 
 #[test]
 fn process_threads() {
@@ -718,6 +720,203 @@ fn threads_and_children_answer_over_the_dev_socket() {
             "every id an ApiCall row stamped names a thread the threads answer enumerates: {threads_after:?}"
         );
     }
+}
+
+// The TLS slots and fake TEB/PEB answers over the dev socket (issue #77,
+// roadmap R8f): the run's TlsAlloc/TlsFree traffic folds into the slots
+// table without any query touching the guest's TLS array, and the fake
+// blocks the runtime's threading layer installed answer their two scalars.
+#[test]
+fn tls_slots_and_fake_blocks_answer_over_the_dev_socket() {
+    let lane = unique_temp_dir("tls-socket-lane");
+    let socket = lane.join("dev.sock");
+    let socket_path = socket.to_str().expect("a plain socket path").to_owned();
+    let reader = std::thread::spawn({
+        let socket = socket.clone();
+        move || {
+            let mut receiver =
+                rine_channel::DevReceiver::bind(&socket).expect("a bound dev socket");
+            let mut answers: Vec<rine_channel::QueryAnswer> = Vec::new();
+            let mut events: Vec<rine_channel::DevEvent> = Vec::new();
+            // The run's own TLS traffic, in arrival order: the answers must
+            // enumerate exactly the indices the alloc rows allocated and
+            // the free rows have not yet dropped.
+            let mut allocated: Vec<u32> = Vec::new();
+            let mut freed: Vec<u32> = Vec::new();
+            let mut asked_at_first_free = false;
+            let mut asked_at_second_free = false;
+            loop {
+                match receiver.recv_frame() {
+                    Ok(rine_channel::DevFrame::Event(event)) => {
+                        match &event {
+                            rine_channel::DevEvent::TlsAllocated { index } => {
+                                allocated.push(*index);
+                            }
+                            rine_channel::DevEvent::TlsFreed { index } => {
+                                let frees = freed.len();
+                                freed.push(*index);
+                                if frees == 0 && !asked_at_first_free {
+                                    asked_at_first_free = true;
+                                    receiver
+                                        .send_query(
+                                            1,
+                                            &rine_channel::StateQuery::TlsSlots { max_rows: 8 },
+                                        )
+                                        .expect("could not send the live-slots query");
+                                    receiver
+                                        .send_query(2, &rine_channel::StateQuery::TebPeb {})
+                                        .expect("could not send the fake-blocks query");
+                                } else if frees == 1 && !asked_at_second_free {
+                                    asked_at_second_free = true;
+                                    receiver
+                                        .send_query(
+                                            3,
+                                            &rine_channel::StateQuery::TlsSlots { max_rows: 8 },
+                                        )
+                                        .expect("could not send the freed-slots query");
+                                }
+                            }
+                            _ => {}
+                        }
+                        events.push(event.clone());
+                        if matches!(event, rine_channel::DevEvent::ProcessExited { .. }) {
+                            break;
+                        }
+                    }
+                    Ok(rine_channel::DevFrame::Answer(answer)) => answers.push(answer),
+                    Err(e) => panic!("the dev connection lived until the run ended: {e}"),
+                }
+            }
+            (answers, events, allocated, freed)
+        }
+    });
+    while !socket.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = run_rine_with_env(
+        &fixture("tls_query"),
+        &[] as &[&str],
+        &[
+            ("RINE_DEV_SOCKET", socket_path.as_str()),
+            (
+                "RINE_RUN_RECORD",
+                lane.join("run-record.json")
+                    .to_str()
+                    .expect("a plain record path"),
+            ),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the tls-query run over the socket keeps its exit code, stderr:\n{stderr}"
+    );
+    for line in [
+        "tls_query: first slot freed",
+        "tls_query: two slots live",
+        "tls_query: second slot freed",
+        "tls_query: done",
+    ] {
+        assert!(
+            stdout.contains(line),
+            "the tls-query run printed {line} on stdout, stdout:\n{stdout}"
+        );
+    }
+    let (answers, events, allocated, freed) = reader
+        .join()
+        .expect("the dev socket reader stayed live to the exit");
+    assert!(!events.is_empty(), "expected TLS alloc and free events");
+
+    let answer = |id: u64| {
+        answers
+            .iter()
+            .find_map(|answer| match answer {
+                rine_channel::QueryAnswer::Answer {
+                    id: answer_id,
+                    answer,
+                } if *answer_id == id => Some(answer.clone()),
+                _ => None,
+            })
+            .expect("the consumer's query reads its answer frame back")
+    };
+    let slots = |id: u64| -> rine_channel::TlsSlotsAnswer {
+        match answer(id) {
+            rine_channel::StateAnswer::TlsSlots(slots) => slots,
+            other => panic!("query {id} returned the wrong answer type: {other:?}"),
+        }
+    };
+
+    // The live-slots answer, beside the traffic: exactly the allocated
+    // indices whose frees have not landed yet, ordered by index and
+    // capped at the budget the query named beside its rows.
+    let live = slots(1);
+    assert_eq!(
+        live.format,
+        rine_channel::TlsSlotsAnswer::FORMAT,
+        "the answer reports the TLS slots format version"
+    );
+    assert_eq!(live.cap, 8, "the answer reports the row budget");
+    let expected: Vec<u32> = allocated
+        .iter()
+        .copied()
+        .filter(|index| !freed[0..1].contains(index))
+        .collect();
+    let rows: Vec<u32> = live.rows.iter().map(|row| row.index).collect();
+    assert_eq!(
+        rows,
+        expected.to_vec(),
+        "the answer lists exactly the slots the run allocated and has not \
+         freed, allocated: {allocated:?}, freed: {freed:?}"
+    );
+
+    // The fake blocks the run's threading layer installed answer as the
+    // two scalars a segment-based guest read lands on. The launcher
+    // records its x64 guest's blocks into its own store; an x86 guest's
+    // blocks live in the helper runtime's store, and no consumer route
+    // reaches that store until each runtime owns its own provider (R10).
+    // So an x86 consumer sees the launcher report no scalars for its run.
+    let blocks = match answer(2) {
+        rine_channel::StateAnswer::TebPeb(blocks) => blocks,
+        other => panic!("query 2 returned the wrong answer type: {other:?}"),
+    };
+    assert_eq!(
+        blocks.format,
+        rine_channel::TebPebAnswer::FORMAT,
+        "the answer reports the fake TEB/PEB format version"
+    );
+    if fixture_arch() == "x64" {
+        let (teb, peb) = (blocks.teb, blocks.peb);
+        assert!(
+            teb.is_some_and(|teb| teb != 0) && peb.is_some_and(|peb| peb != 0),
+            "the launcher's store has the fake-block bases it installed: {blocks:?}"
+        );
+    } else {
+        assert_eq!(
+            blocks.teb.is_some(),
+            blocks.peb.is_some(),
+            "the fake-block answer carries the installed pair whole: {blocks:?}"
+        );
+    }
+
+    // The freed-slots answer: the second free dropped its slot while the
+    // third still answers.
+    let after_free = slots(3);
+    let expected: Vec<u32> = allocated
+        .iter()
+        .copied()
+        .filter(|index| !freed[0..2].contains(index))
+        .collect();
+    let rows: Vec<u32> = after_free.rows.iter().map(|row| row.index).collect();
+    assert_eq!(
+        rows, expected,
+        "the answer reflects each free as soon as its row arrives: {after_free:?}"
+    );
+    assert!(
+        rows.len() < allocated.len(),
+        "the answer has fewer rows than allocations: {allocated:?} -> {freed:?}"
+    );
 }
 
 #[test]

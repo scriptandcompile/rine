@@ -146,6 +146,12 @@ unsafe fn init_teb_x64() -> Result<(), ThreadingError> {
         });
     }
 
+    // Issue #77 (roadmap R8f): the fake TEB/PEB query answers the scalars of
+    // the blocks this install site just installed — the bases the guest's
+    // segment-based reads land on.
+    #[cfg(feature = "dev")]
+    crate::state::track_fake_blocks(teb as u64, peb as u64);
+
     debug!(
         teb = format_args!("{teb:#p}"),
         peb = format_args!("{peb:#p}"),
@@ -215,6 +221,11 @@ unsafe fn init_teb_x86() -> Result<(), ThreadingError> {
         unsafe {
             core::arch::asm!("mov fs, ax", in("ax") selector, options(nostack, preserves_flags));
         }
+
+        // Issue #77 (roadmap R8f): the fake TEB/PEB query answers the scalars
+        // of the blocks this install site just installed.
+        #[cfg(feature = "dev")]
+        crate::state::track_fake_blocks(teb as u64, peb as u64);
 
         debug!(
             teb = format_args!("{teb:#p}"),

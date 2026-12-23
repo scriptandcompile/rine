@@ -758,6 +758,12 @@ unsafe fn init_teb_for_pe32() -> Result<(), ()> {
             core::arch::asm!("mov fs, ax", in("ax") selector, options(nostack, preserves_flags));
         }
 
+        // Issue #77 (roadmap R8f): the fake TEB/PEB query answers the scalars
+        // of the blocks this install site just installed — the bases the
+        // guest's segment-based reads land on. The helper process records
+        // them beside its own provider store, where its bridge answers.
+        rine_dev_bridge::track_fake_blocks(teb as u64, peb as u64);
+
         return Ok(());
     }
 

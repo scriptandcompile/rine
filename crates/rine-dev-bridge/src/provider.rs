@@ -19,7 +19,7 @@ use std::sync::{LazyLock, Mutex};
 
 use rine_channel::{
     ChildRow, ChildrenAnswer, DevEvent, HandleRow, HandleTableAnswer, RegionMapAnswer, RegionRow,
-    ThreadRow, ThreadsAnswer,
+    TebPebAnswer, ThreadRow, ThreadsAnswer, TlsRow, TlsSlotsAnswer,
 };
 
 use crate::{DevBridgeObserver, DevEventSink};
@@ -108,6 +108,8 @@ pub fn fold_relayed_event(event: &DevEvent) {
             exit_code,
         } => note_thread_exit(*thread_id, *exit_code, false),
         DevEvent::ChildExited { pid, exit_code } => note_child_exit(*pid, *exit_code, false),
+        DevEvent::TlsAllocated { index } => track_tls(*index, false),
+        DevEvent::TlsFreed { index } => free_tls(*index, false),
         _ => {}
     }
 }
@@ -291,6 +293,84 @@ pub fn children_answer(max_rows: usize) -> ChildrenAnswer {
     ChildrenAnswer::capped(rows, max_rows)
 }
 
+/// The TLS table, holding the indices the run's TLS alloc/free traffic
+/// allocated and has not freed (issue #77, roadmap R8f). The table is keyed
+/// by (host-local, index): the launcher and the x86 helper each own a slot
+/// table whose low indices are the same small numbers, and a free in one
+/// lane must never drop the other lane's slot it lands on.
+static TLS_TABLE: LazyLock<Mutex<std::collections::HashSet<(bool, u32)>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// Fold one `TlsAlloc` into its lane's half of the table: the index is the
+/// number `TlsAlloc` returned, and the traffic it lands on allocates no
+/// other state. The traffic's own `on_tls_allocated` seam names the lane
+/// that made the call, so the row needs no detail beside the index.
+fn track_tls(index: u32, host_local: bool) {
+    TLS_TABLE.lock().unwrap().insert((host_local, index));
+}
+
+/// Drop one slot from its lane's half of the table as its free arrives. A
+/// free traffic names for a slot the lane never allocated drops nothing.
+fn free_tls(index: u32, host_local: bool) {
+    TLS_TABLE.lock().unwrap().remove(&(host_local, index));
+}
+
+/// Answer the TLS slots query: every live slot index the run allocated and
+/// has not freed, ordered by index and capped at the query's declared row
+/// budget, with the cap named beside them (issue #77, roadmap R8f). A slot
+/// live in both lanes answers once — the row names no lane.
+pub fn tls_slots_answer(max_rows: usize) -> TlsSlotsAnswer {
+    let mut rows: Vec<TlsRow> = TLS_TABLE
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|&(_, index)| TlsRow { index })
+        .collect();
+    rows.sort_unstable_by_key(|row| row.index);
+    rows.dedup_by_key(|row| row.index);
+    TlsSlotsAnswer::capped(rows, max_rows)
+}
+
+/// The run's fake thread block and the block it points at, as the
+/// threading layer's install sites left them (issue #77, roadmap R8f): the
+/// bases a guest's segment-based reads land on. The blocks are plain
+/// allocations that never fire the dev hook's alloc/free seams — the
+/// threading layer allocates them for its own bookkeeping, so no region row
+/// answers them and no traffic folds them. The install site records the
+/// pair into the store its runtime owns: the launcher records its run's
+/// blocks in its own store, and the x86 helper records its guest's blocks
+/// in the helper's store, where that runtime's bridge answers them.
+static FAKE_BLOCKS: LazyLock<Mutex<Option<FakeBlocks>>> = LazyLock::new(|| Mutex::new(None));
+
+/// The scalars of the fake thread block and of the block it points at.
+#[derive(Debug, Clone, Copy)]
+struct FakeBlocks {
+    teb: u64,
+    peb: u64,
+}
+
+/// Record the fake blocks the threading layer just installed, beside each
+/// other, at the install site that wrote the block's self-pointer and its
+/// block pointer (issue #77, roadmap R8f). A runtime installs one pair per
+/// run; the record keeps the pair a consumer can read whole.
+pub fn track_fake_blocks(teb: u64, peb: u64) {
+    *FAKE_BLOCKS.lock().unwrap() = Some(FakeBlocks { teb, peb });
+}
+
+/// Answer the fake TEB/PEB query: the two block scalars this runtime
+/// installed, or nothing when the threading layer never installed its
+/// blocks (issue #77, roadmap R8f). Guest memory bytes never ride the
+/// answer — the answer names the two bases, and a consumer who wants the
+/// block's shape already knows how to read one.
+pub fn teb_peb_answer() -> TebPebAnswer {
+    let blocks = *FAKE_BLOCKS.lock().unwrap();
+    TebPebAnswer {
+        format: TebPebAnswer::FORMAT.to_owned(),
+        teb: blocks.map(|blocks| blocks.teb),
+        peb: blocks.map(|blocks| blocks.peb),
+    }
+}
+
 #[derive(Debug, serde::Serialize)]
 struct SnapshotRegion {
     address: u64,
@@ -436,6 +516,14 @@ impl DevBridgeObserver for SnapshotObserver {
 
     fn on_child_exited(&self, _sink: &dyn DevEventSink, pid: u32, exit_code: u32) {
         note_child_exit(pid, exit_code, true);
+    }
+
+    fn on_tls_allocated(&self, _sink: &dyn DevEventSink, index: u32) {
+        track_tls(index, true);
+    }
+
+    fn on_tls_freed(&self, _sink: &dyn DevEventSink, index: u32) {
+        free_tls(index, true);
     }
 
     fn on_memory_allocated(&self, _sink: &dyn DevEventSink, address: u64, size: u64, source: &str) {
@@ -675,6 +763,133 @@ mod tests {
             rows.iter().any(|row| row.exit_code == Some(42))
                 && rows.iter().any(|row| row.exit_code.is_none()),
             "the relayed exit stamps the relayed lane beside the host's own child"
+        );
+    }
+
+    #[test]
+    fn the_tls_slots_fold_keeps_an_allocated_slot_and_drops_a_freed_one() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_tls_allocated(&sink, 0x4100_0001);
+        let live = tls_slots_answer(usize::MAX);
+        assert!(
+            live.rows.iter().any(|row| row.index == 0x4100_0001),
+            "the allocated slot shows up as a live row with its index"
+        );
+
+        SnapshotObserver.on_tls_freed(&sink, 0x4100_0001);
+        let live = tls_slots_answer(usize::MAX);
+        assert!(
+            !live.rows.iter().any(|row| row.index == 0x4100_0001),
+            "the free drops the slot from the answer"
+        );
+    }
+
+    #[test]
+    fn a_relayed_tls_free_drops_only_the_relayed_lane_of_a_shared_index() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_tls_allocated(&sink, 0x4100_0002);
+        fold_relayed_event(&DevEvent::TlsAllocated { index: 0x4100_0002 });
+        fold_relayed_event(&DevEvent::TlsFreed { index: 0x4100_0002 });
+
+        let live = tls_slots_answer(usize::MAX);
+        let rows: Vec<&TlsRow> = live
+            .rows
+            .iter()
+            .filter(|row| row.index == 0x4100_0002)
+            .collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the host slot survives the relayed free and is listed once"
+        );
+    }
+
+    #[test]
+    fn relayed_tls_rows_answer_the_query_beside_the_host_rows() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        fold_relayed_event(&DevEvent::TlsAllocated { index: 0x4100_0003 });
+        let live = tls_slots_answer(usize::MAX);
+        assert!(
+            live.rows.iter().any(|row| row.index == 0x4100_0003),
+            "the relayed slot shows up as a live row too"
+        );
+
+        fold_relayed_event(&DevEvent::TlsFreed { index: 0x4100_0003 });
+        let live = tls_slots_answer(usize::MAX);
+        assert!(
+            !live.rows.iter().any(|row| row.index == 0x4100_0003),
+            "the relayed free drops the relayed slot"
+        );
+    }
+
+    #[test]
+    fn a_tls_free_for_an_unallocated_index_drops_nothing() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_tls_freed(&sink, 0x4100_0009);
+        let live = tls_slots_answer(usize::MAX);
+        assert!(
+            !live.rows.iter().any(|row| row.index == 0x4100_0009),
+            "a free of a slot nobody allocated changes nothing"
+        );
+    }
+
+    #[test]
+    fn the_tls_answer_orders_its_rows_by_index() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_tls_allocated(&sink, 0x4100_0005);
+        SnapshotObserver.on_tls_allocated(&sink, 0x4100_0004);
+        let live = tls_slots_answer(usize::MAX);
+        let ours: Vec<u32> = live
+            .rows
+            .iter()
+            .filter(|row| row.index == 0x4100_0004 || row.index == 0x4100_0005)
+            .map(|row| row.index)
+            .collect();
+        assert_eq!(
+            ours,
+            vec![0x4100_0004, 0x4100_0005],
+            "the rows sort by index whatever order the traffic arrived in"
+        );
+
+        SnapshotObserver.on_tls_freed(&sink, 0x4100_0004);
+        SnapshotObserver.on_tls_freed(&sink, 0x4100_0005);
+    }
+
+    #[test]
+    fn the_tls_answer_caps_at_the_query_budget_and_names_the_cap() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        SnapshotObserver.on_tls_allocated(&sink, 0x4100_0006);
+        let zero_budget = tls_slots_answer(0);
+        assert!(
+            zero_budget.rows.is_empty() && zero_budget.total_rows >= 1,
+            "a zero budget returns no rows but still counts the total: {zero_budget:?}"
+        );
+
+        SnapshotObserver.on_tls_freed(&sink, 0x4100_0006);
+    }
+
+    #[test]
+    fn the_fake_teb_peb_store_answers_the_pair_the_install_sites_record() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        // The launcher's threading layer records its install beside its own
+        // store; the answer names the thread block and the block its
+        // self-pointer points at.
+        track_fake_blocks(0x5000_0000, 0x5000_1000);
+        let answer = teb_peb_answer();
+        assert_eq!(
+            answer.teb,
+            Some(0x5000_0000),
+            "the answer carries the fake thread block the runtime installed"
+        );
+        assert_eq!(
+            answer.peb,
+            Some(0x5000_1000),
+            "the answer carries the block the thread block points at"
         );
     }
 }

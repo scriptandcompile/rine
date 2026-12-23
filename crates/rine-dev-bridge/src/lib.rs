@@ -9,7 +9,8 @@ mod provider;
 
 pub use provider::{
     SnapshotObserver, children_answer, emit_snapshot_at_exit, fold_relayed_event,
-    handle_table_answer, region_map_answer, threads_answer, track_alloc,
+    handle_table_answer, region_map_answer, teb_peb_answer, threads_answer, tls_slots_answer,
+    track_alloc, track_fake_blocks,
 };
 
 use std::io;
@@ -83,6 +84,16 @@ pub trait DevBridgeObserver: Send + Sync + 'static {
     /// host pid beside its exit code.
     fn on_child_exited(&self, _sink: &dyn DevEventSink, _pid: u32, _exit_code: u32) {}
 
+    /// The run allocated a TLS slot (issue #77, roadmap R8f): the index
+    /// `TlsAlloc` returned, live until its `TlsFree` lands and the state
+    /// provider enumerates it while the run's traffic keeps it.
+    fn on_tls_allocated(&self, _sink: &dyn DevEventSink, _index: u32) {}
+
+    /// The run freed a TLS slot (issue #77, roadmap R8f): the provider
+    /// drops the index the moment its free arrives, and traffic naming a
+    /// slot the run never allocated drops nothing.
+    fn on_tls_freed(&self, _sink: &dyn DevEventSink, _index: u32) {}
+
     fn on_memory_allocated(
         &self,
         _sink: &dyn DevEventSink,
@@ -138,6 +149,8 @@ fn answer_state_query(query: StateQuery) -> Result<StateAnswer, String> {
         }
         StateQuery::Threads { max_rows } => Ok(StateAnswer::Threads(threads_answer(max_rows))),
         StateQuery::Children { max_rows } => Ok(StateAnswer::Children(children_answer(max_rows))),
+        StateQuery::TlsSlots { max_rows } => Ok(StateAnswer::TlsSlots(tls_slots_answer(max_rows))),
+        StateQuery::TebPeb {} => Ok(StateAnswer::TebPeb(teb_peb_answer())),
     }
 }
 
@@ -344,10 +357,12 @@ impl DevHook for ChannelDevHook {
     }
 
     fn on_tls_allocated(&self, index: u32) {
+        self.observer.on_tls_allocated(&self.bridge, index);
         self.bridge.send_event(DevEvent::TlsAllocated { index });
     }
 
     fn on_tls_freed(&self, index: u32) {
+        self.observer.on_tls_freed(&self.bridge, index);
         self.bridge.send_event(DevEvent::TlsFreed { index });
     }
 

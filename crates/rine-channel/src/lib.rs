@@ -217,6 +217,16 @@ pub enum StateQuery {
     /// answers with a [`ChildrenAnswer`], and `max_rows` declares that
     /// answer's row budget (issue #75, roadmap R8d).
     Children { max_rows: usize },
+    /// Ask for the run's live TLS slots: the provider answers with a
+    /// [`TlsSlotsAnswer`] enumerating the indices the run's traffic
+    /// allocated and has not freed, and `max_rows` declares that answer's
+    /// row budget (issue #77, roadmap R8f).
+    TlsSlots { max_rows: usize },
+    /// Ask for the run's fake TEB/PEB blocks: the provider answers with a
+    /// [`TebPebAnswer`] naming the thread block and the block it points at,
+    /// as the runtime's threading layer installed them (issue #77, roadmap
+    /// R8f). The answer is two scalars, so the query names no row budget.
+    TebPeb {},
 }
 
 /// One live region of the guest's address space, as the run's alloc/free
@@ -430,6 +440,71 @@ impl ChildrenAnswer {
     }
 }
 
+/// One TLS slot live in the run, as the run's TLS alloc/free traffic
+/// recorded it: the index `TlsAlloc` returned and `TlsFree` has not
+/// released yet (issue #77, roadmap R8f).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsRow {
+    pub index: u32,
+}
+
+/// The TLS slots query's answer: live rows ordered by index, capped at the
+/// query's declared row budget (issue #77, roadmap R8f).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsSlotsAnswer {
+    /// The format version the TLS slots query names for its answer.
+    pub format: String,
+    /// The row budget the query declared, named by the answer beside it.
+    pub cap: usize,
+    /// The rows that fit into the answer.
+    pub rows: Vec<TlsRow>,
+    /// How many live slots the provider held before the cap: a consumer
+    /// reads a truncated answer when this exceeds `rows.len()`.
+    pub total_rows: usize,
+}
+
+impl TlsSlotsAnswer {
+    /// The version of the TLS slots answer's format.
+    pub const FORMAT: &'static str = "rine-tls-slots-v1";
+
+    /// Build the answer from the provider's live TLS slots: ordered by
+    /// index and capped at the query's `max_rows` budget.
+    pub fn capped(rows: Vec<TlsRow>, max_rows: usize) -> Self {
+        let mut rows = rows;
+        rows.sort_by_key(|row| row.index);
+        let (rows, total_rows) = cap_rows(rows, max_rows);
+        Self {
+            format: Self::FORMAT.to_owned(),
+            cap: max_rows,
+            rows,
+            total_rows,
+        }
+    }
+}
+
+/// The fake TEB/PEB query's answer (issue #77, roadmap R8f): the scalars of
+/// the run's fake thread block and of the block it points at, as the
+/// runtime's threading layer installed them — the bases a guest's
+/// segment-based reads land on. A scalar answers once the threading layer
+/// installed its block; before that install the answer names nothing.
+/// Guest memory bytes never ride the answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TebPebAnswer {
+    /// The format version the fake TEB/PEB query names for its answer.
+    pub format: String,
+    /// The base of the run's fake thread block, or `None` before the
+    /// threading layer installed it.
+    pub teb: Option<u64>,
+    /// The base of the fake process block the thread block points at, or
+    /// `None` before the threading layer installed it.
+    pub peb: Option<u64>,
+}
+
+impl TebPebAnswer {
+    /// The version of the fake TEB/PEB answer's format.
+    pub const FORMAT: &'static str = "rine-teb-peb-v1";
+}
+
 // ── State query frames (issue #73, roadmap R8b) ─────────────────────────
 // The same queries ride the connection the events already stream on,
 // spelled as frames beside them: the consumer writes a query frame,
@@ -453,6 +528,8 @@ pub enum StateAnswer {
     HandleTable(HandleTableAnswer),
     Threads(ThreadsAnswer),
     Children(ChildrenAnswer),
+    TlsSlots(TlsSlotsAnswer),
+    TebPeb(TebPebAnswer),
 }
 
 /// One answer frame on the dev connection: either the typed answer, or a
@@ -690,6 +767,151 @@ mod tests {
         assert_eq!(json["type"], "ChildExited");
         assert_eq!(json["pid"], 4242);
         assert_eq!(json["exit_code"], 42);
+    }
+
+    #[test]
+    fn tls_slots_answer_caps_at_the_query_budget_and_names_the_cap() {
+        let answer = TlsSlotsAnswer::capped(
+            vec![
+                TlsRow { index: 5 },
+                TlsRow { index: 0 },
+                TlsRow { index: 3 },
+            ],
+            2,
+        );
+        assert_eq!(answer.cap, 2, "the answer reports the budget");
+        assert_eq!(answer.total_rows, 3, "the store held three live slots");
+        let indices: Vec<u32> = answer.rows.iter().map(|row| row.index).collect();
+        assert_eq!(
+            indices,
+            [0, 3],
+            "the rows sort by index, and the cap drops what does not fit"
+        );
+    }
+
+    #[test]
+    fn a_tls_slots_answer_carries_its_format_version() {
+        let answer = TlsSlotsAnswer::capped(vec![TlsRow { index: 7 }], 8);
+        let json = serde_json::to_value(&answer).expect("the answer converts to JSON");
+        assert_eq!(
+            json["format"], "rine-tls-slots-v1",
+            "the answer carries its format version"
+        );
+        assert_eq!(json["cap"], 8);
+        assert_eq!(json["total_rows"], 1);
+        let mut keys: Vec<&str> = json["rows"][0]
+            .as_object()
+            .expect("a row object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["index"],
+            "the row object carries only its live slot index"
+        );
+    }
+
+    #[test]
+    fn tls_slots_query_round_trips_beside_the_dev_events() {
+        let query = StateQuery::TlsSlots { max_rows: 4 };
+        let json = serde_json::to_string(&query).expect("the query converts to JSON");
+        assert_eq!(
+            serde_json::from_str::<StateQuery>(&json).expect("the query reads back from JSON"),
+            query
+        );
+    }
+
+    #[test]
+    fn a_tls_slots_answer_frame_carries_the_typed_answer() {
+        let answer = QueryAnswer::Answer {
+            id: 14,
+            answer: StateAnswer::TlsSlots(TlsSlotsAnswer::capped(vec![TlsRow { index: 2 }], 8)),
+        };
+        let json = serde_json::to_value(&answer).expect("the answer frame converts to JSON");
+        assert_eq!(json["type"], "query_answer");
+        assert_eq!(json["id"], 14);
+        assert_eq!(
+            json["answer"]["tls_slots"]["format"], "rine-tls-slots-v1",
+            "the socket answer uses the same type as the embedding lane's method"
+        );
+        assert!(json["answer"]["tls_slots"]["rows"].is_array());
+    }
+
+    #[test]
+    fn the_fake_teb_peb_query_round_trips_and_names_two_scalars() {
+        let query = StateQuery::TebPeb {};
+        let json = serde_json::to_string(&query).expect("the query converts to JSON");
+        assert_eq!(
+            serde_json::from_str::<StateQuery>(&json).expect("the query reads back from JSON"),
+            query
+        );
+
+        let answer = TebPebAnswer {
+            format: TebPebAnswer::FORMAT.to_owned(),
+            teb: Some(0x7_0000_1000),
+            peb: Some(0x7_0000_2000),
+        };
+        let json = serde_json::to_value(&answer).expect("the answer converts to JSON");
+        assert_eq!(
+            json["format"], "rine-teb-peb-v1",
+            "the answer carries its format version"
+        );
+        assert_eq!(
+            json["teb"], 0x7_0000_1000i64,
+            "the answer carries the thread block base"
+        );
+        assert_eq!(
+            json["peb"], 0x7_0000_2000i64,
+            "the answer carries the process block base"
+        );
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .expect("the answer object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["format", "peb", "teb"],
+            "the answer carries only the two block scalars and its format"
+        );
+    }
+
+    #[test]
+    fn an_uninstalled_fake_teb_answers_no_scalars() {
+        let answer = TebPebAnswer {
+            format: TebPebAnswer::FORMAT.to_owned(),
+            teb: None,
+            peb: None,
+        };
+        let json = serde_json::to_value(&answer).expect("the answer converts to JSON");
+        assert!(
+            json["teb"].is_null(),
+            "the uninstalled answer has no scalars"
+        );
+        assert!(json["peb"].is_null());
+    }
+
+    #[test]
+    fn a_teb_peb_answer_frame_carries_the_typed_answer() {
+        let answer = QueryAnswer::Answer {
+            id: 15,
+            answer: StateAnswer::TebPeb(TebPebAnswer {
+                format: TebPebAnswer::FORMAT.to_owned(),
+                teb: Some(0x7_0000_1000),
+                peb: Some(0x7_0000_2000),
+            }),
+        };
+        let json = serde_json::to_value(&answer).expect("the answer frame converts to JSON");
+        assert_eq!(json["type"], "query_answer");
+        assert_eq!(json["id"], 15);
+        assert_eq!(
+            json["answer"]["teb_peb"]["format"], "rine-teb-peb-v1",
+            "the socket answer uses the same type as the embedding lane's method"
+        );
     }
 
     #[test]

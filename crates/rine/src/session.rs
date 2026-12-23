@@ -251,9 +251,12 @@ impl GuestSession {
                 )
             }
             rine_channel::StateQuery::Threads { .. }
-            | rine_channel::StateQuery::Children { .. } => {
+            | rine_channel::StateQuery::Children { .. }
+            | rine_channel::StateQuery::TlsSlots { .. }
+            | rine_channel::StateQuery::TebPeb { .. } => {
                 panic!(
-                    "the region-map method answers no thread or child query: ask query_threads or query_children"
+                    "the region-map method does not answer thread, child, TLS-slot or fake-block \
+                     queries: call query_threads, query_children, query_tls_slots or query_teb_peb"
                 )
             }
         }
@@ -283,9 +286,12 @@ impl GuestSession {
                 crate::state::handle_table_answer(max_rows)
             }
             rine_channel::StateQuery::Threads { .. }
-            | rine_channel::StateQuery::Children { .. } => {
+            | rine_channel::StateQuery::Children { .. }
+            | rine_channel::StateQuery::TlsSlots { .. }
+            | rine_channel::StateQuery::TebPeb { .. } => {
                 panic!(
-                    "the handle-table method answers no thread or child query: ask query_threads or query_children"
+                    "the handle-table method does not answer thread, child, TLS-slot or fake-block \
+                     queries: call query_threads, query_children, query_tls_slots or query_teb_peb"
                 )
             }
         }
@@ -337,6 +343,49 @@ impl GuestSession {
             _ => panic!(
                 "the children method answers no region-map, handle-table or thread query: \
                  ask query_region_map, query_handle_table or query_threads"
+            ),
+        }
+    }
+
+    /// Answer the TLS slots query (issue #77, roadmap R8f) from the
+    /// session's state provider: every live TLS slot index the run's
+    /// `TlsAlloc` traffic allocated and its `TlsFree` traffic has not
+    /// released. The request names its own row budget; rows order by index
+    /// and cap at that budget. The answer names its format version and the
+    /// cap it obeyed. Call it from a driver thread while the run is in
+    /// flight: the provider store folds the run's TLS traffic as it
+    /// happens, and stays process-wide until roadmap R10 moves it inside
+    /// the session. Requires the `dev` feature.
+    #[cfg(feature = "dev")]
+    pub fn query_tls_slots(&self, query: rine_channel::StateQuery) -> rine_channel::TlsSlotsAnswer {
+        match query {
+            rine_channel::StateQuery::TlsSlots { max_rows } => {
+                crate::state::tls_slots_answer(max_rows)
+            }
+            _ => panic!(
+                "the TLS-slots method answers no region-map, handle-table, thread or child \
+                 query: ask query_region_map, query_handle_table, query_threads or query_children"
+            ),
+        }
+    }
+
+    /// Answer the fake TEB/PEB query (issue #77, roadmap R8f) from the
+    /// session's state provider: the scalars of the run's fake thread
+    /// block and of the block its self-pointer points at, as the runtime's
+    /// threading layer installed them — the bases a guest's segment-based
+    /// reads land on. A scalar answers once the threading layer
+    /// installed its block; before that install the answer names
+    /// nothing. The query's own scalar answer names no row
+    /// budget, and guest memory bytes never ride the answer. Call it from
+    /// a driver thread while the run is in flight. Requires the `dev`
+    /// feature.
+    #[cfg(feature = "dev")]
+    pub fn query_teb_peb(&self, query: rine_channel::StateQuery) -> rine_channel::TebPebAnswer {
+        match query {
+            rine_channel::StateQuery::TebPeb {} => crate::state::teb_peb_answer(),
+            _ => panic!(
+                "the fake TEB/PEB method answers no row-budgeted query: \
+                 ask query_region_map, query_handle_table, query_threads, query_children or query_tls_slots"
             ),
         }
     }
