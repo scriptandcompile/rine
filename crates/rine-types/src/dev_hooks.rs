@@ -7,6 +7,9 @@
 
 use std::sync::OnceLock;
 
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
 /// Telemetry payload for opening a common-dialog API call.
 #[derive(Debug, Clone, Copy)]
 pub struct DialogOpenTelemetry<'a> {
@@ -56,6 +59,24 @@ pub struct DllRegistryMetricsTelemetry {
     pub cache_hits: usize,
 }
 
+/// The region record the kernel32 image's region table answers for the
+/// region an alloc/free traffic row names (issue #78, roadmap R8g): the
+/// protection, state (`MEM_COMMIT`/`MEM_RESERVE` bits, or the state an
+/// image region answers), type (`MEM_PRIVATE` or `MEM_IMAGE`), and the
+/// base it was allocated at, as the table answers them when the traffic
+/// runs — a later `VirtualProtect` leaves the traffic rows answering the
+/// record their alloc made. Traffic for a region the region table never
+/// heard of — a heap block, a C runtime allocation — names no record, so
+/// the seam carries `None` beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct MemoryRegionTelemetry {
+    pub protect: u32,
+    pub state: u32,
+    pub region_type: u32,
+    pub allocation_base: u64,
+}
+
 /// Trait implemented by the dev-channel bridge in `rine`.
 ///
 /// All methods take `&self` — implementations must use interior
@@ -80,10 +101,26 @@ pub trait DevHook: Send + Sync {
     fn on_tls_allocated(&self, index: u32);
     /// A TLS slot was freed.
     fn on_tls_freed(&self, index: u32);
-    /// A memory region was allocated.
-    fn on_memory_allocated(&self, address: u64, size: u64, source: &str);
-    /// A memory region was freed.
-    fn on_memory_freed(&self, address: u64, size: u64, source: &str);
+    /// A memory region was allocated. `region` names the region record the
+    /// run's `VirtualQuery` answers for the region (issue #78, roadmap
+    /// R8g); traffic for a region the region table never heard of — a heap
+    /// block, a C runtime allocation — passes `None`.
+    fn on_memory_allocated(
+        &self,
+        address: u64,
+        size: u64,
+        source: &str,
+        region: Option<MemoryRegionTelemetry>,
+    );
+    /// A memory region was freed. `region` names the record the freed
+    /// region carried before its free dropped it from the region table.
+    fn on_memory_freed(
+        &self,
+        address: u64,
+        size: u64,
+        source: &str,
+        region: Option<MemoryRegionTelemetry>,
+    );
     /// A common-dialog API call was opened/requested.
     fn on_dialog_opened(&self, opened: DialogOpenTelemetry<'_>);
     /// A common-dialog API call completed.

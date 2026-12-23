@@ -703,6 +703,11 @@ impl GuestSession {
                 address: image.base().as_usize() as u64,
                 size: image.size() as u64,
                 source: "PE Image".to_owned(),
+                // The launcher's own image row names no region record:
+                // the kernel32 image's region table answers that one, and
+                // the mapping here is the loader's, not the memory API's
+                // (issue #78, roadmap R8g).
+                region: None,
             }
         );
         #[cfg(feature = "dev")]
@@ -710,6 +715,7 @@ impl GuestSession {
             image.base().as_usize() as u64,
             image.size() as u64,
             "PE Image",
+            None,
         );
 
         // 3. Resolve imports (write function pointers into the IAT).

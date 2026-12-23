@@ -94,16 +94,32 @@ pub trait DevBridgeObserver: Send + Sync + 'static {
     /// slot the run never allocated drops nothing.
     fn on_tls_freed(&self, _sink: &dyn DevEventSink, _index: u32) {}
 
+    /// The run allocated a memory region. `region` names the region record
+    /// the run's `VirtualQuery` answers for it (issue #78, roadmap R8g);
+    /// traffic for a region the region table never heard of — a heap
+    /// block, a C runtime allocation — carries `None`.
     fn on_memory_allocated(
         &self,
         _sink: &dyn DevEventSink,
         _address: u64,
         _size: u64,
         _source: &str,
+        _region: Option<rine_types::dev_hooks::MemoryRegionTelemetry>,
     ) {
     }
 
-    fn on_memory_freed(&self, _sink: &dyn DevEventSink, _address: u64, _size: u64, _source: &str) {}
+    /// The run freed a memory region, naming the record the freed region
+    /// carried before its free dropped it from the region table (issue
+    /// #78, roadmap R8g).
+    fn on_memory_freed(
+        &self,
+        _sink: &dyn DevEventSink,
+        _address: u64,
+        _size: u64,
+        _source: &str,
+        _region: Option<rine_types::dev_hooks::MemoryRegionTelemetry>,
+    ) {
+    }
 
     fn on_process_exiting(&self, _sink: &dyn DevEventSink, _exit_code: i32) {}
 }
@@ -366,23 +382,37 @@ impl DevHook for ChannelDevHook {
         self.bridge.send_event(DevEvent::TlsFreed { index });
     }
 
-    fn on_memory_allocated(&self, address: u64, size: u64, source: &str) {
+    fn on_memory_allocated(
+        &self,
+        address: u64,
+        size: u64,
+        source: &str,
+        region: Option<rine_types::dev_hooks::MemoryRegionTelemetry>,
+    ) {
         self.observer
-            .on_memory_allocated(&self.bridge, address, size, source);
+            .on_memory_allocated(&self.bridge, address, size, source, region);
         self.bridge.send_event(DevEvent::MemoryAllocated {
             address,
             size,
             source: source.to_owned(),
+            region,
         });
     }
 
-    fn on_memory_freed(&self, address: u64, size: u64, source: &str) {
+    fn on_memory_freed(
+        &self,
+        address: u64,
+        size: u64,
+        source: &str,
+        region: Option<rine_types::dev_hooks::MemoryRegionTelemetry>,
+    ) {
         self.observer
-            .on_memory_freed(&self.bridge, address, size, source);
+            .on_memory_freed(&self.bridge, address, size, source, region);
         self.bridge.send_event(DevEvent::MemoryFreed {
             address,
             size,
             source: source.to_owned(),
+            region,
         });
     }
 

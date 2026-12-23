@@ -150,6 +150,12 @@ mod tests {
                         address: 0x1000,
                         size: 4096,
                         source: "VirtualAlloc".to_owned(),
+                        // The richer record rides the row (issue #78,
+                        // roadmap R8g).
+                        protect: Some(0x40),
+                        state: Some(0x30_00),
+                        region_type: Some(0x2_0000),
+                        allocation_base: Some(0x1000),
                     }],
                     max_rows,
                 )))

@@ -72,6 +72,22 @@ fn region_query() {
     );
 }
 
+// The record-carrying lane's fixture (issue #78, roadmap R8g): the guest
+// prints the record its own `VirtualQuery` answers for a VirtualAlloc'd
+// region, on both arches, for the embed lane's answer-row comparison.
+#[test]
+fn region_query_record() {
+    assert_run(
+        "region_query_record",
+        0,
+        "region_query_record protect: 4\n\
+         region_query_record state: 12288\n\
+         region_query_record type: 131072\n\
+         region_query_record: record live\n\
+         region_query_record: done",
+    );
+}
+
 // The handle-table query lane's fixture (issue #74, roadmap R8c): the
 // guest opens an event and a mutex handle, keeps them live across a
 // sleep, then closes the event mid-run.
@@ -216,6 +232,37 @@ fn region_map_query_answers_over_the_dev_socket() {
     assert!(
         carries("HeapAlloc", 64),
         "the answer carries the guest's heap region: {answer:?}"
+    );
+
+    // The record the alloc traffic carried (issue #78, roadmap R8g): the
+    // virtual region's row answers the same protection, state, type and
+    // allocation base the guest's own `VirtualQuery` answers — the fixture
+    // asserted the pair in `virtual_query`'s lane — and the heap region's
+    // row, made by traffic the region table never heard of, names none.
+    let virtual_row = answer
+        .rows
+        .iter()
+        .find(|row| row.source == "VirtualAlloc")
+        .expect("the guest's virtual region row");
+    assert_eq!(
+        (virtual_row.protect, virtual_row.state, virtual_row.region_type),
+        (Some(0x04), Some(0x3000), Some(0x20000)),
+        "PAGE_READWRITE, MEM_COMMIT | MEM_RESERVE and MEM_PRIVATE ride the row",
+    );
+    assert_eq!(
+        virtual_row.allocation_base,
+        Some(virtual_row.address),
+        "the row names the base the region was allocated at"
+    );
+    let heap_row = answer
+        .rows
+        .iter()
+        .find(|row| row.source == "HeapAlloc")
+        .expect("the guest's heap region row");
+    assert_eq!(
+        (heap_row.protect, heap_row.state, heap_row.region_type, heap_row.allocation_base),
+        (None, None, None, None),
+        "a heap row names no region record",
     );
 
     // The manifest fields generalize into the answer (issue #76, roadmap

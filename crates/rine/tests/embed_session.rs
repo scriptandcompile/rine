@@ -1172,7 +1172,8 @@ fn a_region_map_query_answers_the_live_region_rows_mid_run() {
     );
 
     // A row's fields are its typed state alone: no field carries guest
-    // memory bytes.
+    // memory bytes. The list grows the record fields issue #78 (roadmap
+    // R8g) added to the rows.
     let mut keys: Vec<&str> = rows[0]
         .as_object()
         .expect("a row object")
@@ -1180,7 +1181,10 @@ fn a_region_map_query_answers_the_live_region_rows_mid_run() {
         .map(String::as_str)
         .collect();
     keys.sort();
-    assert_eq!(keys, ["address", "size", "source"]);
+    assert_eq!(
+        keys,
+        ["address", "allocation_base", "protect", "region_type", "size", "source", "state"]
+    );
 
     // The cap: the row budget a query declares caps its answer's rows,
     // and the answer names the cap beside the rows it kept.
@@ -1199,6 +1203,233 @@ fn a_region_map_query_answers_the_live_region_rows_mid_run() {
     assert!(
         rows.len() >= 2,
         "the guest's regions join the store it mapped with"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Issue #78 (roadmap R8g): the region rows carry the richer record the
+// run's alloc/free traffic carried — the protection, state, type and
+// allocation base the guest's own `VirtualQuery` answers for the region.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// The child test's name for the record-carrying region-query re-exec lane.
+const REGION_RECORD_CHILD_TEST: &str = "embedded_region_record_child_run";
+
+/// The child side: one embedded session whose guest answers its own
+/// `VirtualQuery` record for a VirtualAlloc'd region and keeps the region
+/// live through a sleep, and whose driver thread answers region-map
+/// queries from the session's state provider while the run is in flight,
+/// polling until a row carries the record its traffic made. The answer
+/// lands in the lane's JSON, where the parent reads it beside the numbers
+/// the guest printed.
+#[test]
+fn embedded_region_record_child_run() {
+    // The interim global-state rule: the run stages process-wide
+    // registries and takes the process's one slot for the global dev
+    // hook, so this serializes beside every other in-process embed test.
+    let _lane = SESSION_PROCESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let Some(guest) = std::env::var_os("RINE_EMBED_REGION_RECORD_GUEST") else {
+        // The harness ran this lane helper on its own: no parent asked for
+        // a child run, so there is nothing to run.
+        return;
+    };
+    let answers_file = PathBuf::from(
+        std::env::var_os("RINE_EMBED_REGION_RECORD_ANSWERS")
+            .expect("the parent names the answers lane"),
+    );
+    let run_record = PathBuf::from(
+        std::env::var_os("RINE_EMBED_REGION_RECORD_RECORD")
+            .expect("the parent names the run record's place"),
+    );
+
+    // The dev sink arms the global dev hook, whose alloc traffic now
+    // carries the region record the kernel32 image made beside the bytes
+    // (issue #78, roadmap R8g).
+    let session = std::sync::Arc::new(
+        GuestSession::new(guest)
+            .with_config(AppConfig::default())
+            .with_run_record_destination(Destination::File(run_record))
+            .with_dev_event_sink(|_event: DevEvent| {}),
+    );
+
+    // The driver thread: poll until the VirtualAlloc row answers with the
+    // record the alloc traffic carried, then hand the answer to the lane.
+    let driver = std::thread::spawn({
+        let session = session.clone();
+        move || {
+            let started = std::time::Instant::now();
+            loop {
+                let answer = session.query_region_map(StateQuery::RegionMap {
+                    max_rows: usize::MAX,
+                });
+                let record_live = answer.rows.iter().any(|row| {
+                    row.source == "VirtualAlloc"
+                        && row.size == 4096
+                        && row.protect.is_some()
+                        && row.state.is_some()
+                        && row.region_type.is_some()
+                        && row.allocation_base.is_some()
+                });
+                if record_live || started.elapsed() > Duration::from_secs(30) {
+                    let file = std::fs::File::create(&answers_file)
+                        .expect("the answers lane is writable");
+                    serde_json::to_writer(std::io::BufWriter::new(file), &answer)
+                        .expect("the answer serializes");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    });
+    drop(driver);
+
+    let error = session.run().expect_err("the run diverges into the guest");
+    panic!("the run returned before the guest's exit ended it: {error}");
+}
+
+/// One record-carrying region-query session per re-exec: the child is this
+/// same test binary, asked for the record child by name.
+fn spawn_region_record_child(
+    guest: &Path,
+    record: &Path,
+    answers_file: &Path,
+    home: &Path,
+) -> std::process::Output {
+    let mut child = std::process::Command::new(
+        std::env::current_exe().expect("the test binary re-execs itself"),
+    );
+    child
+        .arg("--exact")
+        .arg(REGION_RECORD_CHILD_TEST)
+        .arg("--nocapture")
+        .env("HOME", home)
+        .env("RINE_PLUGIN_DIR", plugin_dir_for_arch())
+        .env("RINE_EMBED_REGION_RECORD_GUEST", guest)
+        .env("RINE_EMBED_REGION_RECORD_RECORD", record)
+        .env("RINE_EMBED_REGION_RECORD_ANSWERS", answers_file)
+        .env_remove("RINE_DEV_SOCKET")
+        .env_remove("RINE_RUN_RECORD")
+        .env_remove("RINE_STATE_DIR")
+        .env_remove("RINE_CANONICAL_OS_BUILD")
+        .env_remove("RINE_CANONICAL_LOCALE")
+        .env_remove("RINE_CANONICAL_CODE_PAGE");
+    // An x86 guest inside an embedded session routes to the helper
+    // runtime, whose records ride the relayed rows into the session's
+    // state provider.
+    if let Some(helper) = x86_helper() {
+        child.env("RINE_RINE32_HELPER", helper);
+    }
+    child
+        .output()
+        .expect("re-exec the test binary for one record-carrying region query")
+}
+
+/// The parent side: the guest prints the record its own `VirtualQuery`
+/// answers for the region, and the driver thread's region-map answer must
+/// carry the same protection, state and type — and the allocation base
+/// the row names — so the answer and the guest agree on one record on
+/// both arches (issue #78, roadmap R8g).
+#[test]
+fn a_region_map_answer_row_matches_the_guest_virtualquery_record() {
+    if fixture_arch() == "x86" && x86_helper().is_none() {
+        panic!(
+            "the x86 record-query lane needs the helper runtime; run \
+             scripts/build-integration-prereqs.sh before this suite"
+        );
+    }
+
+    let lane = unique_temp_dir("embed-region-record-lane");
+    let home = lane.join("home");
+    std::fs::create_dir_all(&home).expect("a lane home");
+    let guest = fixture_path("region_query_record");
+    let record = lane.join("region-record-run.json");
+    let answers_file = lane.join("region-record-answers.json");
+
+    let child = spawn_region_record_child(&guest, &record, &answers_file, &home);
+    let stdout = String::from_utf8_lossy(&child.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&child.stderr).into_owned();
+    assert_eq!(
+        child.status.code(),
+        Some(0),
+        "the record-query run keeps the guest's exit code, stderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("region_query_record: done"),
+        "the guest ran to its own end, stdout:\n{stdout}"
+    );
+
+    // The numbers the guest's `VirtualQuery` answered for the region.
+    let queried = |label: &str| -> u64 {
+        let needle = format!("region_query_record {label}: ");
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix(&needle))
+            .unwrap_or_else(|| panic!("the guest printed its query's {label}, stdout:\n{stdout}"))
+            .trim()
+            .parse()
+            .expect("the query's number for the record field")
+    };
+    let (protect, state, region_type) = (queried("protect"), queried("state"), queried("type"));
+
+    let answers: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&answers_file)
+            .expect("the driver thread answered the region-map query mid-run"),
+    )
+    .expect("the answers lane carries JSON");
+    assert_eq!(
+        answers["format"], "rine-region-map-v1",
+        "the answer names the region-map format version, stderr:\n{stderr}"
+    );
+
+    let rows = answers["rows"].as_array().expect("the answer's rows");
+    let row = rows
+        .iter()
+        .find(|row| row["source"] == "VirtualAlloc" && row["size"] == 4096)
+        .expect("the guest's VirtualAlloc region answers while the run is in flight");
+
+    // The row answers the record the guest's own `VirtualQuery` answered
+    // for the same region — the assertion the issue names.
+    assert_eq!(
+        row["protect"], protect,
+        "the row answers the protection VirtualQuery did, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        row["state"], state,
+        "the row answers the state VirtualQuery did, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        row["region_type"], region_type,
+        "the row answers the type VirtualQuery did, stderr:\n{stderr}"
+    );
+    // The fixture itself asserted the allocation base and the region base
+    // are one and the same; the row's own base pins the pair beside it.
+    assert_eq!(
+        row["allocation_base"], row["address"],
+        "the row names the base the region was allocated at, stderr:\n{stderr}"
+    );
+
+    // Heap traffic names no region record: the fields stay empty there.
+    let heap = rows
+        .iter()
+        .find(|row| row["source"] == "HeapAlloc")
+        .expect("the guest's heap region answers too");
+    assert_eq!(
+        (
+            &heap["protect"],
+            &heap["state"],
+            &heap["region_type"],
+            &heap["allocation_base"]
+        ),
+        (
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null
+        ),
+        "a heap row names no region record, stderr:\n{stderr}"
     );
 }
 

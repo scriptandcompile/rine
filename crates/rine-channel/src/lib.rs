@@ -89,11 +89,25 @@ pub enum DevEvent {
         address: u64,
         size: u64,
         source: String,
+        /// The region record the run's `VirtualQuery` answers for the
+        /// region this traffic names (issue #78, roadmap R8g): the
+        /// alloc/free site in the kernel32 image carries it beside the
+        /// bytes it made. Traffic for a region the region table never
+        /// heard of — a heap block, a C runtime allocation — names no
+        /// record, and an event row written before the record fields
+        /// joined keeps parsing: `#[serde(default)]` keeps the schema
+        /// room issue #72 reserved open.
+        #[serde(default)]
+        region: Option<rine_types::dev_hooks::MemoryRegionTelemetry>,
     },
     MemoryFreed {
         address: u64,
         size: u64,
         source: String,
+        /// The record the freed region carried before its free dropped it
+        /// from the region table (issue #78, roadmap R8g).
+        #[serde(default)]
+        region: Option<rine_types::dev_hooks::MemoryRegionTelemetry>,
     },
     MemorySnapshotReady {
         json_path: String,
@@ -231,12 +245,32 @@ pub enum StateQuery {
 
 /// One live region of the guest's address space, as the run's alloc/free
 /// traffic recorded it: the region's base address, its size, and the source
-/// that mapped it. The row names no guest memory bytes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// that mapped it — and, for a region the region table knows, the record
+/// that region's alloc traffic carried beside it: the protection, state and
+/// type the allocation answered, and the base it was allocated at (issue
+/// #78, roadmap R8g). A row the traffic made without a record keeps those
+/// fields empty. A later `VirtualProtect` or `MEM_DECOMMIT` moves the live
+/// region without traffic, so the fields answer the allocation, not the
+/// region today. The row names no guest memory bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegionRow {
     pub address: u64,
     pub size: u64,
     pub source: String,
+    /// The protection the allocation answered, as `VirtualQuery` spells
+    /// it: the guard bit rides it when the region carries one.
+    #[serde(default)]
+    pub protect: Option<u32>,
+    /// `MEM_COMMIT`/`MEM_RESERVE` bits, or the state an image region
+    /// answers.
+    #[serde(default)]
+    pub state: Option<u32>,
+    /// `MEM_PRIVATE` or `MEM_IMAGE`.
+    #[serde(default)]
+    pub region_type: Option<u32>,
+    /// The base the region was allocated at.
+    #[serde(default)]
+    pub allocation_base: Option<u64>,
 }
 
 /// The region-map query's answer: live rows ordered by base address, capped
@@ -557,6 +591,21 @@ mod tests {
             address,
             size,
             source: source.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    /// A row whose traffic carried the region record `VirtualQuery` answers
+    /// (issue #78, roadmap R8g).
+    fn region_row(address: u64, size: u64, source: &str) -> RegionRow {
+        RegionRow {
+            address,
+            size,
+            source: source.to_owned(),
+            protect: Some(0x40),
+            state: Some(0x30_00),
+            region_type: Some(0x2_0000),
+            allocation_base: Some(address),
         }
     }
 
@@ -1064,7 +1113,8 @@ mod tests {
         assert_eq!(json["cap"], 8);
         assert_eq!(json["total_rows"], 1);
         // One row's fields are its typed state: no field can carry guest
-        // memory bytes.
+        // memory bytes. The record fields (issue #78, roadmap R8g) spell
+        // numbers, never bytes.
         let mut keys: Vec<&str> = json["rows"][0]
             .as_object()
             .expect("a row object")
@@ -1072,7 +1122,89 @@ mod tests {
             .map(String::as_str)
             .collect();
         keys.sort();
-        assert_eq!(keys, ["address", "size", "source"]);
+        assert_eq!(
+            keys,
+            [
+                "address",
+                "allocation_base",
+                "protect",
+                "region_type",
+                "size",
+                "source",
+                "state",
+            ]
+        );
+    }
+
+    #[test]
+    fn region_rows_carry_the_region_record_the_alloc_traffic_carried() {
+        // Issue #78 (roadmap R8g): alloc/free traffic carries the region
+        // record, and the answer rows grow those fields so the answer and
+        // a guest's own `VirtualQuery` agree on one record.
+        let record = rine_types::dev_hooks::MemoryRegionTelemetry {
+            protect: 0x40,
+            state: 0x30_00,
+            region_type: 0x2_0000,
+            allocation_base: 0x40_00,
+        };
+        let event = serde_json::to_value(&DevEvent::MemoryAllocated {
+            address: 0x40_00,
+            size: 4096,
+            source: "VirtualAlloc".to_owned(),
+            region: Some(record),
+        })
+        .expect("the alloc event serializes");
+        assert_eq!(event["region"]["protect"], 0x40);
+        assert_eq!(event["region"]["state"], 0x30_00);
+        assert_eq!(event["region"]["region_type"], 0x2_0000);
+        assert_eq!(event["region"]["allocation_base"], 0x40_00);
+        let back: DevEvent =
+            serde_json::from_value(event).expect("the alloc event round-trips");
+        match back {
+            DevEvent::MemoryAllocated { region, .. } => {
+                assert_eq!(region, Some(record));
+            }
+            _ => panic!("the alloc event survives its round-trip"),
+        }
+
+        let answer = RegionMapAnswer::capped(vec![region_row(0x40_00, 4096, "VirtualAlloc")], 8);
+        let json = serde_json::to_value(&answer).expect("the answer serializes");
+        assert_eq!(json["rows"][0]["protect"], 0x40);
+        assert_eq!(json["rows"][0]["state"], 0x30_00);
+        assert_eq!(json["rows"][0]["region_type"], 0x2_0000);
+        assert_eq!(json["rows"][0]["allocation_base"], 0x40_00);
+    }
+
+    #[test]
+    fn traffic_and_rows_that_name_no_region_record_keep_parsing_as_before() {
+        // Issue #72 reserved schema room for the added fields: heap
+        // traffic and a consumer's old rows keep parsing, and the region
+        // record fields stay absent there.
+        let old_alloc: DevEvent = serde_json::from_str(
+            r#"{"type":"MemoryAllocated","address":4096,"size":64,"source":"HeapAlloc"}"#,
+        )
+        .expect("today's alloc rows still parse");
+        match old_alloc {
+            DevEvent::MemoryAllocated { region, .. } => assert!(region.is_none()),
+            _ => panic!("the alloc event parses"),
+        }
+        let old_freed: DevEvent = serde_json::from_str(
+            r#"{"type":"MemoryFreed","address":4096,"size":64,"source":"HeapFree"}"#,
+        )
+        .expect("today's free rows still parse");
+        match old_freed {
+            DevEvent::MemoryFreed { region, .. } => assert!(region.is_none()),
+            _ => panic!("the free event parses"),
+        }
+
+        let old_row: RegionRow = serde_json::from_str(
+            r#"{"address":4096,"size":64,"source":"HeapAlloc"}"#,
+        )
+        .expect("today's region rows still parse");
+        assert_eq!(old_row.protect, None);
+        assert_eq!(old_row.state, None);
+        assert_eq!(old_row.region_type, None);
+        assert_eq!(old_row.allocation_base, None);
     }
 
     #[test]

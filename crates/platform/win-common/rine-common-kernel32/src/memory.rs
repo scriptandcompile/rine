@@ -130,6 +130,18 @@ impl MemoryRegionRecord {
         }
     }
 
+    /// The region record the run's alloc/free traffic carries beside the
+    /// bytes it made (issue #78, roadmap R8g): the protection, state and
+    /// type `VirtualQuery` answers today, and the base it was allocated at.
+    fn telemetry(&self) -> rine_types::dev_hooks::MemoryRegionTelemetry {
+        rine_types::dev_hooks::MemoryRegionTelemetry {
+            protect: self.protect,
+            state: self.state,
+            region_type: self.region_type,
+            allocation_base: self.allocation_base as u64,
+        }
+    }
+
     /// The answer for a range no record covers, as Windows answers it: state
     /// `MEM_FREE`, every other field zero.
     fn free() -> Self {
@@ -289,7 +301,9 @@ pub fn heap_alloc(heap_handle: HANDLE, flags: u32, size: usize) -> *mut u8 {
             .insert(ptr as usize, (size, align));
     });
 
-    rine_types::dev_notify!(on_memory_allocated(ptr as u64, size as u64, "HeapAlloc"));
+    // A heap block is not a region the region table knows: its traffic names
+    // no region record (issue #78, roadmap R8g).
+    rine_types::dev_notify!(on_memory_allocated(ptr as u64, size as u64, "HeapAlloc", None));
 
     ptr
 }
@@ -333,7 +347,7 @@ pub unsafe fn heap_free(heap_handle: HANDLE, _flags: u32, ptr: *mut u8) -> BOOL 
             if let Ok(layout) = Layout::from_size_align(size, align) {
                 unsafe { std::alloc::dealloc(ptr, layout) };
             }
-            rine_types::dev_notify!(on_memory_freed(ptr as u64, size as u64, "HeapFree"));
+            rine_types::dev_notify!(on_memory_freed(ptr as u64, size as u64, "HeapFree", None));
             BOOL::TRUE
         }
         _ => BOOL::FALSE,
@@ -412,12 +426,15 @@ pub unsafe fn heap_realloc(
         allocs.insert(new_ptr as usize, (actual_new_size, old_align));
     });
 
-    rine_types::dev_notify!(on_memory_freed(ptr as u64, old_size as u64, "HeapReAlloc"));
-    rine_types::dev_notify!(on_memory_allocated(
-        new_ptr as u64,
-        actual_new_size as u64,
-        "HeapReAlloc"
-    ));
+    rine_types::dev_notify!(on_memory_freed(ptr as u64, old_size as u64, "HeapReAlloc", None));
+    rine_types::dev_notify!(
+        on_memory_allocated(
+            new_ptr as u64,
+            actual_new_size as u64,
+            "HeapReAlloc",
+            None,
+        )
+    );
 
     new_ptr
 }
@@ -443,7 +460,7 @@ pub fn heap_destroy(heap_handle: HANDLE) -> BOOL {
                 if let Ok(layout) = Layout::from_size_align(size, align) {
                     unsafe { std::alloc::dealloc(addr as *mut u8, layout) };
                 }
-                rine_types::dev_notify!(on_memory_freed(addr as u64, size as u64, "HeapDestroy"));
+                rine_types::dev_notify!(on_memory_freed(addr as u64, size as u64, "HeapDestroy", None));
             }
             BOOL::TRUE
         }
@@ -596,21 +613,26 @@ pub unsafe fn virtual_alloc(
 
     let ptr = result as *mut u8;
 
-    // Track the region so VirtualFree can unmap it and VirtualQuery can answer it.
-    VIRTUAL_REGIONS.lock().unwrap().insert(
+    // Track the region so VirtualFree can unmap it and VirtualQuery can
+    // answer it, and hand the very record along with the alloc traffic
+    // (issue #78, roadmap R8g): the run's region rows answer the same
+    // record `VirtualQuery` does.
+    let record = MemoryRegionRecord::allocated(
         ptr as usize,
-        MemoryRegionRecord::allocated(
-            ptr as usize,
-            alloc_size,
-            protect,
-            alloc_type & (MEM_COMMIT | MEM_RESERVE),
-        ),
+        alloc_size,
+        protect,
+        alloc_type & (MEM_COMMIT | MEM_RESERVE),
     );
+    VIRTUAL_REGIONS
+        .lock()
+        .unwrap()
+        .insert(ptr as usize, record.clone());
 
     rine_types::dev_notify!(on_memory_allocated(
         ptr as u64,
         alloc_size as u64,
-        "VirtualAlloc"
+        "VirtualAlloc",
+        Some(record.telemetry()),
     ));
 
     ptr
@@ -658,30 +680,44 @@ pub unsafe fn virtual_free(address: *mut u8, _size: usize, free_type: u32) -> BO
     // MEM_RELEASE: release the entire region (size must be 0 on Windows,
     // but we're lenient).
     if free_type & MEM_RELEASE != 0 {
-        // Only a record the memory APIs made leaves the table here: an image
-        // region the loader mapped leaves it through `FreeLibrary`.
-        let region_size = {
+        // Take the record with the free: its fields ride the traffic
+        // below (issue #78, roadmap R8g). Only a record the memory APIs
+        // made leaves the table here: an image region the loader mapped
+        // leaves it through `FreeLibrary`, so an image record put back is
+        // the free's answer.
+        let record = {
             let mut table = VIRTUAL_REGIONS.lock().unwrap();
-            let Some(record) = table.get(&(address as usize)) else {
-                return BOOL::FALSE;
-            };
-            if record.region_type != MEM_PRIVATE {
-                return BOOL::FALSE;
+            match table.remove(&(address as usize)) {
+                Some(record) if record.region_type == MEM_PRIVATE => record,
+                Some(record) => {
+                    table.insert(address as usize, record);
+                    return BOOL::FALSE;
+                }
+                None => return BOOL::FALSE,
             }
-            let size = record.size;
-            table.remove(&(address as usize));
-            size
         };
+        let region_size = record.size;
 
         let result = unsafe { libc::munmap(address.cast(), region_size) };
-        if result == 0 {
-            rine_types::dev_notify!(on_memory_freed(
-                address as u64,
-                region_size as u64,
-                "VirtualFree"
-            ));
+        if result != 0 {
+            // The mapping outlived the failed unmap: put the record back
+            // so `VirtualQuery` and the free's own retry answer the region
+            // until a later free takes the record with the traffic.
+            VIRTUAL_REGIONS
+                .lock()
+                .unwrap()
+                .insert(address as usize, record);
+            return BOOL::FALSE;
         }
-        return if result == 0 { BOOL::TRUE } else { BOOL::FALSE };
+        // The free's traffic carries the record only once the unmap
+        // landed: a failed one above left the region table knowing it.
+        rine_types::dev_notify!(on_memory_freed(
+            address as u64,
+            region_size as u64,
+            "VirtualFree",
+            Some(record.telemetry()),
+        ));
+        return BOOL::TRUE;
     }
 
     // MEM_DECOMMIT: just madvise DONTNEED (keeps reservation).

@@ -14,6 +14,7 @@ pub(crate) fn notify_bitmap_alloc(handle: usize, bitmap: &Bitmap) {
         bitmap.pixels.as_ptr() as u64,
         bitmap_bytes(bitmap),
         "GDI Bitmap",
+        None,
     ));
 }
 
@@ -22,5 +23,6 @@ pub(crate) fn notify_bitmap_free(bitmap: &Bitmap) {
         bitmap.pixels.as_ptr() as u64,
         bitmap_bytes(bitmap),
         "GDI Bitmap",
+        None,
     ));
 }

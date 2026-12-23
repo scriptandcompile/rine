@@ -25,12 +25,20 @@ use rine_channel::{
 use crate::{DevBridgeObserver, DevEventSink};
 
 /// One live region of the run's address space, as the run's dev
-/// alloc/free traffic recorded it.
+/// alloc/free traffic recorded it. The record fields (issue #78, roadmap
+/// R8g) carry the region `VirtualQuery` answers beside the bytes: the
+/// protection, state and type it answers and the base it was allocated
+/// at. Traffic for a region the region table never heard of — a heap
+/// block, a C runtime allocation — names no record, so they stay empty.
 #[derive(Debug, Clone)]
 struct TrackedMemoryRegion {
     address: u64,
     size: u64,
     source: String,
+    protect: Option<u32>,
+    state: Option<u32>,
+    region_type: Option<u32>,
+    allocation_base: Option<u64>,
     /// Whether the region's bytes live in this process: rows relayed from
     /// the x86 helper runtime describe the helper's address space, so
     /// their bytes never join the exit-time snapshot.
@@ -44,8 +52,16 @@ struct TrackedMemoryRegion {
 static MEMORY_REGIONS: LazyLock<Mutex<HashMap<(bool, u64), TrackedMemoryRegion>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Fold one alloc into the region table, in the lane its bytes belong to.
-fn track(address: u64, size: u64, source: &str, host_local: bool) {
+/// Fold one alloc into the region table, in the lane its bytes belong to,
+/// beside the region record `VirtualQuery` answers for it (issue #78,
+/// roadmap R8g).
+fn track(
+    address: u64,
+    size: u64,
+    source: &str,
+    host_local: bool,
+    region: Option<rine_types::dev_hooks::MemoryRegionTelemetry>,
+) {
     if address == 0 || size == 0 {
         return;
     }
@@ -55,6 +71,10 @@ fn track(address: u64, size: u64, source: &str, host_local: bool) {
             address,
             size,
             source: source.to_owned(),
+            protect: region.map(|region| region.protect),
+            state: region.map(|region| region.state),
+            region_type: region.map(|region| region.region_type),
+            allocation_base: region.map(|region| region.allocation_base),
             host_local,
         },
     );
@@ -69,9 +89,17 @@ fn free(address: u64, host_local: bool) {
 }
 
 /// The global dev hook's `on_memory_allocated` seam: this process made
-/// the bytes, so the exit-time snapshot may carry them.
-pub fn track_alloc(address: u64, size: u64, source: &str) {
-    track(address, size, source, true);
+/// the bytes, so the exit-time snapshot may carry them. `region` names
+/// the record the run's `VirtualQuery` answers for the region (issue #78,
+/// roadmap R8g); traffic naming no region the region table knows — a heap
+/// block, a C runtime allocation — passes `None`.
+pub fn track_alloc(
+    address: u64,
+    size: u64,
+    source: &str,
+    region: Option<rine_types::dev_hooks::MemoryRegionTelemetry>,
+) {
+    track(address, size, source, true, region);
 }
 
 /// The global dev hook's `on_memory_freed` seam.
@@ -90,7 +118,8 @@ pub fn fold_relayed_event(event: &DevEvent) {
             address,
             size,
             source,
-        } => track(*address, *size, source, false),
+            region,
+        } => track(*address, *size, source, false, *region),
         DevEvent::MemoryFreed { address, .. } => free(*address, false),
         DevEvent::HandleCreated {
             handle,
@@ -126,6 +155,13 @@ pub fn region_map_answer(max_rows: usize) -> RegionMapAnswer {
             address: region.address,
             size: region.size,
             source: region.source.clone(),
+            // The record fields answer what the alloc traffic carried
+            // (issue #78, roadmap R8g), so the answer and a guest's own
+            // `VirtualQuery` agree on one region.
+            protect: region.protect,
+            state: region.state,
+            region_type: region.region_type,
+            allocation_base: region.allocation_base,
         })
         .collect();
     RegionMapAnswer::capped(rows, max_rows)
@@ -376,6 +412,14 @@ struct SnapshotRegion {
     address: u64,
     size: u64,
     source: String,
+    /// The region record the alloc traffic carried beside the bytes
+    /// (issue #78, roadmap R8g): the same fields the region-map answer's
+    /// rows grew, and `null` for a region the region table never heard
+    /// of.
+    protect: Option<u32>,
+    state: Option<u32>,
+    region_type: Option<u32>,
+    allocation_base: Option<u64>,
     file_offset: u64,
 }
 
@@ -444,6 +488,10 @@ fn write_memory_snapshot_files() -> Option<(String, String, usize, u64)> {
             address: region.address,
             size: region.size,
             source: region.source,
+            protect: region.protect,
+            state: region.state,
+            region_type: region.region_type,
+            allocation_base: region.allocation_base,
             file_offset: offset,
         });
         offset = offset.saturating_add(region.size);
@@ -526,11 +574,25 @@ impl DevBridgeObserver for SnapshotObserver {
         free_tls(index, true);
     }
 
-    fn on_memory_allocated(&self, _sink: &dyn DevEventSink, address: u64, size: u64, source: &str) {
-        track_alloc(address, size, source);
+    fn on_memory_allocated(
+        &self,
+        _sink: &dyn DevEventSink,
+        address: u64,
+        size: u64,
+        source: &str,
+        region: Option<rine_types::dev_hooks::MemoryRegionTelemetry>,
+    ) {
+        track_alloc(address, size, source, region);
     }
 
-    fn on_memory_freed(&self, _sink: &dyn DevEventSink, address: u64, _size: u64, _source: &str) {
+    fn on_memory_freed(
+        &self,
+        _sink: &dyn DevEventSink,
+        address: u64,
+        _size: u64,
+        _source: &str,
+        _region: Option<rine_types::dev_hooks::MemoryRegionTelemetry>,
+    ) {
         track_free(address);
     }
 
@@ -871,6 +933,174 @@ mod tests {
         );
 
         SnapshotObserver.on_tls_freed(&sink, 0x4100_0006);
+    }
+
+    #[test]
+    fn the_region_fold_carries_the_record_the_alloc_traffic_named() {
+        // Issue #78 (roadmap R8g): kernel32's VirtualAlloc traffic carries
+        // the region record, and the answer row grows it so the answer and
+        // a guest's own `VirtualQuery` agree on one record.
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        // Real bytes, so the exit-time snapshot may read them too.
+        let bytes = Box::into_raw(Box::new([0u8; 64]));
+        let address = bytes as u64;
+        let region = rine_types::dev_hooks::MemoryRegionTelemetry {
+            protect: 0x40,
+            state: 0x30_00,
+            region_type: 0x2_0000,
+            allocation_base: address,
+        };
+        SnapshotObserver.on_memory_allocated(&sink, address, 64, "VirtualAlloc", Some(region));
+        let live = region_map_answer(usize::MAX);
+        let row = live
+            .rows
+            .iter()
+            .find(|row| row.source == "VirtualAlloc" && row.address == address)
+            .expect("the virtual region answers as a live row");
+        assert_eq!(row.protect, Some(0x40));
+        assert_eq!(row.state, Some(0x30_00));
+        assert_eq!(row.region_type, Some(0x2_0000));
+        assert_eq!(row.allocation_base, Some(address));
+        SnapshotObserver.on_memory_freed(&sink, address, 64, "VirtualFree", Some(region));
+        let _ = unsafe { Box::from_raw(bytes) };
+    }
+
+    #[test]
+    fn traffic_for_a_region_the_region_table_never_had_answers_the_row_without_a_record() {
+        // A heap block is not a region `VirtualQuery` answers: its row
+        // keeps the record fields empty.
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        let bytes = Box::into_raw(Box::new([0u8; 32]));
+        let address = bytes as u64;
+        SnapshotObserver.on_memory_allocated(&sink, address, 32, "HeapAlloc", None);
+        let live = region_map_answer(usize::MAX);
+        let row = live
+            .rows
+            .iter()
+            .find(|row| row.address == address)
+            .expect("the heap region answers as a live row");
+        assert_eq!(
+            (
+                row.protect,
+                row.state,
+                row.region_type,
+                row.allocation_base
+            ),
+            (None, None, None, None)
+        );
+        SnapshotObserver.on_memory_freed(&sink, address, 32, "HeapFree", None);
+        let _ = unsafe { Box::from_raw(bytes) };
+    }
+
+    #[test]
+    fn a_relayed_alloc_row_keeps_its_record_beside_the_host_lane_it_lands_next_to() {
+        // The x86 helper's traffic carries records too: the relayed row
+        // answers with them without disturbing the host row it shares an
+        // address with.
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        let bytes = Box::into_raw(Box::new([0u8; 16]));
+        let address = bytes as u64;
+        let host_region = rine_types::dev_hooks::MemoryRegionTelemetry {
+            protect: 0x4,
+            state: 0x30_00,
+            region_type: 0x2_0000,
+            allocation_base: address,
+        };
+        let relayed_region = rine_types::dev_hooks::MemoryRegionTelemetry {
+            protect: 0x2,
+            state: 0x30_00,
+            region_type: 0x1_000000,
+            allocation_base: address,
+        };
+        SnapshotObserver.on_memory_allocated(&sink, address, 16, "VirtualAlloc", Some(host_region));
+        fold_relayed_event(&DevEvent::MemoryAllocated {
+            address,
+            size: 16,
+            source: "VirtualAlloc".to_owned(),
+            region: Some(relayed_region),
+        });
+
+        let live = region_map_answer(usize::MAX);
+        let rows: Vec<&rine_channel::RegionRow> = live
+            .rows
+            .iter()
+            .filter(|row| row.address == address)
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.protect == Some(0x2)
+                && row.region_type == Some(0x1_000000))
+                && rows.iter().any(|row| row.protect == Some(0x4)
+                    && row.region_type == Some(0x2_0000)),
+            "both lanes answer the shared address with their own record: {rows:?}"
+        );
+
+        fold_relayed_event(&DevEvent::MemoryFreed {
+            address,
+            size: 16,
+            source: "VirtualFree".to_owned(),
+            region: Some(relayed_region),
+        });
+        let live = region_map_answer(usize::MAX);
+        let rows: Vec<&rine_channel::RegionRow> = live
+            .rows
+            .iter()
+            .filter(|row| row.address == address)
+            .collect();
+        assert_eq!(rows.len(), 1, "the relayed free dropped only its lane");
+        assert_eq!(rows[0].protect, Some(0x4));
+
+        SnapshotObserver.on_memory_freed(&sink, address, 16, "VirtualFree", Some(host_region));
+        let _ = unsafe { Box::from_raw(bytes) };
+    }
+
+    #[test]
+    fn the_exit_time_manifest_rows_carry_the_record_fields_the_store_holds() {
+        // Issue #78 (roadmap R8g): the exit-time snapshot writes from the
+        // provider's store, and its manifest rows grow the same fields.
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let sink = QuietSink;
+        let with_record = Box::into_raw(Box::new([0u8; 4096])) as u64;
+        let region = rine_types::dev_hooks::MemoryRegionTelemetry {
+            protect: 0x4,
+            state: 0x30_00,
+            region_type: 0x2_0000,
+            allocation_base: with_record,
+        };
+        SnapshotObserver.on_memory_allocated(&sink, with_record, 4096, "VirtualAlloc", Some(region));
+        let without_record = Box::into_raw(Box::new([0u8; 8])) as u64;
+        SnapshotObserver.on_memory_allocated(&sink, without_record, 8, "HeapAlloc", None);
+
+        let (json_path, _bin_path, region_count, _total) =
+            write_memory_snapshot_files().expect("the snapshot files were written");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).expect("the manifest JSON"))
+                .expect("the manifest parses");
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&json_path).parent().unwrap());
+
+        assert!(region_count >= 2);
+        let rows = manifest["regions"].as_array().expect("manifest region rows");
+        let row = rows
+            .iter()
+            .find(|row| row["address"] == with_record)
+            .expect("the virtual region's manifest row");
+        assert_eq!(row["protect"], 0x4);
+        assert_eq!(row["state"], 0x30_00);
+        assert_eq!(row["region_type"], 0x2_0000);
+        assert_eq!(row["allocation_base"], with_record);
+        let plain = rows
+            .iter()
+            .find(|row| row["address"] == without_record)
+            .expect("the heap region's manifest row");
+        assert_eq!(plain["protect"], serde_json::Value::Null);
+        assert_eq!(plain["allocation_base"], serde_json::Value::Null);
+
+        SnapshotObserver.on_memory_freed(&sink, with_record, 4096, "VirtualFree", Some(region));
+        SnapshotObserver.on_memory_freed(&sink, without_record, 8, "HeapFree", None);
+        let _ = unsafe { Box::from_raw(with_record as *mut u8) };
+        let _ = unsafe { Box::from_raw(without_record as *mut u8) };
     }
 
     #[test]
