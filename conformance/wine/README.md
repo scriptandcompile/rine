@@ -82,6 +82,13 @@ Wine-private spellings MinGW does not declare, per site:
    whole**: `EXCEPTION_WINE_NAME_THREAD` is a Wine-private exception code
    and the `ThreadNameInformation` spellings the test queries are not in
    w32api.
+8. **`test_stack` thread proc — the two `Tib.StackBase` checks
+   compiled out**: the proc sits in upstream's `#ifdef __i386__` block,
+   so only the x86 cross-build (issue #95) compiles it at all. Its two
+   checks read the same Wine-private `Tib` spelling item 3's
+   `test_GetCurrentThreadStackLimits` pair already trims, so the port
+   compiles them out the same way; the stack-data check beside them
+   stays.
 
 Trimmed tests are trimmed at their **call sites** in the
 `START_TEST(thread)` body as well as their definitions, so the test list

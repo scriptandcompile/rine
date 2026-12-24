@@ -31,6 +31,12 @@ fallback_stub exit
 # order the two captures' lines agree again, and the exit entry with the
 # last one.
 wine_thread exit
+# Issue #95: the x86 cross-build of this port registers the upstream
+# `#ifdef __i386__` tests, so wine's x86 run of the case prints one more
+# chatter line (line 50, the framework's own tally line) and exits 4
+# rather than 3. The x86 run's `ApiCall` rows and run record ride the
+# report entry beside the x64 run's.
+wine_thread stdout/line-50
 wine_thread stdout/line-1
 wine_thread stdout/line-2
 wine_thread stdout/line-3

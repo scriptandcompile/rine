@@ -1208,8 +1208,16 @@ static DWORD WINAPI test_stack( void *arg )
 {
     DWORD *stack = (DWORD *)(((DWORD)&arg & ~0xfff) + 0x1000);
 
+    /* RINE PORT (issue #95): this proc sits in upstream's
+     * `#ifdef __i386__` block, so only the x86 cross-build compiles it.
+     * Its two `Tib` checks read the Wine-private TEB spellings MinGW's
+     * w32api names neither, so the port compiles them out, as the
+     * GetCurrentThreadStackLimits pair already does; the stack-data
+     * check beside them stays. Recorded in conformance/wine/README.md. */
+#if !defined(__MINGW32__)
     ok( stack == NtCurrentTeb()->Tib.StackBase, "wrong stack %p/%p\n",
         stack, NtCurrentTeb()->Tib.StackBase );
+#endif
     ok( !stack[-1], "wrong data %p = %08lx\n", stack - 1, stack[-1] );
     return 0;
 }

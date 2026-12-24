@@ -1,8 +1,14 @@
 //! This integration target runs every built conformance case twice —
-//! under `wine` once as the reference capture, then under rine through the
-//! CLI process seam beside the dev socket — and diffs the captures it
-//! collects (issue #81, roadmap R9a). The human summary names each case,
-//! both engines' answers, and any diff lines; the machine-readable report
+//! under `wine` once as the reference capture, then under rine beside the
+//! dev socket — and diffs the captures it collects (issue #81, roadmap
+//! R9a). The same case sources build under both arches (issue #95,
+//! roadmap R9e): the x64 guests ride the launcher through the CLI process
+//! seam, and the x86 guests ride it through the **helper runtime**. Its
+//! `ApiCall` rows stream back over the dev socket's follow-up stream,
+//! beside the run record, exactly as the x64 capture's do.
+//!
+//! The human summary names each case, both engines' answers, and any
+//! diff lines; the machine-readable report
 //! and the raw captures kept beside it are the `RINE_CONFORMANCE_REPORT`
 //! knob's own artifacts — set it to a path and the lane writes its report
 //! there, each case entry carrying both engines' exit codes, the capture
@@ -16,7 +22,9 @@
 //! fails the lane, so coverage progress shows as a shrinking list. An
 //! unbaselined divergence fails it with a message naming the case and the
 //! check site; the boot-level report line names the exports the run crossed
-//! with the maturity tags read from that run's rows.
+//! with the maturity tags read from that run's rows. The ready-to-retire
+//! rows land per arch (issue #95), so one arch's divergence never hides
+//! the other arch's retirement.
 //!
 //! The lane skips when `wine` is absent from `PATH` and when the
 //! conformance binaries were never built — the optional-prerequisite skip
@@ -62,11 +70,13 @@ fn report_destination(raw: Option<&OsStr>) -> Option<PathBuf> {
     raw.filter(|path| !path.is_empty()).map(PathBuf::from)
 }
 
-/// Every built conformance guest binary, by case name. The build script
-/// discovers cases from sources, so the lane discovers them from build
-/// outputs: a new case source cannot land half-wired, silently never run.
-fn built_cases() -> Vec<(String, PathBuf)> {
-    let bin_dir = common::workspace_root().join("conformance/bin/x64");
+/// Every built conformance guest binary for one arch, by case name. The
+/// build script discovers cases from sources, so the lane discovers them
+/// from build outputs: a new case source cannot land half-wired, silently
+/// never run (issue #95, roadmap R9e: the same case sources build under
+/// both arches, so the lane discovers each arch's dir).
+fn built_cases(arch: &str) -> Vec<(String, PathBuf)> {
+    let bin_dir = common::workspace_root().join("conformance/bin").join(arch);
     let Ok(entries) = fs::read_dir(bin_dir) else {
         return Vec::new();
     };
@@ -283,6 +293,45 @@ fn baseline_covers(baseline: &[BaselineEntry], case: &str, site: &str) -> bool {
         .any(|entry| entry.case == case && entry.site == site)
 }
 
+/// One arch group of the summary's ready-to-retire baseline rows (issue
+/// #95): an x86 run's retirement at a baseline key never rides behind the
+/// x64 run's divergence at that key.
+#[derive(Serialize)]
+struct ReadyToRetireRows {
+    arch: &'static str,
+    entries: Vec<String>,
+}
+
+/// The ready-to-retire groups, one per arch whose cases the lane ran. The
+/// stale pass runs per arch, so one arch's divergence never hides the
+/// other arch's retirement behind it (issue #95, roadmap R9e); an arch
+/// that ran no cases — binaries never built, helper never staged — answers
+/// no group of its own.
+fn ready_to_retire_rows(
+    baseline: &[BaselineEntry],
+    sites_by_arch: &[(&'static str, &[(String, Vec<String>)])],
+) -> Vec<ReadyToRetireRows> {
+    sites_by_arch
+        .iter()
+        .map(|(arch, sites)| ReadyToRetireRows {
+            arch: *arch,
+            entries: stale_baseline_entries(baseline, sites),
+        })
+        .collect()
+}
+
+/// The dir one case's captures ride beside the report: both arches build
+/// the same case sources, so the x86 dir carries the arch beside the
+/// case's own name, keeping the two runs' captures apart (issue #95). The
+/// x64 dir keeps the spelling the lane always used.
+fn capture_dir_name(arch: &str, case: &str) -> String {
+    if arch == "x64" {
+        case.to_string()
+    } else {
+        format!("{case}.{arch}")
+    }
+}
+
 /// The report's divergence rows for one case: one per divergence site,
 /// keyed `<case>:<check site>` the way the baseline spells its entries, so
 /// a filed coverage bug and the baseline entry line up on the same key
@@ -330,14 +379,13 @@ fn unbaselined_divergences(
 
 /// Baseline entries naming a case that never ran: a typo or an entry left
 /// behind by a gone case lands here, never in the ready-to-retire list —
-/// a case that did not run answers nothing about its divergences.
-fn unknown_baseline_entries(
-    baseline: &[BaselineEntry],
-    run_sites: &[(String, Vec<String>)],
-) -> Vec<String> {
+/// a case that did not run answers nothing about its divergences. Both
+/// arches build every case, so a case that ran on one arch ran (issue
+/// #95): the names come from every arch the lane ran.
+fn unknown_baseline_entries(baseline: &[BaselineEntry], ran_cases: &[String]) -> Vec<String> {
     baseline
         .iter()
-        .filter(|entry| !run_sites.iter().any(|(case, _)| case == &entry.case))
+        .filter(|entry| !ran_cases.contains(&entry.case))
         .map(|entry| entry.label())
         .collect()
 }
@@ -485,6 +533,13 @@ fn trace_rows(events: &[DevEvent]) -> Vec<TraceRow> {
 #[derive(Serialize)]
 struct CaseReport {
     case: String,
+    /// The arch the case's built guest carried (issue #95, roadmap R9e):
+    /// the same case sources feed both arches, so a case reports once per
+    /// arch the lane ran. The x86 entry reads its `ApiCall` rows from the
+    /// helper runtime's follow-up stream, where the launcher folds the
+    /// helper's rows onto the same dev socket; the x64 entry's rows ride
+    /// the run's own socket.
+    arch: &'static str,
     /// `pass` with no divergences, `baselined` when the baseline covers
     /// every divergence site, `divergence` when the baseline leaves one
     /// uncovered.
@@ -571,9 +626,11 @@ fn capture_files(capture_dir: &Path, force_stub_config: Option<&Path>) -> Captur
 struct LaneReport {
     format: &'static str,
     cases: Vec<CaseReport>,
-    /// Baseline entries ready to retire: the shrinking list coverage
-    /// progress shows as (issue #82).
-    stale_baseline_entries: Vec<String>,
+    /// Baseline entries ready to retire, per arch whose cases ran: the
+    /// shrinking list coverage progress shows as (issue #82). The rows
+    /// land per arch (issue #95) so one arch's divergence never hides the
+    /// other arch's retirement.
+    stale_baseline_entries: Vec<ReadyToRetireRows>,
     /// Baseline entries naming a case that never ran: typos and entries
     /// left behind by gone cases, kept apart from the ready-to-retire list
     /// because no run answered those sites at all (issue #82).
@@ -591,19 +648,61 @@ fn exit_label(code: Option<i32>) -> String {
 
 #[test]
 fn differential_lane_diffs_each_built_case() {
-    let built = built_cases();
+    // Every arch's built cases the build staged: x64 guests ride the
+    // launcher through the CLI process seam, and the x86 guests ride it
+    // through the helper runtime (issue #95, roadmap R9e). An arch whose
+    // guests were never built — or whose helper the host never staged —
+    // tells the same optional-prerequisite skip `wine`'s absence tells.
+    let x64 = built_cases("x64");
+    let x86_built = built_cases("x86");
     let wine = wine_on_path();
     if wine.is_none() {
         eprintln!("conformance lane: no `wine` on PATH — the whole lane skips.");
     }
-    if built.is_empty() {
+    if x64.is_empty() && x86_built.is_empty() {
         eprintln!(
             "conformance lane: no built conformance binaries — run `conformance/build.sh` first."
         );
     }
     let Some(wine) = wine else { return };
-    if built.is_empty() {
+    if x64.is_empty() && x86_built.is_empty() {
         return;
+    }
+
+    struct ArchRuns {
+        arch: &'static str,
+        cases: Vec<(String, PathBuf)>,
+        /// The envs the rine side needs to dispatch the guests to their
+        /// engine — the helper runtime for x86 guests, nothing for x64.
+        helper_env: Option<(&'static str, String)>,
+    }
+    let mut arches: Vec<ArchRuns> = Vec::new();
+    if !x64.is_empty() {
+        arches.push(ArchRuns {
+            arch: "x64",
+            cases: x64,
+            helper_env: None,
+        });
+    }
+    if x86_built.is_empty() {
+        eprintln!(
+            "conformance lane: no built x86 conformance binaries — the x86 cases skip; \
+             install the i686 MinGW toolchain and rerun `conformance/build.sh` to run them."
+        );
+    } else if let Some(helper) = common::x86_helper() {
+        arches.push(ArchRuns {
+            arch: "x86",
+            cases: x86_built,
+            helper_env: Some((
+                "RINE_RINE32_HELPER",
+                helper.to_string_lossy().into_owned(),
+            )),
+        });
+    } else {
+        eprintln!(
+            "conformance lane: the x86 cases are built but the helper runtime never was — \
+             the x86 cases skip; run `scripts/build-rine.sh` to stage it."
+        );
     }
 
     let repo_root = common::workspace_root();
@@ -634,10 +733,17 @@ fn differential_lane_diffs_each_built_case() {
     // The actionable signal: every divergence site the baseline does not
     // cover, named `<case>:<check site>` for the failing message.
     let mut unbaselined: Vec<String> = Vec::new();
-    // Every site the run saw, per case, for the stale-entry pass below.
-    let mut run_sites: Vec<(String, Vec<String>)> = Vec::new();
-    for (name, case) in &built {
-        let capture_dir = artifact_root.join(name);
+    // Every site the run saw, per arch and case, for the ready-to-retire
+    // pass below (issue #95: the summary reports the rows per arch, never
+    // pooled across the engines).
+    let mut sites_by_arch: Vec<(&'static str, Vec<(String, Vec<String>)>)> = Vec::new();
+    // Every case the lane ran, on any arch, for the never-ran pass.
+    let mut ran_cases: Vec<String> = Vec::new();
+    for arch in &arches {
+        let arch_cases = &arch.cases;
+        let mut arch_sites: Vec<(String, Vec<String>)> = Vec::new();
+        for (name, case) in arch_cases {
+        let capture_dir = artifact_root.join(capture_dir_name(arch.arch, name));
         // Last run's captures for this case must not stay on disk behind a
         // fresh report's paths — the run config stages beside them too.
         // Only this case's dir gets wiped: the knob's directory may name
@@ -648,7 +754,7 @@ fn differential_lane_diffs_each_built_case() {
         // The synthetic fallback-stub case rides the harness with a run
         // config that forces one DLL onto the fallback stub (issue #82);
         // every other case runs without a config the way it always did.
-        let flag_run = if name == "fallback_stub" {
+            let flag_run = if name == "fallback_stub" {
             Some(forced_stub_config(&capture_dir))
         } else {
             None
@@ -664,6 +770,11 @@ fn differential_lane_diffs_each_built_case() {
         };
         let mut rine_args: Vec<&str> = case_args.to_vec();
         let mut rine_envs: Vec<(&str, &str)> = Vec::new();
+        // An x86 guest's dispatch target rides beside the run (issue #95):
+        // the launcher routes PE32 guests to the staged helper runtime.
+        if let Some((helper_env, dest)) = &arch.helper_env {
+            rine_envs.push((*helper_env, dest.as_str()));
+        }
         if let Some((config, state, record)) = &flag_run {
             rine_args.push("--config");
             rine_args.push(config.to_str().expect("a path that is plain UTF-8"));
@@ -702,7 +813,8 @@ fn differential_lane_diffs_each_built_case() {
             "divergence"
         };
         unbaselined.extend(unbaselined_divergences(&baseline, name, &sites));
-        run_sites.push((name.clone(), sites));
+        arch_sites.push((name.clone(), sites));
+        ran_cases.push(name.clone());
 
         // The raw captures stay on disk beside the report only when the
         // report itself lands: without a destination the summary alone
@@ -726,6 +838,7 @@ fn differential_lane_diffs_each_built_case() {
 
         let report = CaseReport {
             case: name.clone(),
+            arch: arch.arch,
             status,
             wine_exit: wine_capture.exit_code,
             rine_exit: rine_capture.exit_code,
@@ -741,12 +854,20 @@ fn differential_lane_diffs_each_built_case() {
             diff_lines,
         };
         reports.push(report);
+        }
+        sites_by_arch.push((arch.arch, arch_sites));
     }
 
-    let stale = stale_baseline_entries(&baseline, &run_sites);
-    let unknown = unknown_baseline_entries(&baseline, &run_sites);
+    let by_arch: Vec<(&'static str, &[(String, Vec<String>)])> = sites_by_arch
+        .iter()
+        .map(|(arch, sites)| (*arch, sites.as_slice()))
+        .collect();
+    let stale = ready_to_retire_rows(&baseline, &by_arch);
+    ran_cases.sort();
+    ran_cases.dedup();
+    let unknown = unknown_baseline_entries(&baseline, &ran_cases);
     let lane = LaneReport {
-        format: "conformance-report-v3",
+        format: "conformance-report-v4",
         cases: reports,
         stale_baseline_entries: stale,
         unknown_baseline_entries: unknown,
@@ -758,8 +879,9 @@ fn differential_lane_diffs_each_built_case() {
     eprintln!("conformance lane: {} case(s)", lane.cases.len());
     for report in &lane.cases {
         eprintln!(
-            "  {}: {}  wine exit {}  rine exit {}  dev events {}",
+            "  {} [{}]: {}  wine exit {}  rine exit {}  dev events {}",
             report.case,
+            report.arch,
             report.status,
             exit_label(report.wine_exit),
             exit_label(report.rine_exit),
@@ -794,13 +916,23 @@ fn differential_lane_diffs_each_built_case() {
             );
         }
     }
+    // The ready-to-retire rows land per arch (issue #95): an entry whose
+    // site stopped diverging on one arch never hides behind the other
+    // arch's still-diverging site.
     if lane.stale_baseline_entries.is_empty() {
         eprintln!("  baseline entries ready to retire: none");
     } else {
-        eprintln!(
-            "  baseline entries ready to retire: {}",
-            lane.stale_baseline_entries.join(", ")
-        );
+        for group in &lane.stale_baseline_entries {
+            let entries = if group.entries.is_empty() {
+                "none".to_string()
+            } else {
+                group.entries.join(", ")
+            };
+            eprintln!(
+                "  baseline entries ready to retire ({}): {}",
+                group.arch, entries
+            );
+        }
     }
     if !lane.unknown_baseline_entries.is_empty() {
         eprintln!(
@@ -835,6 +967,10 @@ fn differential_lane_diffs_each_built_case() {
         .expect("the lane report for filing");
     }
 
+    // The same key can land from both arches' runs; the report's case
+    // rows name the arch, the failing message names the key once.
+    unbaselined.sort();
+    unbaselined.dedup();
     assert!(
         unbaselined.is_empty(),
         "conformance divergences the baseline does not cover, failing the lane:\n  {}\n{filing_hint}",
@@ -1241,4 +1377,47 @@ fn an_unbaselined_case_keeps_every_other_case_reporting() {
     // divergence, and the failing message names the case and the check site.
     assert_eq!(statuses, ["baselined", "pass", "baselined", "divergence"]);
     assert_eq!(unbaselined_all, ["late_provider:stdout/line-7".to_string()]);
+}
+
+#[test]
+fn ready_to_retire_rows_land_per_arch_never_hiding_a_retirement_behind_the_other_archs_divergence() {
+    // The summary reports the ready-to-retire rows per arch (issue #95):
+    // a baseline key that stopped diverging on one arch retires there even
+    // while the other arch still diverges at the same key — and the other
+    // way around. One arch's divergence never hides the other's retirement.
+    let baseline = parse_baseline("engine_answer exit\nwine_thread exit\n");
+    let x64 = vec![
+        ("engine_answer".to_string(), vec!["exit".to_string()]),
+        ("wine_thread".to_string(), Vec::new()),
+    ];
+    let x86 = vec![
+        ("engine_answer".to_string(), Vec::new()),
+        ("wine_thread".to_string(), vec!["exit".to_string()]),
+    ];
+    let rows = ready_to_retire_rows(&baseline, &[("x64", &x64[..]), ("x86", &x86[..])]);
+    let grouped: Vec<(&str, &[String])> = rows
+        .iter()
+        .map(|group| (group.arch, group.entries.as_slice()))
+        .collect();
+    assert_eq!(
+        grouped,
+        [
+            ("x64", ["wine_thread:exit".to_string()].as_slice()),
+            ("x86", ["engine_answer:exit".to_string()].as_slice()),
+        ]
+    );
+    // An arch that never ran its cases — no binaries, no helper — answers
+    // no rows of its own.
+    let x64_only = ready_to_retire_rows(&baseline, &[("x64", &x64[..])]);
+    assert_eq!(x64_only.len(), 1);
+    assert_eq!(x64_only[0].arch, "x64");
+}
+
+#[test]
+fn an_x86_run_names_its_captures_dir_beside_the_x64_runs_under_the_same_case_name() {
+    // Both arches build the same case sources, so the report names one
+    // case's captures per arch (issue #95): the x86 dir carries the arch,
+    // keeping the two runs' captures apart beside the report.
+    assert_eq!(capture_dir_name("x64", "probe"), "probe");
+    assert_eq!(capture_dir_name("x86", "probe"), "probe.x86");
 }
