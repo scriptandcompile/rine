@@ -302,6 +302,11 @@ struct ReadyToRetireRows {
     entries: Vec<String>,
 }
 
+/// One arch's divergence sites, its case names mapped to the sites that
+/// arch's runs printed — the shape the ready-to-retire pass consumes and
+/// the lane collects per arch (issue #95).
+type CaseSites = Vec<(String, Vec<String>)>;
+
 /// The ready-to-retire groups, one per arch whose cases the lane ran. The
 /// stale pass runs per arch, so one arch's divergence never hides the
 /// other arch's retirement behind it (issue #95, roadmap R9e); an arch
@@ -309,12 +314,12 @@ struct ReadyToRetireRows {
 /// no group of its own.
 fn ready_to_retire_rows(
     baseline: &[BaselineEntry],
-    sites_by_arch: &[(&'static str, &[(String, Vec<String>)])],
+    sites_by_arch: &[(&'static str, &CaseSites)],
 ) -> Vec<ReadyToRetireRows> {
     sites_by_arch
         .iter()
         .map(|(arch, sites)| ReadyToRetireRows {
-            arch: *arch,
+            arch,
             entries: stale_baseline_entries(baseline, sites),
         })
         .collect()
@@ -693,10 +698,7 @@ fn differential_lane_diffs_each_built_case() {
         arches.push(ArchRuns {
             arch: "x86",
             cases: x86_built,
-            helper_env: Some((
-                "RINE_RINE32_HELPER",
-                helper.to_string_lossy().into_owned(),
-            )),
+            helper_env: Some(("RINE_RINE32_HELPER", helper.to_string_lossy().into_owned())),
         });
     } else {
         eprintln!(
@@ -736,131 +738,131 @@ fn differential_lane_diffs_each_built_case() {
     // Every site the run saw, per arch and case, for the ready-to-retire
     // pass below (issue #95: the summary reports the rows per arch, never
     // pooled across the engines).
-    let mut sites_by_arch: Vec<(&'static str, Vec<(String, Vec<String>)>)> = Vec::new();
+    let mut sites_by_arch: Vec<(&'static str, CaseSites)> = Vec::new();
     // Every case the lane ran, on any arch, for the never-ran pass.
     let mut ran_cases: Vec<String> = Vec::new();
     for arch in &arches {
         let arch_cases = &arch.cases;
-        let mut arch_sites: Vec<(String, Vec<String>)> = Vec::new();
+        let mut arch_sites: CaseSites = Vec::new();
         for (name, case) in arch_cases {
-        let capture_dir = artifact_root.join(capture_dir_name(arch.arch, name));
-        // Last run's captures for this case must not stay on disk behind a
-        // fresh report's paths — the run config stages beside them too.
-        // Only this case's dir gets wiped: the knob's directory may name
-        // anything, so wiping it whole could delete files the knob's owner
-        // keeps there; a removed case's stale dir is the lesser evil.
-        fs::remove_dir_all(&capture_dir).ok();
-        fs::create_dir_all(&capture_dir).expect("the case's capture dir");
-        // The synthetic fallback-stub case rides the harness with a run
-        // config that forces one DLL onto the fallback stub (issue #82);
-        // every other case runs without a config the way it always did.
+            let capture_dir = artifact_root.join(capture_dir_name(arch.arch, name));
+            // Last run's captures for this case must not stay on disk behind a
+            // fresh report's paths — the run config stages beside them too.
+            // Only this case's dir gets wiped: the knob's directory may name
+            // anything, so wiping it whole could delete files the knob's owner
+            // keeps there; a removed case's stale dir is the lesser evil.
+            fs::remove_dir_all(&capture_dir).ok();
+            fs::create_dir_all(&capture_dir).expect("the case's capture dir");
+            // The synthetic fallback-stub case rides the harness with a run
+            // config that forces one DLL onto the fallback stub (issue #82);
+            // every other case runs without a config the way it always did.
             let flag_run = if name == "fallback_stub" {
-            Some(forced_stub_config(&capture_dir))
-        } else {
-            None
-        };
-        // The vendored Wine case (issue #83) rides the framework main its
-        // vendored `wine/test.h` carries: like every Wine-native test binary,
-        // it takes its registered test name as a guest argument, and both
-        // engines have to hear the same argv to answer the same lines.
-        let case_args: &[&str] = if name == "wine_thread" {
-            &["thread"]
-        } else {
-            &[]
-        };
-        let mut rine_args: Vec<&str> = case_args.to_vec();
-        let mut rine_envs: Vec<(&str, &str)> = Vec::new();
-        // An x86 guest's dispatch target rides beside the run (issue #95):
-        // the launcher routes PE32 guests to the staged helper runtime.
-        if let Some((helper_env, dest)) = &arch.helper_env {
-            rine_envs.push((*helper_env, dest.as_str()));
-        }
-        if let Some((config, state, record)) = &flag_run {
-            rine_args.push("--config");
-            rine_args.push(config.to_str().expect("a path that is plain UTF-8"));
-            let state_dir = state.to_str().expect("a path that is plain UTF-8");
-            let record_path = record.to_str().expect("a path that is plain UTF-8");
-            rine_envs.push(("RINE_STATE_DIR", state_dir));
-            rine_envs.push(("RINE_RUN_RECORD", record_path));
-        }
-        let wine_capture = run_wine(&wine, case, case_args);
-        let rine_capture = common::run_captured_path(case, &rine_args, &rine_envs);
+                Some(forced_stub_config(&capture_dir))
+            } else {
+                None
+            };
+            // The vendored Wine case (issue #83) rides the framework main its
+            // vendored `wine/test.h` carries: like every Wine-native test binary,
+            // it takes its registered test name as a guest argument, and both
+            // engines have to hear the same argv to answer the same lines.
+            let case_args: &[&str] = if name == "wine_thread" {
+                &["thread"]
+            } else {
+                &[]
+            };
+            let mut rine_args: Vec<&str> = case_args.to_vec();
+            let mut rine_envs: Vec<(&str, &str)> = Vec::new();
+            // An x86 guest's dispatch target rides beside the run (issue #95):
+            // the launcher routes PE32 guests to the staged helper runtime.
+            if let Some((helper_env, dest)) = &arch.helper_env {
+                rine_envs.push((*helper_env, dest.as_str()));
+            }
+            if let Some((config, state, record)) = &flag_run {
+                rine_args.push("--config");
+                rine_args.push(config.to_str().expect("a path that is plain UTF-8"));
+                let state_dir = state.to_str().expect("a path that is plain UTF-8");
+                let record_path = record.to_str().expect("a path that is plain UTF-8");
+                rine_envs.push(("RINE_STATE_DIR", state_dir));
+                rine_envs.push(("RINE_RUN_RECORD", record_path));
+            }
+            let wine_capture = run_wine(&wine, case, case_args);
+            let rine_capture = common::run_captured_path(case, &rine_args, &rine_envs);
 
-        let wine_norm = normalize_capture(&wine_capture.stdout_text);
-        let rine_norm = normalize_capture(&rine_capture.stdout_text);
-        let diff_lines = diff_captures(&wine_norm, &rine_norm);
-        // Two runs killed by a signal answer no exit comparison at all: no
-        // code to match, and a divergence worth filing.
-        let exit_match = matches!(
-            (wine_capture.exit_code, rine_capture.exit_code),
-            (Some(wine), Some(rine)) if wine == rine
-        );
-        let stdout_match = diff_lines.is_empty();
-        // The case's divergence sites: `exit` beside the exit-code pass,
-        // `stdout/line-N` beside each stdout line the diff names. The
-        // baseline's answer decides the case's status: a baselined
-        // divergence reports and passes, an unbaselined one fails the lane
-        // (issue #82) — and one diverging case stays one case's problem, so
-        // every other case still reports beside it.
-        let sites = divergence_sites(exit_match, &diff_lines);
-        let crossed = crossed_exports(&rine_capture.events);
-        let divergences = divergence_rows(&baseline, name, &sites, &crossed);
-        let status = if sites.is_empty() {
-            "pass"
-        } else if divergences.iter().all(|row| row.baselined) {
-            "baselined"
-        } else {
-            "divergence"
-        };
-        unbaselined.extend(unbaselined_divergences(&baseline, name, &sites));
-        arch_sites.push((name.clone(), sites));
-        ran_cases.push(name.clone());
+            let wine_norm = normalize_capture(&wine_capture.stdout_text);
+            let rine_norm = normalize_capture(&rine_capture.stdout_text);
+            let diff_lines = diff_captures(&wine_norm, &rine_norm);
+            // Two runs killed by a signal answer no exit comparison at all: no
+            // code to match, and a divergence worth filing.
+            let exit_match = matches!(
+                (wine_capture.exit_code, rine_capture.exit_code),
+                (Some(wine), Some(rine)) if wine == rine
+            );
+            let stdout_match = diff_lines.is_empty();
+            // The case's divergence sites: `exit` beside the exit-code pass,
+            // `stdout/line-N` beside each stdout line the diff names. The
+            // baseline's answer decides the case's status: a baselined
+            // divergence reports and passes, an unbaselined one fails the lane
+            // (issue #82) — and one diverging case stays one case's problem, so
+            // every other case still reports beside it.
+            let sites = divergence_sites(exit_match, &diff_lines);
+            let crossed = crossed_exports(&rine_capture.events);
+            let divergences = divergence_rows(&baseline, name, &sites, &crossed);
+            let status = if sites.is_empty() {
+                "pass"
+            } else if divergences.iter().all(|row| row.baselined) {
+                "baselined"
+            } else {
+                "divergence"
+            };
+            unbaselined.extend(unbaselined_divergences(&baseline, name, &sites));
+            arch_sites.push((name.clone(), sites));
+            ran_cases.push(name.clone());
 
-        // The raw captures stay on disk beside the report only when the
-        // report itself lands: without a destination the summary alone
-        // answers the filer (issue #84).
-        if files_kept {
-            fs::write(capture_dir.join("wine.stdout"), &wine_capture.stdout_text)
-                .expect("wine's raw stdout for filing");
-            fs::write(capture_dir.join("wine.stderr"), &wine_capture.stderr_text)
-                .expect("wine's raw stderr for filing");
-            fs::write(capture_dir.join("rine.stdout"), &rine_capture.stdout_text)
-                .expect("rine's raw stdout for filing");
-            fs::write(capture_dir.join("rine.stderr"), &rine_capture.stderr_text)
-                .expect("rine's raw stderr for filing");
-            fs::write(
-                capture_dir.join("rine.events.json"),
-                serde_json::to_string_pretty(&rine_capture.events)
-                    .expect("the dev events serialize for filing"),
-            )
-            .expect("the dev event rows for filing");
-        }
+            // The raw captures stay on disk beside the report only when the
+            // report itself lands: without a destination the summary alone
+            // answers the filer (issue #84).
+            if files_kept {
+                fs::write(capture_dir.join("wine.stdout"), &wine_capture.stdout_text)
+                    .expect("wine's raw stdout for filing");
+                fs::write(capture_dir.join("wine.stderr"), &wine_capture.stderr_text)
+                    .expect("wine's raw stderr for filing");
+                fs::write(capture_dir.join("rine.stdout"), &rine_capture.stdout_text)
+                    .expect("rine's raw stdout for filing");
+                fs::write(capture_dir.join("rine.stderr"), &rine_capture.stderr_text)
+                    .expect("rine's raw stderr for filing");
+                fs::write(
+                    capture_dir.join("rine.events.json"),
+                    serde_json::to_string_pretty(&rine_capture.events)
+                        .expect("the dev events serialize for filing"),
+                )
+                .expect("the dev event rows for filing");
+            }
 
-        let report = CaseReport {
-            case: name.clone(),
-            arch: arch.arch,
-            status,
-            wine_exit: wine_capture.exit_code,
-            rine_exit: rine_capture.exit_code,
-            exit_match,
-            stdout_match,
-            divergences,
-            trace_rows: trace_rows(&rine_capture.events),
-            captures: capture_files(
-                &capture_dir,
-                flag_run.as_ref().map(|(config, _, _)| config.as_path()),
-            ),
-            rine_dev_events: rine_capture.events.len(),
-            diff_lines,
-        };
-        reports.push(report);
+            let report = CaseReport {
+                case: name.clone(),
+                arch: arch.arch,
+                status,
+                wine_exit: wine_capture.exit_code,
+                rine_exit: rine_capture.exit_code,
+                exit_match,
+                stdout_match,
+                divergences,
+                trace_rows: trace_rows(&rine_capture.events),
+                captures: capture_files(
+                    &capture_dir,
+                    flag_run.as_ref().map(|(config, _, _)| config.as_path()),
+                ),
+                rine_dev_events: rine_capture.events.len(),
+                diff_lines,
+            };
+            reports.push(report);
         }
         sites_by_arch.push((arch.arch, arch_sites));
     }
 
-    let by_arch: Vec<(&'static str, &[(String, Vec<String>)])> = sites_by_arch
+    let by_arch: Vec<(&'static str, &CaseSites)> = sites_by_arch
         .iter()
-        .map(|(arch, sites)| (*arch, sites.as_slice()))
+        .map(|(arch, sites)| (*arch, sites))
         .collect();
     let stale = ready_to_retire_rows(&baseline, &by_arch);
     ran_cases.sort();
@@ -1380,7 +1382,8 @@ fn an_unbaselined_case_keeps_every_other_case_reporting() {
 }
 
 #[test]
-fn ready_to_retire_rows_land_per_arch_never_hiding_a_retirement_behind_the_other_archs_divergence() {
+fn ready_to_retire_rows_land_per_arch_never_hiding_a_retirement_behind_the_other_archs_divergence()
+{
     // The summary reports the ready-to-retire rows per arch (issue #95):
     // a baseline key that stopped diverging on one arch retires there even
     // while the other arch still diverges at the same key — and the other
@@ -1394,7 +1397,7 @@ fn ready_to_retire_rows_land_per_arch_never_hiding_a_retirement_behind_the_other
         ("engine_answer".to_string(), Vec::new()),
         ("wine_thread".to_string(), vec!["exit".to_string()]),
     ];
-    let rows = ready_to_retire_rows(&baseline, &[("x64", &x64[..]), ("x86", &x86[..])]);
+    let rows = ready_to_retire_rows(&baseline, &[("x64", &x64), ("x86", &x86)]);
     let grouped: Vec<(&str, &[String])> = rows
         .iter()
         .map(|group| (group.arch, group.entries.as_slice()))
@@ -1408,7 +1411,7 @@ fn ready_to_retire_rows_land_per_arch_never_hiding_a_retirement_behind_the_other
     );
     // An arch that never ran its cases — no binaries, no helper — answers
     // no rows of its own.
-    let x64_only = ready_to_retire_rows(&baseline, &[("x64", &x64[..])]);
+    let x64_only = ready_to_retire_rows(&baseline, &[("x64", &x64)]);
     assert_eq!(x64_only.len(), 1);
     assert_eq!(x64_only[0].arch, "x64");
 }

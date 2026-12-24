@@ -741,13 +741,10 @@ mod tests {
         unsafe { std::mem::transmute(ptr) }
     }
 
-    // SAFETY: all arguments are plain metadata; face_name is an owned Option<String>.
     fn font(state: &mut GdiState, height: i32, face_name: Option<String>) -> usize {
-        unsafe {
-            create_font(
-                state, height, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, face_name,
-            )
-        }
+        create_font(
+            state, height, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, face_name,
+        )
     }
 
     // ---------------------------------------------------------------------
@@ -760,7 +757,7 @@ mod tests {
 
         let dc = unsafe { create_compatible_dc(&mut state, 0) };
         let bitmap = unsafe { create_compatible_bitmap(&mut state, dc, 4, 4) };
-        let window_dc = unsafe { acquire_window_dc(&mut state, 0x4242, 20, 10) };
+        let window_dc = acquire_window_dc(&mut state, 0x4242, 20, 10);
 
         for handle in [dc, bitmap, window_dc] {
             assert!(handle >= GDI_HANDLE_BASE, "handle {handle} below base");
@@ -772,7 +769,7 @@ mod tests {
     #[test]
     fn window_dc_is_a_member_of_the_one_table() {
         let mut state = GdiState::default();
-        let hdc = unsafe { acquire_window_dc(&mut state, 0x111, 20, 10) };
+        let hdc = acquire_window_dc(&mut state, 0x111, 20, 10);
 
         let brush1 = unsafe { create_solid_brush(&mut state, 0x002040) };
         let brush2 = unsafe { create_solid_brush(&mut state, 0x004060) };
@@ -786,7 +783,7 @@ mod tests {
     #[test]
     fn window_dc_accepts_select_object_and_returns_previous_of_same_kind() {
         let mut state = GdiState::default();
-        let hdc = unsafe { acquire_window_dc(&mut state, 0x111, 20, 10) };
+        let hdc = acquire_window_dc(&mut state, 0x111, 20, 10);
 
         let font1 = font(&mut state, -12, Some("Consolas".into()));
         let font2 = font(&mut state, -30, None);
@@ -802,7 +799,7 @@ mod tests {
     #[test]
     fn select_object_rejects_foreign_handles_against_a_window_dc() {
         let mut state = GdiState::default();
-        let hdc = unsafe { acquire_window_dc(&mut state, 0x111, 20, 10) };
+        let hdc = acquire_window_dc(&mut state, 0x111, 20, 10);
         let other_dc = unsafe { create_compatible_dc(&mut state, 0) };
 
         assert_eq!(unsafe { select_object(&mut state, hdc, 0xDEAD) }, 0);
@@ -813,7 +810,7 @@ mod tests {
     #[test]
     fn delete_dc_fails_for_window_dcs_and_succeeds_for_memory_dcs() {
         let mut state = GdiState::default();
-        let window_dc = unsafe { acquire_window_dc(&mut state, 0x111, 20, 10) };
+        let window_dc = acquire_window_dc(&mut state, 0x111, 20, 10);
         let memory_dc = unsafe { create_compatible_dc(&mut state, 0) };
 
         assert_eq!(unsafe { delete_dc(&mut state, window_dc) }, BOOL::FALSE);
@@ -823,23 +820,23 @@ mod tests {
     #[test]
     fn release_window_dc_requires_the_acquiring_hwnd() {
         let mut state = GdiState::default();
-        let hdc = unsafe { acquire_window_dc(&mut state, 0x111, 20, 10) };
+        let hdc = acquire_window_dc(&mut state, 0x111, 20, 10);
         let memory_dc = unsafe { create_compatible_dc(&mut state, 0) };
 
-        assert!(!unsafe { release_window_dc(&mut state, hdc, 0x999) });
-        assert!(!unsafe { release_window_dc(&mut state, memory_dc, 0x111) });
-        assert!(unsafe { release_window_dc(&mut state, hdc, 0x111) });
+        assert!(!release_window_dc(&mut state, hdc, 0x999));
+        assert!(!release_window_dc(&mut state, memory_dc, 0x111));
+        assert!(release_window_dc(&mut state, hdc, 0x111));
         // A released DC is gone from the table: double release fails.
-        assert!(!unsafe { release_window_dc(&mut state, hdc, 0x111) });
+        assert!(!release_window_dc(&mut state, hdc, 0x111));
         assert_eq!(unsafe { select_object(&mut state, hdc, 1) }, 0);
     }
 
     #[test]
     fn destroying_a_window_drops_its_dcs_and_surface_from_the_table() {
         let mut state = GdiState::default();
-        let first = unsafe { acquire_window_dc(&mut state, 0x111, 20, 10) };
-        let second = unsafe { acquire_window_dc(&mut state, 0x111, 20, 10) };
-        let other = unsafe { acquire_window_dc(&mut state, 0x222, 20, 10) };
+        let first = acquire_window_dc(&mut state, 0x111, 20, 10);
+        let second = acquire_window_dc(&mut state, 0x111, 20, 10);
+        let other = acquire_window_dc(&mut state, 0x222, 20, 10);
         let memory = unsafe { create_compatible_dc(&mut state, 0) };
 
         // The window was destroyed without releasing its DCs: the records go
@@ -863,7 +860,7 @@ mod tests {
     #[test]
     fn released_records_report_the_documented_failure_with_last_error() {
         let mut state = GdiState::default();
-        let window_dc = unsafe { acquire_window_dc(&mut state, 0x111, 20, 10) };
+        let window_dc = acquire_window_dc(&mut state, 0x111, 20, 10);
         release_window_device_contexts(&mut state, 0x111);
 
         rine_types::last_error::set_last_error(rine_types::errors::ERROR_SUCCESS);
@@ -881,7 +878,7 @@ mod tests {
             rine_types::last_error::get_last_error(),
             rine_types::errors::ERROR_INVALID_HANDLE
         );
-        let live_dc = unsafe { acquire_window_dc(&mut state, 0x222, 20, 10) };
+        let live_dc = acquire_window_dc(&mut state, 0x222, 20, 10);
         assert_eq!(unsafe { delete_dc(&mut state, live_dc) }, BOOL::FALSE);
         assert_eq!(
             rine_types::last_error::get_last_error(),

@@ -539,7 +539,7 @@ mod tests {
         // BitBlt lands those pixels on the window DC's own surface.
         let mut state = GdiState::default();
         unsafe {
-            let mem = mem_dc_with_bitmap(&mut state, 0xFF00_00_FF);
+            let mem = mem_dc_with_bitmap(&mut state, 0xFF00_00FF);
             let win = acquire_window_dc(&mut state, 0x5500, 32, 32);
 
             assert_eq!(
@@ -569,7 +569,7 @@ mod tests {
                 for x in 4..20 {
                     assert_eq!(
                         window_pixel(&state, 0x5500, x, y),
-                        0xFF00_00_FF,
+                        0xFF00_00FF,
                         "pixel ({x},{y}) missed the blit"
                     );
                 }
@@ -631,10 +631,10 @@ mod tests {
         let cases: [(u32, u32); 8] = [
             (SRCCOPY, 0xFFCC_0000),     // the source pixel lands as-is
             (SRCAND, 0xFFCC_0000),      // green & white = green
-            (SRCINVERT, 0xFF33_FF_FF),  // green ^ white
+            (SRCINVERT, 0xFF33_FFFF),   // green ^ white
             (SRCPAINT, 0xFFFF_FFFF),    // green | white = white
             (SRCERASE, 0xFF00_0000),    // green & !white = black
-            (NOTSRCCOPY, 0xFF33_FF_FF), // !0x00CC00 = 0x33FFFF
+            (NOTSRCCOPY, 0xFF33_FFFF),  // !0x00CC00 = 0x33FFFF
             (NOTSRCERASE, 0xFF00_0000), // !(green | white) = black
             (DSTINVERT, 0xFF00_0000),   // !white = black
         ];
@@ -744,9 +744,9 @@ mod tests {
         // with the inverted destination.
         let mut state = GdiState::default();
         unsafe {
-            let mem = mem_dc_with_bitmap(&mut state, 0xFF00_00_CC);
+            let mem = mem_dc_with_bitmap(&mut state, 0xFF00_00CC);
             let win = acquire_window_dc(&mut state, 0x5530, 16, 16);
-            let brush = create_solid_brush(&mut state, 0x0000_BB_00); // COLORREF green
+            let brush = create_solid_brush(&mut state, 0x0000_BB00); // COLORREF green
             select_object(&mut state, win, brush);
 
             assert_eq!(
@@ -771,7 +771,7 @@ mod tests {
                 BOOL::TRUE
             );
             // The COLORREF green brush is the pattern: opaque green.
-            assert_eq!(window_pixel(&state, 0x5530, 0, 0), 0xFF00_BB_00);
+            assert_eq!(window_pixel(&state, 0x5530, 0, 0), 0xFF00_BB00);
 
             assert_eq!(
                 bit_blt(
@@ -842,7 +842,7 @@ mod tests {
                 BOOL::TRUE
             );
             // brush | !white = the brush color.
-            assert_eq!(window_pixel(&state, 0x5530, 0, 0), 0xFF00_BB_00);
+            assert_eq!(window_pixel(&state, 0x5530, 0, 0), 0xFF00_BB00);
         }
     }
 

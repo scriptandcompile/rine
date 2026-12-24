@@ -586,10 +586,10 @@ mod tests {
         let _guard = SIGNAL_TEST_LOCK.lock().unwrap();
         let sig = libc::SIGUSR1;
 
-        let previous = signal(sig, libc::SIG_IGN as usize);
-        let returned_previous = signal(sig, libc::SIG_DFL as usize);
+        let previous = signal(sig, libc::SIG_IGN);
+        let returned_previous = signal(sig, libc::SIG_DFL);
 
-        assert_eq!(returned_previous, libc::SIG_IGN as usize);
+        assert_eq!(returned_previous, libc::SIG_IGN);
 
         signal(sig, previous);
     }
@@ -602,9 +602,9 @@ mod tests {
             *errno_location() = 0;
         }
 
-        let result = signal(-1, libc::SIG_DFL as usize);
+        let result = signal(-1, libc::SIG_DFL);
 
-        assert_eq!(result, libc::SIG_ERR as usize);
+        assert_eq!(result, libc::SIG_ERR);
         assert_eq!(unsafe { *errno_location() }, libc::EINVAL);
     }
 

@@ -18,7 +18,6 @@ fn fixture_path(rel: &str) -> PathBuf {
 
 fn load_fixture(arch: &str, name: &str) -> ParsedPe {
     let exe = fixture_path(&format!("{arch}/{name}.exe", name = name));
-    let exe = PathBuf::from(exe);
     assert!(exe.exists(), "missing fixture: {}", exe.display());
     ParsedPe::load(&exe).expect("failed to parse fixture PE")
 }

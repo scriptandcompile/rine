@@ -142,8 +142,8 @@ mod tests {
     #[test]
     fn fill_sets_every_pixel() {
         let mut surface = Surface::new(2, 2).unwrap();
-        surface.fill(0xFF00_00_FF);
-        assert!(surface.pixels().iter().all(|&p| p == 0xFF00_00_FF));
+        surface.fill(0xFF00_00FF);
+        assert!(surface.pixels().iter().all(|&p| p == 0xFF00_00FF));
     }
 
     #[test]

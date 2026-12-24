@@ -3010,7 +3010,7 @@ mod tests {
             &TEST_ABI,
         );
         let address = match found {
-            LookupResult::Found(func) => unsafe { std::mem::transmute::<WinApiFunc, usize>(func) },
+            LookupResult::Found(func) => func as usize,
             other => panic!("the ordinal import answers the mapped image, not {other:?}"),
         };
         assert_eq!(address, base + 0x700);

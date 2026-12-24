@@ -438,7 +438,7 @@ mod tests {
             let ss = host_slot_size();
             let fmt = b"hello %s\0";
             let s = b"world\0";
-            let ptr: usize = s.as_ptr() as *const u8 as usize;
+            let ptr: usize = s.as_ptr() as usize;
             let mut buf = [0u8; 64];
             let result = unsafe {
                 rine_user32_wsprintf_a(
@@ -496,7 +496,7 @@ mod tests {
             let ss = host_slot_size();
             let fmt = b"%s = %d\0";
             let name = b"answer\0";
-            let s_ptr: usize = name.as_ptr() as *const u8 as usize;
+            let s_ptr: usize = name.as_ptr() as usize;
             let int_val: i32 = 42;
             let slot_size = ss as usize;
             let mut slot_storage = vec![0u8; slot_size * 2];

@@ -290,6 +290,30 @@ pub unsafe fn fputwc_to_stream(c: u16, stream: *const c_void) -> u32 {
     c as u32
 }
 
+/// Write a null-terminated string to stdout, followed by a newline. This is a simple wrapper around libc::puts
+/// that checks for null pointers and returns EOF on error, mimicking the behavior of the standard C library function.
+///
+/// # Arguments
+/// - `s` must be a valid pointer to a null-terminated C string.
+///   If `s` is null, the function will return EOF and will not attempt to write anything to stdout.
+///
+/// # Safety
+/// - `s` must point to a valid null-terminated C string.
+///   The caller must ensure that `s` is not null and that it points to a valid string in memory.
+///
+/// # Returns
+/// - On success, returns a non-negative integer (the number of characters written, excluding the null terminator).
+/// - If `s` is null, returns EOF (-1) and does not attempt to write anything to stdout.
+/// - If an error occurs while writing to stdout, the behavior is implementation-defined, but this function will
+///   return the result of libc::puts, which typically returns EOF.
+#[inline]
+pub unsafe fn puts_to_stdout(s: *const c_char) -> c_int {
+    if s.is_null() {
+        return libc::EOF;
+    }
+    unsafe { libc::puts(s) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,7 +326,7 @@ mod tests {
 
     #[test]
     fn fputwc_ascii_to_dev_null() {
-        let fd = unsafe { libc::open("/dev/null\0".as_ptr().cast(), libc::O_WRONLY) };
+        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) };
         assert!(fd >= 0);
         let stream = &fd as *const i32 as *const c_void;
         let result = unsafe { fputwc_to_stream(b'x' as u16, stream) };
@@ -312,7 +336,7 @@ mod tests {
 
     #[test]
     fn fputwc_non_ascii_to_dev_null() {
-        let fd = unsafe { libc::open("/dev/null\0".as_ptr().cast(), libc::O_WRONLY) };
+        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) };
         assert!(fd >= 0);
         let stream = &fd as *const i32 as *const c_void;
         // U+00E9 LATIN SMALL LETTER E WITH ACUTE (é)
@@ -323,7 +347,7 @@ mod tests {
 
     #[test]
     fn fputwc_surrogate_replaced() {
-        let fd = unsafe { libc::open("/dev/null\0".as_ptr().cast(), libc::O_WRONLY) };
+        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) };
         assert!(fd >= 0);
         let stream = &fd as *const i32 as *const c_void;
         // Unpaired surrogate 0xD800 is not a valid Unicode scalar value
@@ -351,7 +375,7 @@ mod tests {
 
     #[test]
     fn write_wide_format_to_dev_null() {
-        let fd = unsafe { libc::open("/dev/null\0".as_ptr().cast(), libc::O_WRONLY) };
+        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) };
         assert!(fd >= 0);
         let stream = &fd as *const i32 as *const c_void;
         let wide: Vec<u16> = "hello\0".encode_utf16().collect();
@@ -362,7 +386,7 @@ mod tests {
 
     #[test]
     fn write_wide_empty_string_returns_zero() {
-        let fd = unsafe { libc::open("/dev/null\0".as_ptr().cast(), libc::O_WRONLY) };
+        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) };
         assert!(fd >= 0);
         let stream = &fd as *const i32 as *const c_void;
         let wide: Vec<u16> = "\0".encode_utf16().collect();
@@ -370,28 +394,4 @@ mod tests {
         assert!(result >= 0);
         unsafe { libc::close(fd) };
     }
-}
-
-/// Write a null-terminated string to stdout, followed by a newline. This is a simple wrapper around libc::puts
-/// that checks for null pointers and returns EOF on error, mimicking the behavior of the standard C library function.
-///
-/// # Arguments
-/// - `s` must be a valid pointer to a null-terminated C string.
-///   If `s` is null, the function will return EOF and will not attempt to write anything to stdout.
-///
-/// # Safety
-/// - `s` must point to a valid null-terminated C string.
-///   The caller must ensure that `s` is not null and that it points to a valid string in memory.
-///
-/// # Returns
-/// - On success, returns a non-negative integer (the number of characters written, excluding the null terminator).
-/// - If `s` is null, returns EOF (-1) and does not attempt to write anything to stdout.
-/// - If an error occurs while writing to stdout, the behavior is implementation-defined, but this function will
-///   return the result of libc::puts, which typically returns EOF.
-#[inline]
-pub unsafe fn puts_to_stdout(s: *const c_char) -> c_int {
-    if s.is_null() {
-        return libc::EOF;
-    }
-    unsafe { libc::puts(s) }
 }

@@ -374,7 +374,7 @@ mod tests {
                 extent.cy
             );
 
-            assert_eq!(release_window_dc(&mut state, dc, 0x1234), true);
+            assert!(release_window_dc(&mut state, dc, 0x1234));
             // The window's surface outlives its DCs: it survives the
             // release and belongs to the window until it is destroyed.
             assert!(state.window_surface(0x1234).is_some());
