@@ -257,8 +257,8 @@ impl GuestSession {
     /// The answer names its format version and the cap it obeyed. Guest
     /// memory bytes never ride it. Call it from a driver thread while the
     /// run is in flight: the provider store folds the run's alloc/free
-    /// traffic as it happens, and stays process-wide until roadmap R10
-    /// moves it inside the session. Requires the `dev` feature.
+    /// traffic as it happens, into the rows this session owns (issue #90,
+    /// roadmap R10c). Requires the `dev` feature.
     #[cfg(feature = "dev")]
     pub fn query_region_map(
         &self,
@@ -266,7 +266,7 @@ impl GuestSession {
     ) -> rine_channel::RegionMapAnswer {
         match query {
             rine_channel::StateQuery::RegionMap { max_rows } => {
-                crate::state::region_map_answer(max_rows)
+                crate::state::region_map_answer(&self.session_state, max_rows)
             }
             rine_channel::StateQuery::HandleTable { .. } => {
                 panic!(
@@ -296,9 +296,9 @@ impl GuestSession {
     /// obeyed. The fold drops a handle the moment the run closes it, so
     /// a query issued after a `CloseHandle` answers without the handle.
     /// Call it from a driver thread while the run is in flight: the
-    /// provider store folds the run's handle traffic as it happens, and
-    /// stays process-wide until roadmap R10 moves it inside the session.
-    /// Requires the `dev` feature.
+    /// provider store folds the run's handle traffic as it happens, into
+    /// the rows this session owns (issue #90, roadmap R10c). Requires the
+    /// `dev` feature.
     #[cfg(feature = "dev")]
     pub fn query_handle_table(
         &self,
@@ -309,7 +309,7 @@ impl GuestSession {
                 panic!("the handle-table method answers no region-map query: ask query_region_map")
             }
             rine_channel::StateQuery::HandleTable { max_rows } => {
-                crate::state::handle_table_answer(max_rows)
+                crate::state::handle_table_answer(&self.session_state, max_rows)
             }
             rine_channel::StateQuery::Threads { .. }
             | rine_channel::StateQuery::Children { .. }
@@ -335,14 +335,14 @@ impl GuestSession {
     /// budget; rows order by thread id and cap at that budget. The answer
     /// names its format version and the cap it obeyed. Call it from a
     /// driver thread while the run is in flight: the provider store folds
-    /// the run's thread traffic as it happens, and stays process-wide
-    /// until roadmap R10 moves it inside the session. Requires the `dev`
+    /// the run's thread traffic as it happens, into the rows this session
+    /// owns (issue #90, roadmap R10c). Requires the `dev`
     /// feature.
     #[cfg(feature = "dev")]
     pub fn query_threads(&self, query: rine_channel::StateQuery) -> rine_channel::ThreadsAnswer {
         match query {
             rine_channel::StateQuery::Threads { max_rows } => {
-                crate::state::threads_answer(max_rows)
+                crate::state::threads_answer(&self.session_state, max_rows)
             }
             _ => panic!(
                 "the threads method answers no region-map, handle-table or child query: \
@@ -360,14 +360,14 @@ impl GuestSession {
     /// handle value and cap at that budget. The answer names its format
     /// version and the cap it obeyed. Call it from a driver thread while
     /// the run is in flight: the provider store folds the run's
-    /// `CreateProcess` handle traffic as it happens, and stays
-    /// process-wide until roadmap R10 moves it inside the session.
+    /// `CreateProcess` handle traffic as it happens, into the rows this
+    /// session owns (issue #90, roadmap R10c).
     /// Requires the `dev` feature.
     #[cfg(feature = "dev")]
     pub fn query_children(&self, query: rine_channel::StateQuery) -> rine_channel::ChildrenAnswer {
         match query {
             rine_channel::StateQuery::Children { max_rows } => {
-                crate::state::children_answer(max_rows)
+                crate::state::children_answer(&self.session_state, max_rows)
             }
             _ => panic!(
                 "the children method answers no region-map, handle-table or thread query: \
@@ -383,13 +383,13 @@ impl GuestSession {
     /// and cap at that budget. The answer names its format version and the
     /// cap it obeyed. Call it from a driver thread while the run is in
     /// flight: the provider store folds the run's TLS traffic as it
-    /// happens, and stays process-wide until roadmap R10 moves it inside
-    /// the session. Requires the `dev` feature.
+    /// happens, into the rows this session owns (issue #90, roadmap
+    /// R10c). Requires the `dev` feature.
     #[cfg(feature = "dev")]
     pub fn query_tls_slots(&self, query: rine_channel::StateQuery) -> rine_channel::TlsSlotsAnswer {
         match query {
             rine_channel::StateQuery::TlsSlots { max_rows } => {
-                crate::state::tls_slots_answer(max_rows)
+                crate::state::tls_slots_answer(&self.session_state, max_rows)
             }
             _ => panic!(
                 "the TLS-slots method answers no region-map, handle-table, thread or child \
@@ -411,7 +411,9 @@ impl GuestSession {
     #[cfg(feature = "dev")]
     pub fn query_teb_peb(&self, query: rine_channel::StateQuery) -> rine_channel::TebPebAnswer {
         match query {
-            rine_channel::StateQuery::TebPeb {} => crate::state::teb_peb_answer(),
+            rine_channel::StateQuery::TebPeb {} => {
+                crate::state::teb_peb_answer(&self.session_state)
+            }
             _ => panic!(
                 "the fake TEB/PEB method answers no row-budgeted query: \
                  ask query_region_map, query_handle_table, query_threads, query_children or query_tls_slots"
@@ -428,14 +430,14 @@ impl GuestSession {
     /// it obeyed. The fold drops a window the moment the run destroys it,
     /// so a query issued after a `DestroyWindow` answers without it. Call
     /// it from a driver thread while the run is in flight: the provider
-    /// store folds the run's window traffic as it happens, and stays
-    /// process-wide until roadmap R10 moves it inside the session.
+    /// store folds the run's window traffic as it happens, into the rows
+    /// this session owns (issue #90, roadmap R10c).
     /// Requires the `dev` feature.
     #[cfg(feature = "dev")]
     pub fn query_windows(&self, query: rine_channel::StateQuery) -> rine_channel::WindowsAnswer {
         match query {
             rine_channel::StateQuery::Windows { max_rows } => {
-                crate::state::windows_answer(max_rows)
+                crate::state::windows_answer(&self.session_state, max_rows)
             }
             _ => panic!(
                 "the windows method answers no region-map, handle-table, thread, child, \
@@ -463,7 +465,7 @@ impl GuestSession {
     ) -> rine_channel::GdiObjectsAnswer {
         match query {
             rine_channel::StateQuery::GdiObjects { max_rows } => {
-                crate::state::gdi_objects_answer(max_rows)
+                crate::state::gdi_objects_answer(&self.session_state, max_rows)
             }
             _ => panic!(
                 "the GDI objects method answers no region-map, handle-table, thread, child, \
@@ -1029,24 +1031,30 @@ impl GuestSession {
                 let listener = rine_channel::DevReceiver::listen(&socket_path).ok();
                 let (done_tx, done_rx) = std::sync::mpsc::channel();
                 let relay_path = socket_path.clone();
+                // The rows the helper streams fold into this session's
+                // store (issue #90, roadmap R10c): the relaying session
+                // owns them, and the launcher's other rows answer beside
+                // them in its typed queries.
+                let provider_state = self.session_state.clone();
                 let relay = std::thread::spawn(move || {
                     // A bind failure keeps the run, as always telemetry never
                     // sinks a run: the helper's sender retries its connect
                     // beside the socket, gives up, and the run streams no
                     // events beyond the launcher's in-process ones. The
                     // accept beat ends that give-up in a minute, not forever.
-                    if let Some(listener) = listener {
-                        if let Ok(mut receiver) =
+                    if let Some(listener) = listener
+                        && let Ok(mut receiver) =
                             rine_channel::DevReceiver::from_listener(listener, &relay_path)
-                        {
-                            while let Ok(event) = receiver.recv() {
-                                // Rows the helper streams fold into the
-                                // session's state provider beside the sinks:
-                                // the driver's region-map queries keep their
-                                // live rows through the relay (issue #72).
-                                crate::state::fold_relayed_event(&event);
-                                bridge.send(&event);
-                            }
+                    {
+                        while let Ok(event) = receiver.recv() {
+                            // Rows the helper streams fold into the
+                            // session's state provider beside the
+                            // sinks: the driver's region-map queries
+                            // keep their live rows through the relay
+                            // (issue #72), into the store this session
+                            // owns (issue #90, roadmap R10c).
+                            crate::state::fold_relayed_event(&provider_state, &event);
+                            bridge.send(&event);
                         }
                     }
                     let _ = done_tx.send(());

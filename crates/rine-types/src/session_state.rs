@@ -1,8 +1,10 @@
 //! The per-session state bundle (issue #87, roadmap R10b): one
 //! [`SessionState`] holding the kernel handle space, the TLS slot index
 //! space and — since issue #88 — the region table, default heap, module
-//! table and plugin image registry, and — since issue #89 — the spoofed
-//! Windows version a single guest run answers from.
+//! table and plugin image registry, — since issue #89 — the spoofed
+//! Windows version a single guest run answers from, and — since issue
+//! #90 — the state provider's row tables the run's dev traffic folds
+//! into.
 //!
 //! The session owns one bundle per run and installs it beside the run's
 //! claim on the process; every runtime image — the host binary and each
@@ -23,7 +25,7 @@
 //! module table, the plugin image registry and the spoofed Windows
 //! version, each reaching its rows through a type-keyed cell
 //! ([`SessionState::cell`], issues #88 and #89, roadmap R10b). The
-//! provider tables key by session with issue #90.
+//! provider's row tables joined them with issue #90 (roadmap R10c).
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -75,11 +77,12 @@ impl TlsSlots {
 pub struct SessionState {
     handle_table: HandleTable,
     tls: Mutex<TlsSlots>,
-    // The R10b family cells: the region table, module table, default
-    // heap and plugin image registry live in crates above this one and
-    // reach the bundle through [`SessionState::cell`], keyed by their own
-    // type. A cell's rows live in the bundle exactly like the handle
-    // space and TLS slots, and stay in the map until the bundle drops.
+    // The family cells: the region table, module table, default heap,
+    // plugin image registry and the dev state provider's row tables
+    // (issues #88 and #90) live in crates above this one and reach the
+    // bundle through [`SessionState::cell`], keyed by their own type. A
+    // cell's rows live in the bundle exactly like the handle space and
+    // TLS slots, and stay in the map until the bundle drops.
     cells: RwLock<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
 }
 
@@ -355,8 +358,9 @@ fn active_session_state() -> Option<&'static SessionState> {
 /// this image's private bundle where no host accessor resolves — unit
 /// tests, statically linked tools, and the x86 helper's provider images
 /// before the helper installs a bundle keep today's process-static
-/// behavior.
-fn session_state_or_local() -> &'static SessionState {
+/// behavior. Public since issue #90: the state provider's fold seams
+/// reach the running session's rows through here.
+pub fn session_state_or_local() -> &'static SessionState {
     active_session_state().unwrap_or_else(local_session_state)
 }
 

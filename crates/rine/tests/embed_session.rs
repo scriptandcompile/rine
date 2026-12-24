@@ -992,13 +992,10 @@ const REGION_CHILD_TEST: &str = "embedded_region_query_child_run";
 /// JSON, where the parent reads them.
 #[test]
 fn embedded_region_query_child_run() {
-    // The interim global-state rule: the run stages process-wide
-    // registries and takes the process's one slot for the global dev
-    // hook, so this serializes beside every other in-process embed test.
-    let _lane = SESSION_PROCESS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
+    // Issue #90 (roadmap R10c): the provider's rows belong to the session
+    // whose run folded them, so this state-query lane no longer pins the
+    // interim process mutex. The re-exec child runs this session alone,
+    // and its driver thread answers its own session's rows.
     let Some(guest) = std::env::var_os("RINE_EMBED_REGION_GUEST") else {
         // The harness ran this lane helper on its own: no parent asked for
         // a child run, so there is nothing to run.
@@ -1232,13 +1229,10 @@ const REGION_RECORD_CHILD_TEST: &str = "embedded_region_record_child_run";
 /// the guest printed.
 #[test]
 fn embedded_region_record_child_run() {
-    // The interim global-state rule: the run stages process-wide
-    // registries and takes the process's one slot for the global dev
-    // hook, so this serializes beside every other in-process embed test.
-    let _lane = SESSION_PROCESS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
+    // Issue #90 (roadmap R10c): the provider's rows belong to the session
+    // whose run folded them, so this state-query lane no longer pins the
+    // interim process mutex. The re-exec child runs this session alone,
+    // and its driver thread answers its own session's rows.
     let Some(guest) = std::env::var_os("RINE_EMBED_REGION_RECORD_GUEST") else {
         // The harness ran this lane helper on its own: no parent asked for
         // a child run, so there is nothing to run.
@@ -1458,11 +1452,10 @@ const HANDLE_CHILD_TEST: &str = "embedded_handle_query_child_run";
 /// the lane's JSON, where the parent reads them.
 #[test]
 fn embedded_handle_query_child_run() {
-    // The interim global-state rule, as for every in-process embed test.
-    let _lane = SESSION_PROCESS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
+    // Issue #90 (roadmap R10c): the provider's rows belong to the session
+    // whose run folded them, so this state-query lane no longer pins the
+    // interim process mutex. The re-exec child runs this session alone,
+    // and its driver thread answers its own session's rows.
     let Some(guest) = std::env::var_os("RINE_EMBED_HANDLE_GUEST") else {
         // The harness ran this lane helper on its own: no parent asked for
         // a child run, so there is nothing to run.
@@ -1680,11 +1673,10 @@ const STATE_CHILD_TEST: &str = "embedded_state_query_child_run";
 /// JSON, where the parent reads them.
 #[test]
 fn embedded_state_query_child_run() {
-    // The interim global-state rule, as for every in-process embed test.
-    let _lane = SESSION_PROCESS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
+    // Issue #90 (roadmap R10c): the provider's rows belong to the session
+    // whose run folded them, so this state-query lane no longer pins the
+    // interim process mutex. The re-exec child runs this session alone,
+    // and its driver thread answers its own session's rows.
     let Some(guest) = std::env::var_os("RINE_EMBED_STATE_GUEST") else {
         // The harness ran this lane helper on its own: no parent asked for
         // a child run, so there is nothing to run.
@@ -2077,11 +2069,10 @@ const TLS_CHILD_TEST: &str = "embedded_tls_query_child_run";
 /// the lane's JSON, where the parent reads them.
 #[test]
 fn embedded_tls_query_child_run() {
-    // The interim global-state rule, as for every in-process embed test.
-    let _lane = SESSION_PROCESS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
+    // Issue #90 (roadmap R10c): the provider's rows belong to the session
+    // whose run folded them, so this state-query lane no longer pins the
+    // interim process mutex. The re-exec child runs this session alone,
+    // and its driver thread answers its own session's rows.
     let Some(guest) = std::env::var_os("RINE_EMBED_TLS_GUEST") else {
         // The harness ran this lane helper on its own: no parent asked for
         // a child run, so there is nothing to run.
@@ -2347,11 +2338,10 @@ const WINDOW_GDI_CHILD_TEST: &str = "window_gdi_query_child_run";
 /// where the parent reads them.
 #[test]
 fn window_gdi_query_child_run() {
-    // The interim global-state rule, as for every in-process embed test.
-    let _lane = SESSION_PROCESS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
+    // Issue #90 (roadmap R10c): the provider's rows belong to the session
+    // whose run folded them, so this state-query lane no longer pins the
+    // interim process mutex. The re-exec child runs this session alone,
+    // and its driver thread answers its own session's rows.
     let Some(guest) = std::env::var_os("RINE_EMBED_WINDOW_GDI_GUEST") else {
         // The harness ran this lane helper on its own: no parent asked for
         // a child run, so there is nothing to run.

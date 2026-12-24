@@ -140,22 +140,25 @@ carry exactly one row in "Statics that stay process-wide" below.
 
 ## State-provider tables (dev bridge)
 
-The dev bridge's provider tables fold the run's registry traffic into rows
-the dev socket answers (issue #73's pattern). Today their lanes key by
-host-local flag so the launcher and the x86 helper keep disjoint rows; R10c
-keys the rows by owning session instead, and rows relayed from the helper
-fold into the session that relayed them.
+The dev bridge's provider tables fold the run's traffic into rows the dev
+socket answers (issue #73's pattern). They now live in the session's
+state bundle as one `ProviderStore` cell (issue #90, roadmap R10c): the
+cell keys the rows to the session that owns the run, the (host-local,
+key) lanes inside each table keep the launcher's address space and the
+x86 helper's separate, and rows relayed from the helper fold into the
+relaying session's store, where that session's typed queries and
+dev-socket query frames answer them beside its own.
 
 | Static | Module | What it records | Disposition |
 |---|---|---|---|
-| `MEMORY_REGIONS` | `crates/rine-dev-bridge/src/provider.rs` | Region rows folded from the run's alloc/free traffic | per-session (R10c) |
-| `HANDLE_TABLE` (bridge) | same file | Kernel-handle rows, with the kind naming the handle space | per-session (R10c) |
-| `WINDOW_TABLE` | same file | Window rows folded from the run's window traffic | per-session (R10c) |
-| `GDI_TABLE` | same file | GDI object rows folded from the run's object traffic | per-session (R10c) |
-| `THREAD_TABLE` | same file | Thread rows stamped beside the run's `GetCurrentThreadId` answers | per-session (R10c) |
-| `CHILD_TABLE` | same file | Child-process rows folded from `CreateProcess` handle traffic | per-session (R10c) |
-| `TLS_TABLE` | same file | Allocated TLS slot indices | per-session (R10c) |
-| `FAKE_BLOCKS` | same file | The run's fake TEB/PEB block addresses | per-session (R10c) |
+| `MEMORY_REGIONS` | `crates/rine-dev-bridge/src/provider.rs` | Region rows folded from the run's alloc/free traffic | moved into the bundle as the `ProviderStore` cell (R10c, issue #90); no process-wide static remains |
+| `HANDLE_TABLE` (bridge) | same file | Kernel-handle rows, with the kind naming the handle space | same fold |
+| `WINDOW_TABLE` | same file | Window rows folded from the run's window traffic | same fold |
+| `GDI_TABLE` | same file | GDI object rows folded from the run's object traffic | same fold |
+| `THREAD_TABLE` | same file | Thread rows stamped beside the run's `GetCurrentThreadId` answers | same fold |
+| `CHILD_TABLE` | same file | Child-process rows folded from `CreateProcess` handle traffic | same fold |
+| `TLS_TABLE` | same file | Allocated TLS slot indices | same fold |
+| `FAKE_BLOCKS` | same file | The run's fake TEB/PEB block addresses | same fold |
 
 ## The session's state bundle (R10b, issue #87)
 
@@ -167,7 +170,7 @@ of how they get there:
 | `ACTIVE_SESSION_STATE` | `crates/rine-types/src/session_state.rs` | The install slot holding the active session's bundle, so the host's `rine_session_state_acquire` accessor hands it out | process-wide (the one install slot the family keeps; it addresses no handle space itself, and the session owns what it points at) |
 | `LOCAL_SESSION_STATE` | same file (fn-local) | This image's private bundle, standing in for the retired R10b statics where no host accessor resolves: unit tests, statically linked tools, and provider images the host never installs a run for | process-wide (fallback of the retired statics) |
 | `LOCATED` (session accessor) | same file (fn-local) | This image's resolved pointer to the host's session accessor | already threaded (accessor seam over `ACTIVE_SESSION_STATE`; the bundle address itself is never cached, so the answer follows the installed session) |
-| `cells` (`SessionState`'s type-keyed map) | same file | The bundle's family cells: the region table, default heap, module table, plugin image registry and spoofed Windows version, each family naming its rows with its own cell type (`SessionState::cell`) | the bundle owns it (R10b, issues #88 and #89); no process-wide static remains for the family |
+| `cells` (`SessionState`'s type-keyed map) | same file | The bundle's family cells: the region table, default heap, module table, plugin image registry, spoofed Windows version and the dev state provider's row tables, each family naming its rows with its own cell type (`SessionState::cell`) | the bundle owns it (R10b, issues #88 and #89; R10c, issue #90); no process-wide static remains for the family |
 
 ## Statics that stay process-wide (named reasons)
 

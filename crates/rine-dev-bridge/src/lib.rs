@@ -161,21 +161,38 @@ impl DevEventSink for SocketSender {
 /// owns, in the very structs the embedding lane returns. A query this
 /// runtime does not know names here its reason, and the reader writes
 /// that refusal back instead of dropping it.
+///
+/// The rows answered are the running session's own (issue #90, roadmap
+/// R10c): while a session owns the run, the query answers from the
+/// store of the bundle that session installed; where no host accessor
+/// resolves, it answers from the store of this image's private bundle,
+/// and the x86 helper answers from the store of the bundle its own run
+/// installs.
 fn answer_state_query(query: StateQuery) -> Result<StateAnswer, String> {
+    let session = rine_types::session_state::session_state_or_local();
     match query {
         StateQuery::RegionMap { max_rows } => {
-            Ok(StateAnswer::RegionMap(region_map_answer(max_rows)))
+            Ok(StateAnswer::RegionMap(region_map_answer(session, max_rows)))
         }
-        StateQuery::HandleTable { max_rows } => {
-            Ok(StateAnswer::HandleTable(handle_table_answer(max_rows)))
+        StateQuery::HandleTable { max_rows } => Ok(StateAnswer::HandleTable(handle_table_answer(
+            session,
+            max_rows,
+        ))),
+        StateQuery::Threads { max_rows } => {
+            Ok(StateAnswer::Threads(threads_answer(session, max_rows)))
         }
-        StateQuery::Threads { max_rows } => Ok(StateAnswer::Threads(threads_answer(max_rows))),
-        StateQuery::Children { max_rows } => Ok(StateAnswer::Children(children_answer(max_rows))),
-        StateQuery::TlsSlots { max_rows } => Ok(StateAnswer::TlsSlots(tls_slots_answer(max_rows))),
-        StateQuery::TebPeb {} => Ok(StateAnswer::TebPeb(teb_peb_answer())),
-        StateQuery::Windows { max_rows } => Ok(StateAnswer::Windows(windows_answer(max_rows))),
+        StateQuery::Children { max_rows } => {
+            Ok(StateAnswer::Children(children_answer(session, max_rows)))
+        }
+        StateQuery::TlsSlots { max_rows } => {
+            Ok(StateAnswer::TlsSlots(tls_slots_answer(session, max_rows)))
+        }
+        StateQuery::TebPeb {} => Ok(StateAnswer::TebPeb(teb_peb_answer(session))),
+        StateQuery::Windows { max_rows } => {
+            Ok(StateAnswer::Windows(windows_answer(session, max_rows)))
+        }
         StateQuery::GdiObjects { max_rows } => {
-            Ok(StateAnswer::GdiObjects(gdi_objects_answer(max_rows)))
+            Ok(StateAnswer::GdiObjects(gdi_objects_answer(session, max_rows)))
         }
     }
 }
