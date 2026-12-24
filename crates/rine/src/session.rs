@@ -31,14 +31,15 @@
 //! Running the session diverges into the guest: entry-onward, the guest's
 //! own exit ends the process with the guest's exit code through the exit
 //! seam. Config, architecture-probe, PE-parse and import-resolution failures
-//! come back as typed errors before any process exits. Until roadmap R10
-//! moves the registries per-session, one process runs one guest: the
-//! registries a run stages are process-wide, so a process that ran a guest
-//! rejects a second run attempt by name.
+//! come back as typed errors before any process exits. The registries a run
+//! stages live in the session's state bundle (roadmap R10), so an attempt
+//! that fails before entry hands the process no state. The next attempt
+//! installs its own fresh bundle and answers fresh state. An entered guest
+//! still ends the process at the exit seam: process-per-guest stays the
+//! isolation boundary (issue #66, roadmap R7).
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 #[cfg(feature = "dev")]
 use rine_dev_bridge::{imports_resolved_event, pe_loaded_event};
@@ -101,11 +102,11 @@ pub struct GuestSession {
     record_destination: Option<Destination>,
     /// The state bundle this session owns for its run (issue #87, roadmap
     /// R10b): the run's kernel handle space and TLS slot index space. The
-    /// run installs it beside its claim on the process, and every runtime
-    /// image — the host binary and each dlopen'd provider image — reaches
-    /// it through the host's `rine_session_state_acquire` accessor, so a
-    /// second attempt in one process answers fresh handles and TLS indices
-    /// rather than a process static the first attempt left behind.
+    /// run installs it as its own, and every runtime image — the host
+    /// binary and each dlopen'd provider image — reaches it through the
+    /// host's `rine_session_state_acquire` accessor, so a second attempt
+    /// in one process answers fresh handles and TLS indices rather than
+    /// a process static the first attempt left behind.
     session_state: Arc<SessionState>,
     /// The in-process dev sink the driver registered (issue #67, roadmap
     /// R7c). Debug names only whether a sink is registered, not which
@@ -515,9 +516,14 @@ impl GuestSession {
     /// exits.
     ///
     /// The session validates its canonical environment at startup (issue
-    /// #54) and arms its hang budget (issue #53) at its own exec seam. A
-    /// process that ran a guest rejects a second attempt: the registries a
-    /// run stages are process-wide until roadmap R10 moves them per-session.
+    /// #54) and arms its hang budget (issue #53) at its own exec seam. An
+    /// attempt that fails before entry hands the process no state: the
+    /// registries a run stages live in the session's state bundle
+    /// (roadmap R10), and the bundle retires with the session that
+    /// installed it. So the process may attempt another run after one
+    /// fails, and the attempt that follows installs its own fresh bundle.
+    /// An entered guest still ends the process at the exit seam:
+    /// process-per-guest stays the isolation boundary (issue #66, R7).
     pub fn run(&self) -> Result<std::convert::Infallible, SessionError> {
         info!(exe = %self.guest_path.display(), "loading PE");
 
@@ -529,22 +535,13 @@ impl GuestSession {
         rine_types::canonical_env::canonical_environment_from_environment()
             .map_err(SessionError::CanonicalEnvironment)?;
 
-        // Once a run has claimed the process, this process never loads a
-        // second guest: the DLL registry and the run record's staging slot
-        // still answer the wrong run. (Issue #89 moved the version globals
-        // into the session's bundle, so they left this list of reasons.)
-        if let Some(first_run) = Self::claim_or_reject(&self.guest_path) {
-            return Err(SessionError::GuestAlreadyRan {
-                guest: self.guest_path.clone(),
-                first_run,
-            });
-        }
-
-        // The run's state bundle goes in beside the claim (issue #87,
-        // roadmap R10b): the kernel handle space and the TLS slot index
-        // space answer from it, never a process static. A refused attempt
-        // installs nothing, and the attempt that follows a rejected one
-        // installs its own fresh bundle, so the second run sees fresh
+        // The run's state bundle goes in as its own (issue #87, roadmap
+        // R10b; issue #93 retired the run-claim guard whose claim this
+        // install used to ride beside):
+        // the kernel handle space and the TLS slot index space answer
+        // from it, never a process static. A failed attempt retires its
+        // bundle with the session that installed it, and the attempt that
+        // follows installs its own fresh one, so the retry answers fresh
         // handle values and TLS indices.
         rine_types::session_state::install_session_state(&self.session_state);
 
@@ -646,12 +643,12 @@ impl GuestSession {
         );
 
         // The spoofed Windows version lands in the run's session state
-        // bundle (issue #89, roadmap R10b), beside the claim and bundle the
-        // run just installed: every `GetVersionEx`, `RtlGetVersion` and
-        // `GetVersion` the guest calls answers this config's version and no
-        // other run's. It lands on the first line after the config, so the
+        // bundle (issue #89, roadmap R10b), beside the bundle the run just
+        // installed: every `GetVersionEx`, `RtlGetVersion` and `GetVersion`
+        // the guest calls answers this config's version and no other
+        // run's. It lands on the first line after the config, so the
         // loader steps and guest entry that follow all answer one spoof,
-        // and the attempt that follows claims its own fresh bundle and
+        // and the attempt that follows installs its own fresh bundle and
         // spoofs for its own config.
         subsys::version::init_version(app_config.windows_version);
 
@@ -950,21 +947,6 @@ impl GuestSession {
         std::process::exit(exit_code);
     }
 
-    /// The first session run claims the process; a later attempt learns it is
-    /// second, with the first run's guest path named back. Owner: this
-    /// module's static below; roadmap R10 lifts the guard once the
-    /// registries live inside the session.
-    fn claim_or_reject(guest: &std::path::Path) -> Option<PathBuf> {
-        let mut claimed = FIRST_SESSION_RUN
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(first_run) = claimed.as_ref() {
-            return Some(first_run.clone());
-        }
-        *claimed = Some(guest.to_path_buf());
-        None
-    }
-
     /// Route an x86 guest to the 32-bit helper runtime, handing it the same
     /// inputs the session holds: the guest's args, the config arriving as a
     /// file the helper reads whole (a typed config materialized for the
@@ -1181,17 +1163,6 @@ impl GuestSession {
     }
 }
 
-// The process runs one guest: set once the first session run begins staging
-// process-wide state. Roadmap R10 moves these registries per-session and
-// lifts the guard; until then a second attempt answers with the named error.
-//
-// Owner: the embed session's run-claim guard (`claim_or_reject`). It names
-// the first run's guest path rather than addressing a handle space, and it
-// retires with the registries it guards: roadmap R10b lifts the
-// `GuestAlreadyRan` refusal once the registries live inside the session
-// (docs/singleton-inventory.md).
-static FIRST_SESSION_RUN: Mutex<Option<PathBuf>> = Mutex::new(None);
-
 /// Write the session's typed config where the run's published seams and the
 /// x86 helper can read it as a file. A typed input's record names no config
 /// file; identity hashes the canonical bytes instead.
@@ -1244,17 +1215,6 @@ pub enum SessionError {
 
     #[error("{0}")]
     Entry(#[from] EntryError),
-
-    #[error(
-        "this process already ran `{first_run}`, which ends the run: a rine process runs one \
-         guest, so the attempt to run `{guest}` was rejected"
-    )]
-    GuestAlreadyRan {
-        /// The guest the second attempt asked for.
-        guest: PathBuf,
-        /// The guest the process already ran.
-        first_run: PathBuf,
-    },
 }
 
 // ---------------------------------------------------------------------------

@@ -109,9 +109,9 @@ Consequences:
 - Inside: Rust `Result` with a `thiserror` enum per crate where failures are
   meaningful; convert to the Win32 convention at the boundary, not before.
 - No `unwrap()`/`expect()` on fallible domain data in library code (tests
-  may, with a message). `.lock().unwrap()` on our own mutexes is tolerated
-  while registries are process-global; a poisoning panic means a bug, and
-  per-session state (roadmap R10) will remove the pattern.
+  may, with a message). A run's state lives in the session's state bundle
+  (roadmap R10), and one run's bundle cells are the run's own; lock them
+  with `.lock().unwrap()`. A poisoning panic names a bug in that run.
 
 ## Export documentation is load-bearing
 
@@ -148,23 +148,6 @@ generates the wrappers.
   `eprintln!`, never `error!`, so the default `off` cannot silence it.
 - Structured developer events go through `dev_notify!` / `rine-channel`, not
   free-form logs.
-
-## Global state (interim rule)
-
-Some registries are still process-wide statics today (font-face caches,
-debug-log switches, the run-claim guard, and the fake thread-id space);
-the families R10b–R10e moved — kernel handle space, TLS slots,
-region/module/version, window, class, GDI/device-context, the environment
-store, the hermetic registry store, the run clock and the CRT tables —
-live in the session's state bundle. Until the run-claim guard lifts
-(issue #93) and the last process-wide keep moves:
-
-- Do not add a new process-wide static without naming its owner and its
-  handle space in a comment.
-- Prefer threading state through parameters when writing new modules — the
-  Device Context work and the Session direction both assume it.
-- A test touching a shared static serializes behind a module-level
-  `TEST_MUTEX`; never rely on execution order across test files.
 
 ## Testing
 

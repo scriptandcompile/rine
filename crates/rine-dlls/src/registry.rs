@@ -1181,9 +1181,9 @@ mod tests {
 
     struct LazyTestPlugin;
 
-    // Serializes tests touching this crate's process-wide globals — the
-    // disposition every fallback slot reads and the identity of the last
-    // slot served — behind one lock (docs/standards.md § Global state).
+    // Serializes tests touching this crate's process-wide published config
+    // seams — the stub disposition and the unimplemented-export fault every
+    // fallback slot reads — behind one lock (docs/singleton-inventory.md).
     static TEST_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     impl DllPlugin for TestPlugin {

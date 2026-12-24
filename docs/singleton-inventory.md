@@ -4,7 +4,7 @@ This is the inventory the R10 audit (issue #86, parent issue #85) names as its
 first step: every mutable static in the shipped crates, its owner, what it
 records, and exactly one planned disposition. It exists so the full cost of
 the per-session refactor is visible before any behavior changes, and so the
-interim global-state rule in `docs/standards.md` stays true straight from the
+owner-comment rule under "How to keep this true" stays true straight from the
 code: every static in this table carries its owner comment beside its
 definition.
 
@@ -29,8 +29,12 @@ definition.
   row's state, not state itself.
 
 Test-only statics — the `TEST_MUTEX` lane serializations and test counters —
-are not inventoried here: they are the interim global-state rule's lanes, not
-run state, and they retire as their family moves. Immutable statics (the
+are not inventoried here: they serialize tests over shared state, not run
+state. The interim global-state rule that asked for them retired with the
+issue #93 contract slice; moved-family serializations that survive do so
+because their tests answer public entry points, and those resolve through
+`session_state_or_local()` to the image's private bundle, one static shared
+by every test thread in the binary. Immutable statics (the
 bitness loaders' `LOADER_ABI`, the published accessor function pointers in
 `crates/rine/src/main.rs`, the built-once provider descriptors) hold no
 mutable state and carry no rows. The fixture providers under
@@ -172,6 +176,8 @@ of how they get there:
 | `LOCATED` (session accessor) | same file (fn-local) | This image's resolved pointer to the host's session accessor | already threaded (accessor seam over `ACTIVE_SESSION_STATE`; the bundle address itself is never cached, so the answer follows the installed session) |
 | `cells` (`SessionState`'s type-keyed map) | same file | The bundle's family cells: the region table, default heap, module table, plugin image registry, spoofed Windows version and the dev state provider's row tables, each family naming its rows with its own cell type (`SessionState::cell`) | the bundle owns it (R10b, issues #88 and #89; R10c, issue #90); no process-wide static remains for the family |
 
+The run-claim guard `FIRST_SESSION_RUN` (`crates/rine/src/session.rs`) retired with the contract step (issue #93): every registry it stood over now lives in the bundle above, a process attempts another run after one failed before entry, and an entered guest still ends the process at the exit seam.
+
 ## Statics that stay process-wide (named reasons)
 
 | Static | Module | Reason it stays process-wide |
@@ -190,7 +196,7 @@ of how they get there:
 | `MAIN_IMAGE` / `MAIN_IMAGE_SIZE` | same file | The launcher's published environment names this process's main image; one image per process |
 | `CURSOR_PROVIDER`, `ENABLED` (user32 log toggles) | user32 files above | Host-environment switches, chosen outside the run; no run-state rows |
 | `HOST_ACCESSORS` | `crates/rine-types/src/last_error.rs` | Already threaded: one host binary owns the shared thread-local last-error storage per process |
-| `FIRST_SESSION_RUN` | `crates/rine/src/session.rs` | The run-claim guard over the registries still process-wide today; issue #87 moved the kernel handle space and TLS slots inside the session's bundle without lifting the `GuestAlreadyRan` refusal, and the guard's lift rides the contract ticket (#93) |
+
 
 ## Already-threaded last-error storage
 

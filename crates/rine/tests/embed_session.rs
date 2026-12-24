@@ -7,18 +7,20 @@
 //! with a dev-event sink streams every structured event — the dashboard's
 //! rows, the recording wrapper's `ApiCall` rows with their maturity tags,
 //! the fault record a crashing guest leaves — to the sink with no dev
-//! socket in the picture. Because a session's run claims the process and
-//! diverges into the guest, each embedded session runs in its own re-exec'd
+//! socket in the picture. Because a session's run diverges into the guest
+//! and ends the process at the exit seam, each embedded session runs in
+//! its own re-exec'd
 //! process: the parent test spawns this same test binary once per session,
 //! the child drives the session with a typed config, an explicit
 //! destination and the callback, and the parent asserts the events that
 //! arrived, the record that landed, and the process's exit code. A third
 //! re-exec registers the dashboard socket beside the callback, where one
 //! fan-out answers every event on both sinks. Any in-process embed test
-//! touching the shared statics serializes behind the module-level
-//! `SESSION_PROCESS` mutex below, per the interim global-state rule
-//! (roadmap R10 lifts the guard once the registries live inside the
-//! session).
+//! that mutates the process environment or installs the process's one
+//! global dev hook serializes behind the module-level `SESSION_PROCESS`
+//! mutex below. Those are the only pieces of process-wide state a session
+//! run touches: every registry it stages lives inside its bundle
+//! (docs/singleton-inventory.md).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -31,8 +33,8 @@ use rine_types::config::{AppConfig, ProviderEntry};
 use rine_types::fault_record::EXCEPTION_ACCESS_VIOLATION;
 use rine_types::run_record::{self, Destination, SCHEMA_TAG};
 
-/// The interim global-state rule: a session run stages process-wide
-/// registries, and the global dev hook slot takes one hook per process, so
+/// The keeps that stay process-wide: a session run mutates the process
+/// environment and installs the process's one global dev hook, so
 /// in-process session tests serialize behind this mutex.
 static SESSION_PROCESS: Mutex<()> = Mutex::new(());
 
@@ -139,11 +141,10 @@ fn write_minimal_probe_pe64(path: &Path) {
 }
 
 #[test]
-fn a_typed_session_run_refuses_a_hermetic_run_without_a_destination_and_then_refuses_the_process_second_attempt()
+fn a_typed_session_run_refuses_a_hermetic_run_without_a_destination_and_still_runs_the_second_attempt()
  {
-    // The interim global-state rule: this run claims the process's
-    // session slot and mutates the environment, so it serializes beside
-    // every other in-process embed test.
+    // This attempt mutates the process environment, so it serializes
+    // beside every other in-process embed test.
     let _lane = SESSION_PROCESS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -184,18 +185,19 @@ fn a_typed_session_run_refuses_a_hermetic_run_without_a_destination_and_then_ref
     // of the same rule.
     assert_no_state_written(&home);
 
-    // A process that ran a guest never runs a second one: the attempt is
-    // rejected by name, with the first run's guest named back. The
-    // registries a run stages are process-wide until roadmap R10 moves
-    // them per-session.
+    // The failed attempt handed the process no state (issue #93, roadmap
+    // R10: the registries live in the session's bundle, retired with the
+    // session that installed them): the attempt that follows runs and
+    // installs its own fresh bundle, and fails where a missing config
+    // file fails — at the config load, not at a named refusal.
     let error = GuestSession::new(&guest)
         .with_config_file(dir.join("embed_lane.toml"))
         .with_run_record_destination(Destination::Stdout)
         .run()
-        .expect_err("a second session run in one process is rejected");
+        .expect_err("the process still runs the second attempt");
     assert!(
-        matches!(error, SessionError::GuestAlreadyRan { ref first_run, .. } if *first_run == guest),
-        "the second attempt answers with the named error, not {error}"
+        matches!(error, SessionError::Config(_)),
+        "the second attempt reaches the config load, not a refusal: {error}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -243,11 +245,10 @@ fn assert_no_state_written(home: &Path) {
 /// exit code.
 #[test]
 fn embedded_session_child_run() {
-    // The interim global-state rule: the run stages process-wide
-    // registries and takes the process's one slot for the global dev
-    // hook, so this serializes beside every other in-process embed test —
-    // the case it matters is the harness running this lane directly
-    // beside its siblings, where each touches the same statics.
+    // The one global dev hook: the run installs the process's only slot,
+    // so this serializes beside every other in-process embed test — the
+    // case it matters is the harness running this lane directly
+    // beside its siblings, where each touches the one hook slot.
     let _lane = SESSION_PROCESS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -805,8 +806,7 @@ const ENV_CHILD_TEST: &str = "embedded_env_control_child_run";
 /// input at all, and the run keeps today's environment view.
 #[test]
 fn embedded_env_control_child_run() {
-    // The interim global-state rule: the run stages process-wide
-    // registries and mutates the process environment, so it serializes
+    // The process environment: the run mutates it, so this serializes
     // beside every other in-process embed test.
     let _lane = SESSION_PROCESS
         .lock()
@@ -994,7 +994,7 @@ const REGION_CHILD_TEST: &str = "embedded_region_query_child_run";
 fn embedded_region_query_child_run() {
     // Issue #90 (roadmap R10c): the provider's rows belong to the session
     // whose run folded them, so this state-query lane no longer pins the
-    // interim process mutex. The re-exec child runs this session alone,
+    // process mutex. The re-exec child runs this session alone,
     // and its driver thread answers its own session's rows.
     let Some(guest) = std::env::var_os("RINE_EMBED_REGION_GUEST") else {
         // The harness ran this lane helper on its own: no parent asked for
@@ -1231,7 +1231,7 @@ const REGION_RECORD_CHILD_TEST: &str = "embedded_region_record_child_run";
 fn embedded_region_record_child_run() {
     // Issue #90 (roadmap R10c): the provider's rows belong to the session
     // whose run folded them, so this state-query lane no longer pins the
-    // interim process mutex. The re-exec child runs this session alone,
+    // process mutex. The re-exec child runs this session alone,
     // and its driver thread answers its own session's rows.
     let Some(guest) = std::env::var_os("RINE_EMBED_REGION_RECORD_GUEST") else {
         // The harness ran this lane helper on its own: no parent asked for
@@ -1454,7 +1454,7 @@ const HANDLE_CHILD_TEST: &str = "embedded_handle_query_child_run";
 fn embedded_handle_query_child_run() {
     // Issue #90 (roadmap R10c): the provider's rows belong to the session
     // whose run folded them, so this state-query lane no longer pins the
-    // interim process mutex. The re-exec child runs this session alone,
+    // process mutex. The re-exec child runs this session alone,
     // and its driver thread answers its own session's rows.
     let Some(guest) = std::env::var_os("RINE_EMBED_HANDLE_GUEST") else {
         // The harness ran this lane helper on its own: no parent asked for
@@ -1675,7 +1675,7 @@ const STATE_CHILD_TEST: &str = "embedded_state_query_child_run";
 fn embedded_state_query_child_run() {
     // Issue #90 (roadmap R10c): the provider's rows belong to the session
     // whose run folded them, so this state-query lane no longer pins the
-    // interim process mutex. The re-exec child runs this session alone,
+    // process mutex. The re-exec child runs this session alone,
     // and its driver thread answers its own session's rows.
     let Some(guest) = std::env::var_os("RINE_EMBED_STATE_GUEST") else {
         // The harness ran this lane helper on its own: no parent asked for
@@ -2071,7 +2071,7 @@ const TLS_CHILD_TEST: &str = "embedded_tls_query_child_run";
 fn embedded_tls_query_child_run() {
     // Issue #90 (roadmap R10c): the provider's rows belong to the session
     // whose run folded them, so this state-query lane no longer pins the
-    // interim process mutex. The re-exec child runs this session alone,
+    // process mutex. The re-exec child runs this session alone,
     // and its driver thread answers its own session's rows.
     let Some(guest) = std::env::var_os("RINE_EMBED_TLS_GUEST") else {
         // The harness ran this lane helper on its own: no parent asked for
@@ -2340,7 +2340,7 @@ const WINDOW_GDI_CHILD_TEST: &str = "window_gdi_query_child_run";
 fn window_gdi_query_child_run() {
     // Issue #90 (roadmap R10c): the provider's rows belong to the session
     // whose run folded them, so this state-query lane no longer pins the
-    // interim process mutex. The re-exec child runs this session alone,
+    // process mutex. The re-exec child runs this session alone,
     // and its driver thread answers its own session's rows.
     let Some(guest) = std::env::var_os("RINE_EMBED_WINDOW_GDI_GUEST") else {
         // The harness ran this lane helper on its own: no parent asked for
@@ -2695,9 +2695,9 @@ const STATE_LANE_FRESH_MODULE_BASE: usize = 0x0006_0000;
 // kept beside the lane so the window rows' base is spelled in one place.
 const STATE_LANE_WINDOW_BASE: usize = 0x10000;
 
-/// The registry rows the lane's private store answers before the claim:
-/// a dirty row the run's re-seeded store must not inherit, beside the
-/// path the version defaults answer from.
+/// The registry rows the lane's private store answers before any attempt
+/// installs a bundle: a dirty row the run's re-seeded store must not
+/// inherit, beside the path the version defaults answer from.
 const LANE_REGISTRY_DIRTY_PATH: &str = "SOFTWARE\\RineLane";
 const LANE_CURRENT_VERSION_PATH: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
 
@@ -2751,17 +2751,22 @@ fn lane_env_block_contains(block: *const u16, entry: &str) -> bool {
 }
 
 /// The child side: this image's copy of the runtime answers from its private
-/// bundle before any session runs, a first attempt then fails before its
-/// claim installs anything, and the attempt that follows answers fresh kernel
-/// handle values, TLS indices, region rows, the default heap, module rows,
-/// the spoofed Windows version, window manager rows, GDI object handles, and
-/// the environment store, registry store, environment block, command-line
-/// cache, run clock and CRT tables of issue #92 through the bundle the
-/// session installed. The answers the child took land in the lane's JSON,
-/// where the parent reads them.
+/// bundle before any session runs, a first attempt refuses the run at the
+/// canonical-knob validation before installing anything, and the attempt
+/// that follows answers fresh kernel handle values, TLS indices, region
+/// rows, the default heap, module rows, the spoofed Windows version, window
+/// manager rows, GDI object handles, and the environment store, registry
+/// store, environment block, command-line cache, run clock and CRT tables
+/// of issue #92 through the bundle the session installed. The answers the
+/// child took land in the lane's JSON, where the parent reads them. After
+/// the second attempt's bundle retires with its session, a third attempt
+/// runs and answers a fresh bundle of its own (issue #93): the run-claim
+/// guard is gone, so the attempt after an installed-and-retired one is not
+/// refused.
 #[test]
 fn session_state_bundle_child_run() {
-    // The interim global-state rule, as for every in-process embed test.
+    // This lane mutates the process environment, as every in-process embed
+    // test does, and serializes behind the module mutex.
     let _lane = SESSION_PROCESS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2988,9 +2993,9 @@ fn session_state_bundle_child_run() {
     write_minimal_probe_pe64(&guest);
 
     // The first attempt: a malformed canonical knob refuses the run at
-    // validation, before the attempt claims the process or installs a
-    // bundle. SAFETY: the mutex serializes every session test in this
-    // target, so no other session test races the environment.
+    // validation, before the attempt installs a bundle. SAFETY: the
+    // mutex serializes every session test in this target, so no other
+    // session test races the environment.
     unsafe {
         std::env::set_var(
             rine_types::canonical_env::ENV_CANONICAL_OS_BUILD,
@@ -3013,10 +3018,10 @@ fn session_state_bundle_child_run() {
     // SAFETY: the mutex serializes every session test in this target.
     unsafe { std::env::remove_var(rine_types::canonical_env::ENV_CANONICAL_OS_BUILD) };
 
-    // The second attempt claims the process and installs its bundle, then
-    // returns before the guest's entry: the minimal probe image never maps.
-    // Its config spoofs Windows XP, so the bundle's own answer is the one
-    // the second attempt's config landed (issue #89). The same config names
+    // The second attempt installs its bundle, then returns before the
+    // guest's entry: the minimal probe image never maps. Its config
+    // spoofs Windows XP, so the bundle's own answer is the one the
+    // second attempt's config landed (issue #89). The same config names
     // the run clock's `[determinism]` epoch (issue #52) and the
     // `[environment]` entry the run's environment store seeds (issue #68):
     // the session publishes the run's config file behind it, so the
@@ -3034,8 +3039,12 @@ fn session_state_bundle_child_run() {
         .run()
         .expect_err("the probe image ends the run before entry");
     assert!(
-        !matches!(error, SessionError::GuestAlreadyRan { .. }),
-        "the refused first attempt claimed nothing, so the second attempt claims: {error}"
+        matches!(
+            error,
+            SessionError::Probe(_) | SessionError::Pe(_) | SessionError::Loader(_)
+        ),
+        "the refused first attempt installed nothing, so the second attempt runs \
+         and fails at the probe image: {error}"
     );
 
     // The run answers its own spaces through the installed bundle: the
@@ -3310,12 +3319,42 @@ fn session_state_bundle_child_run() {
         unsafe { rine_common_gdi32::ops::create_pen(&mut state, 0, 0, 0x0045_2233) }
     };
 
+    // The retry after an attempt that installed its bundle and retired it
+    // (issue #93): the run-claim guard is gone, so the process runs this
+    // attempt too, and it installs a fresh bundle of its own. The fresh
+    // state the retry answers: its handle space hands out its first id at
+    // the base again, and its environment store seeds from its own
+    // published config entry.
+    let mut retry_config = AppConfig::default();
+    retry_config
+        .environment
+        .insert("RINE_LANE_RETRY_ENV".into(), "retry value".into());
+    let retry = GuestSession::new(&guest)
+        .with_config(retry_config)
+        .with_run_record_destination(Destination::Stdout);
+    let error = retry
+        .run()
+        .expect_err("the probe image ends the retry before entry");
+    assert!(
+        matches!(
+            error,
+            SessionError::Probe(_) | SessionError::Pe(_) | SessionError::Loader(_)
+        ),
+        "the attempt after a retired bundle runs, not a refusal: {error}"
+    );
+    let retry_installed = !rine_types::session_state::acquired_session_state().is_null();
+    let retry_handle_base = rine_types::handles::handle_table()
+        .insert(rine_types::handles::HandleEntry::File(44))
+        .as_raw();
+    let retry_env_landed =
+        environment_runtime::get_var("RINE_LANE_RETRY_ENV").as_deref() == Some("retry value");
+
     let answers = std::fs::File::create(&answers_file).expect("the answers lane is writable");
     // The R10b–R10d rows beside the R10e rows: one object per family
     // group, merged before the write, so the macro recursion stays in
     // its depth budget.
     let mut answers_json = serde_json::json!({
-        "refused_before_claim": installed_by_refusal,
+        "refused_before_install": installed_by_refusal,
         "private_spoof_intact": private_spoof_intact,
         "installed": installed,
         "session_spoof_is_xp": session_spoof_is_xp,
@@ -3342,6 +3381,9 @@ fn session_state_bundle_child_run() {
         "private_window_continues": private_window_continues as u64,
         "private_class_restored": private_class_restored,
         "private_gdi_continues": private_gdi_continues as u64,
+        "retry_installed": retry_installed,
+        "retry_handle_base": retry_handle_base,
+        "retry_env_landed": retry_env_landed,
     });
     let r10e_answers = serde_json::json!({
         "env_private_gone": env_private_gone,
@@ -3403,15 +3445,18 @@ fn spawn_session_state_child(answers_file: &Path, home: &Path) -> std::process::
 }
 
 /// The parent side: a process whose private runtime statics are dirty sees a
-/// first attempt that fails before claiming, then a second attempt that
-/// installs its bundle and answers fresh kernel handle values, TLS indices,
-/// region rows, the default heap, module rows, the spoofed Windows version,
-/// fresh window manager rows and GDI object handles, and the environment
-/// store, hermetic registry store, environment block, command line, run
-/// clock and CRT tables of issue #92 through the bundle the session
-/// installed — the bundle rides the claim, and the session that owns it
-/// retires it (issue #87, issues #88–#91 for the earlier family rows, and
-/// issue #92 for the environment, registry, clock and CRT families).
+/// first attempt that fails before installing a bundle, then a second
+/// attempt that installs its bundle and answers fresh kernel handle values,
+/// TLS indices, region rows, the default heap, module rows, the spoofed
+/// Windows version, fresh window manager rows and GDI object handles, and
+/// the environment store, hermetic registry store, environment block,
+/// command line, run clock and CRT tables of issue #92 through the bundle
+/// the session installed — the bundle rides the attempt, and the session
+/// that owns it retires it (issue #87, issues #88–#91 for the earlier
+/// family rows, and issue #92 for the environment, registry, clock and CRT
+/// families). With every family inside the bundle, the run-claim guard is
+/// gone (issue #93): a third attempt runs after the second installed and
+/// retired its bundle, answering a fresh bundle of its own.
 #[test]
 fn a_second_attempt_in_one_process_answers_fresh_kernel_tls_windows_gdi_and_session_rows() {
     let lane = unique_temp_dir("embed-session-state-lane");
@@ -3433,7 +3478,7 @@ fn a_second_attempt_in_one_process_answers_fresh_kernel_tls_windows_gdi_and_sess
     .expect("the answers lane carries JSON");
 
     assert_eq!(
-        answers["refused_before_claim"], true,
+        answers["refused_before_install"], true,
         "the refused attempt installed no bundle, stderr:\n{stderr}"
     );
     assert_eq!(
@@ -3643,6 +3688,22 @@ fn a_second_attempt_in_one_process_answers_fresh_kernel_tls_windows_gdi_and_sess
     assert_eq!(
         answers["iob_restored"], true,
         "the private fake iob tables answer their own rows again when the session retires, stderr:\n{stderr}",
+    );
+    // The retry after an attempt that installed its bundle and retired it
+    // (issue #93, roadmap R10): the run-claim guard is gone, so the third
+    // attempt in one process runs and answers a fresh bundle of its own.
+    assert_eq!(
+        answers["retry_installed"], true,
+        "the attempt after a retired bundle installs its own bundle, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["retry_handle_base"].as_i64(),
+        Some(0x1000),
+        "the retry's handle space hands out its first id at the base, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["retry_env_landed"], true,
+        "the retry's fresh bundle answers its own config entry, stderr:\n{stderr}"
     );
     // The hermetic-runs contract of issue #50: the second attempt's config
     // arrived as input, so it persisted nothing under its state tree either

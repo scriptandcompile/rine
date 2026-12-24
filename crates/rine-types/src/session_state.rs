@@ -6,11 +6,12 @@
 //! #90 — the state provider's row tables the run's dev traffic folds
 //! into.
 //!
-//! The session owns one bundle per run and installs it beside the run's
-//! claim on the process; every runtime image — the host binary and each
-//! dlopen'd provider image — reaches the run's kernel handle space and
-//! TLS slots through one host accessor, `rine_session_state_acquire`,
-//! which hands out the *installed* bundle rather than a process static.
+//! The session owns one bundle per run and installs it as the run's own
+//! (issue #93 retired the run-claim guard); every runtime image — the
+//! host binary and each dlopen'd provider image — reaches the run's
+//! kernel handle space and TLS slots through one host accessor,
+//! `rine_session_state_acquire`, which hands out the *installed* bundle
+//! rather than a process static.
 //! The accessor follows the GdiState-cell precedent (issue #2): its
 //! contract is a `#[no_mangle] extern "C"` symbol exported by the host
 //! binaries that own sessions, and where no symbol resolves — the x86
@@ -73,7 +74,7 @@ impl TlsSlots {
 /// #91, roadmap R10b and R10d).
 ///
 /// Owner: the `GuestSession` (GLOSSARY: session) that owns the run, and
-/// only while that session holds the run's claim on the process. A
+/// only while that session has the bundle installed. A
 /// test-built bundle has its own kernel handle space and TLS index
 /// space, so it cannot collide with another test's — the GdiState
 /// precedent.
@@ -285,21 +286,23 @@ pub fn tls_set_value(index: u32, value: usize) -> bool {
 // owns (docs/singleton-inventory.md).
 static ACTIVE_SESSION_STATE: AtomicPtr<SessionState> = AtomicPtr::new(ptr::null_mut());
 
-/// Install the bundle of the session that just claimed the run, retiring
-/// any bundle a finished attempt left installed.
+/// Install the bundle of the session that owns the run, replacing the
+/// bundle an earlier attempt left installed.
 ///
 /// An installed bundle stays handed out until the session that owns it
 /// drops, which uninstalls it; a run diverges into the guest and ends at
 /// the exit seam, so an installed bundle is only ever replaced by its
-/// owner's uninstall or by the next attempt the run-claim guard allows.
+/// owner's uninstall or by the install of the next attempt the process
+/// takes.
 pub fn install_session_state(bundle: &Arc<SessionState>) {
     let installed = Arc::into_raw(Arc::clone(bundle)) as *mut SessionState;
     let previous = ACTIVE_SESSION_STATE.swap(installed, Ordering::AcqRel);
     if !previous.is_null() {
-        // SAFETY: the swap handed the previous bundle's ownership here,
-        // and only this slot ever takes it back out; a concurrent run is
-        // the run-claim guard's business until contract ticket #93 lifts
-        // it.
+        // SAFETY: the swap handed the previous bundle's slot ownership
+        // here, and only this slot ever takes it back out. The session
+        // that installed that bundle holds its own `Arc` until the
+        // session retires, so the retired bundle outlives its removal
+        // from the slot, and images that consulted it stay answered.
         drop(unsafe { Arc::from_raw(previous) });
     }
 }
@@ -352,8 +355,10 @@ fn active_session_state() -> Option<&'static SessionState> {
     };
     // SAFETY: the accessor hands out the address of a bundle its owner
     // keeps alive while installed; the owner uninstalls before the
-    // bundle frees, and the run-claim guard keeps image traffic
-    // serialized per run until contract ticket #93 lifts it.
+    // bundle frees, and a bundle a later install replaces — only ever
+    // possible after an attempt failed before entry, since an entered
+    // guest ends the process at the exit seam — stays alive until the
+    // session that owns it retires.
     (!bundle.is_null()).then(|| unsafe { &*bundle })
 }
 
