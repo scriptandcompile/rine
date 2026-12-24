@@ -2702,9 +2702,10 @@ const STATE_LANE_FRESH_MODULE_BASE: usize = 0x0006_0000;
 /// The child side: this image's copy of the runtime answers from its private
 /// bundle before any session runs, a first attempt then fails before its
 /// claim installs anything, and the attempt that follows answers fresh kernel
-/// handle values, TLS indices, region rows, the default heap, and module
-/// rows through the bundle the session installed. The answers the child took
-/// land in the lane's JSON, where the parent reads them.
+/// handle values, TLS indices, region rows, the default heap, module rows and
+/// the spoofed Windows version through the bundle the session installed. The
+/// answers the child took land in the lane's JSON, where the parent reads
+/// them.
 #[test]
 fn session_state_bundle_child_run() {
     // The interim global-state rule, as for every in-process embed test.
@@ -2761,6 +2762,22 @@ fn session_state_bundle_child_run() {
         STATE_LANE_DIRTY_MODULE_BASE,
         "the private module table answers its row"
     );
+    // The same for the version family (issue #89): a private spoof first,
+    // so the fresh spoof the session lands cannot be inherited by
+    // accident.
+    rine_types::os::set_version(rine_types::os::VersionInfo {
+        major: 7,
+        minor: 5,
+        build: 31337,
+        service_pack_major: 1,
+        service_pack_minor: 2,
+        csd_version: "private-spoof".into(),
+    });
+    assert_eq!(
+        rine_types::os::get_version().csd_version,
+        "private-spoof",
+        "the private version cell answers its own row"
+    );
 
     let dir = std::env::temp_dir().join("embed-session");
     std::fs::create_dir_all(&dir).expect("a lane temp dir");
@@ -2787,13 +2804,20 @@ fn session_state_bundle_child_run() {
         "the malformed knob refuses the run with the named error, not {refused}"
     );
     let installed_by_refusal = rine_types::session_state::acquired_session_state().is_null();
+    // The refused attempt installed no bundle: the private version cell
+    // still answers its own spoof, untouched (issue #89).
+    let private_spoof_intact = rine_types::os::get_version().csd_version == "private-spoof";
     // SAFETY: the mutex serializes every session test in this target.
     unsafe { std::env::remove_var(rine_types::canonical_env::ENV_CANONICAL_OS_BUILD) };
 
     // The second attempt claims the process and installs its bundle, then
     // returns before the guest's entry: the minimal probe image never maps.
+    // Its config spoofs Windows XP, so the bundle's own answer is the one
+    // the second attempt's config landed (issue #89).
+    let mut config = AppConfig::default();
+    config.windows_version = rine_types::config::WindowsVersion::WinXP;
     let session = GuestSession::new(&guest)
-        .with_config(AppConfig::default())
+        .with_config(config)
         .with_run_record_destination(Destination::Stdout);
     let error = session
         .run()
@@ -2807,6 +2831,16 @@ fn session_state_bundle_child_run() {
     // first handle id and the first TLS index, with no row of the private
     // spaces in the answer.
     let installed = !rine_types::session_state::acquired_session_state().is_null();
+    // The session's config landed its XP spoof in the installed bundle
+    // when its config ran (issue #89): the version APIs answer the second
+    // attempt's own version and none of the private cell's spoof crossed
+    // into it.
+    let session_spoof = rine_types::os::get_version();
+    let session_spoof_is_xp = session_spoof.major == 5
+        && session_spoof.minor == 1
+        && session_spoof.build == 2600
+        && session_spoof.service_pack_major == 3
+        && session_spoof.csd_version == "Service Pack 3";
     // The row the private space holds answers nothing in the installed
     // table: the bundle inherits no private row, it only restarts its
     // counter at the same base. Probe before the bundle hands out its own
@@ -2852,13 +2886,19 @@ fn session_state_bundle_child_run() {
     // bundle behind a freed one.
     drop(session);
     let cleared = rine_types::session_state::acquired_session_state().is_null();
+    // And with the bundle retired, the private cell answers its own spoof
+    // again: the run's XP spoof never left the bundle (issue #89).
+    let private_spoof_restored = rine_types::os::get_version().csd_version == "private-spoof";
 
     let answers = std::fs::File::create(&answers_file).expect("the answers lane is writable");
     serde_json::to_writer(
         std::io::BufWriter::new(answers),
         &serde_json::json!({
             "refused_before_claim": installed_by_refusal,
+            "private_spoof_intact": private_spoof_intact,
             "installed": installed,
+            "session_spoof_is_xp": session_spoof_is_xp,
+            "private_spoof_restored": private_spoof_restored,
             "fresh_handle_base": fresh_handle.as_raw(),
             "dirty_row_gone": dirty_row_gone,
             "fresh_index": fresh_index,
@@ -2902,9 +2942,9 @@ fn spawn_session_state_child(answers_file: &Path, home: &Path) -> std::process::
 /// The parent side: a process whose private runtime statics are dirty sees a
 /// first attempt that fails before claiming, then a second attempt that
 /// installs its bundle and answers fresh kernel handle values, TLS indices,
-/// region rows, the default heap, and module rows — the bundle rides the
-/// claim, and the session that owns it retires it (issue #87, and issue #88
-/// for the family rows).
+/// region rows, the default heap, module rows and the spoofed Windows
+/// version — the bundle rides the claim, and the session that owns it retires
+/// it (issue #87, and issues #88 and #89 for the family rows).
 #[test]
 fn a_second_attempt_in_one_process_answers_fresh_kernel_handle_values_and_tls_indices() {
     let lane = unique_temp_dir("embed-session-state-lane");
@@ -2930,8 +2970,23 @@ fn a_second_attempt_in_one_process_answers_fresh_kernel_handle_values_and_tls_in
         "the refused attempt installed no bundle, stderr:\n{stderr}"
     );
     assert_eq!(
+        answers["private_spoof_intact"], true,
+        "the refused attempt left the private version cell's spoof untouched, stderr:\n{stderr}"
+    );
+    assert_eq!(
         answers["installed"], true,
         "the second attempt's bundle rides the claim, stderr:\n{stderr}"
+    );
+    // The version family rode the bundle too (issue #89): the second
+    // attempt's config lands its own spoof in the installed bundle at the
+    // exec seam, and the private cell's spoof never crossed into it.
+    assert_eq!(
+        answers["session_spoof_is_xp"], true,
+        "the installed bundle answers the second attempt's own config, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["private_spoof_restored"], true,
+        "the run's spoof never left its bundle: the private cell answers its own row when the session retires, stderr:\n{stderr}"
     );
     // The fresh spaces hand out their first values: the kernel handle space
     // starts at the 0x1000 base, and the row the private spaces hold answers

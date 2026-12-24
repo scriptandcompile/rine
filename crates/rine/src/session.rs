@@ -528,8 +528,9 @@ impl GuestSession {
             .map_err(SessionError::CanonicalEnvironment)?;
 
         // Once a run has claimed the process, this process never loads a
-        // second guest: the DLL registry, the version globals and the run
-        // record's staging slot would answer the wrong run.
+        // second guest: the DLL registry and the run record's staging slot
+        // still answer the wrong run. (Issue #89 moved the version globals
+        // into the session's bundle, so they left this list of reasons.)
         if let Some(first_run) = Self::claim_or_reject(&self.guest_path) {
             return Err(SessionError::GuestAlreadyRan {
                 guest: self.guest_path.clone(),
@@ -641,6 +642,16 @@ impl GuestSession {
             config = %published_file.display(),
             "app config loaded"
         );
+
+        // The spoofed Windows version lands in the run's session state
+        // bundle (issue #89, roadmap R10b), beside the claim and bundle the
+        // run just installed: every `GetVersionEx`, `RtlGetVersion` and
+        // `GetVersion` the guest calls answers this config's version and no
+        // other run's. It lands on the first line after the config, so the
+        // loader steps and guest entry that follow all answer one spoof,
+        // and the attempt that follows claims its own fresh bundle and
+        // spoofs for its own config.
+        subsys::version::init_version(app_config.windows_version);
 
         // A hermetic run (GLOSSARY: reads and persists no state tree) has no
         // app state directory to hold a fallback record, so it refuses one:
@@ -864,9 +875,6 @@ impl GuestSession {
 
         // 4. Set final memory protections on PE sections.
         image.protect(&parsed.pe).map_err(SessionError::Loader)?;
-
-        // 5a. Set the spoofed Windows version from config.
-        subsys::version::init_version(app_config.windows_version);
 
         // 5aa. Initialize dialog policy from config.
         subsys::dialogs::init_policy(app_config.dialogs.clone(), app_config.windows_version);

@@ -1,8 +1,9 @@
 //! Miscellaneous Windows structures used by DLL implementations.
 
 use crate::handles::HANDLE;
+use crate::session_state::state_cell;
 
-use std::sync::{LazyLock, RwLock};
+use std::sync::RwLock;
 
 // ---------------------------------------------------------------------------
 // Version info structures (OSVERSIONINFO / OSVERSIONINFOEX)
@@ -81,7 +82,8 @@ pub const VER_NT_WORKSTATION: u8 = 1;
 pub const VER_SUITE_SINGLEUSERTS: u16 = 0x0100;
 
 // ---------------------------------------------------------------------------
-// Global version state
+// Version state, answered from the session's state bundle (issue #89,
+// roadmap R10b)
 // ---------------------------------------------------------------------------
 
 /// Spoofed Windows version info, set once at startup from the app config.
@@ -110,21 +112,38 @@ impl Default for VersionInfo {
     }
 }
 
-// Owner: the launcher, which spoofs the guest's version from config before
-// PE entry. It addresses no handle space: the cell holds the `VersionInfo`
-// every version API answers from. Process-wide today; per-session per
-// roadmap R10b (docs/singleton-inventory.md).
-static VERSION: LazyLock<RwLock<VersionInfo>> =
-    LazyLock::new(|| RwLock::new(VersionInfo::default()));
+/// The run's version family cell: the `VersionInfo` row the
+/// `GetVersionEx`, `RtlGetVersion` and `GetVersion` APIs answer from,
+/// living in the run's session state bundle.
+///
+/// Owner: the launcher or the x86 helper runtime, which spoofs the guest's
+/// version from the run's config before the guest's entry point runs. It
+/// addresses no handle space: the cell holds one `VersionInfo` (issue #89,
+/// roadmap R10b), the `VERSION` static retired from
+/// `docs/singleton-inventory.md` with this move.
+#[derive(Default)]
+struct VersionCell(RwLock<VersionInfo>);
 
-/// Set the spoofed Windows version. Must be called before PE entry.
-pub fn set_version(info: VersionInfo) {
-    *VERSION.write().unwrap() = info;
+/// The run's version cell: the installed bundle's row while a session owns
+/// the run, and this image's private bundle's row where no host accessor
+/// resolves, as [`state_cell`](crate::session_state::state_cell) spells out.
+fn version_cell() -> &'static VersionCell {
+    state_cell(VersionCell::default)
 }
 
-/// Read the current spoofed version info.
+/// Set the run's spoofed Windows version. Must be called before the
+/// guest's entry point, and a session run lands it in the bundle that
+/// session installed. Where no session bundle is installed — a unit test,
+/// a statically linked tool — this lands in this image's private bundle,
+/// today's process-static behavior.
+pub fn set_version(info: VersionInfo) {
+    *version_cell().0.write().unwrap() = info;
+}
+
+/// Read the run's spoofed version info: the installed bundle's row while a
+/// session owns the run, and this image's private bundle's row otherwise.
 pub fn get_version() -> VersionInfo {
-    VERSION.read().unwrap().clone()
+    version_cell().0.read().unwrap().clone()
 }
 
 impl VersionInfo {

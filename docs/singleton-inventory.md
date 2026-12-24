@@ -79,7 +79,7 @@ The process-wide keeps in this family — `MAIN_IMAGE`/`MAIN_IMAGE_SIZE`,
 
 | Static | Module | What it records | Disposition |
 |---|---|---|---|
-| `VERSION` | `crates/rine-types/src/os.rs` | The spoofed `VersionInfo` every version API answers from | per-session (R10b) |
+| `VERSION` | retired with issue #89; `set_version`/`get_version` answer the run's row through its session state bundle (`crates/rine-types/src/os.rs`) | The spoofed `VersionInfo` every version API answers from | moved (R10b, issue #89) |
 
 ## Window, class, GDI, device-context, paint, accelerator, and message registries
 
@@ -167,7 +167,7 @@ of how they get there:
 | `ACTIVE_SESSION_STATE` | `crates/rine-types/src/session_state.rs` | The install slot holding the active session's bundle, so the host's `rine_session_state_acquire` accessor hands it out | process-wide (the one install slot the family keeps; it addresses no handle space itself, and the session owns what it points at) |
 | `LOCAL_SESSION_STATE` | same file (fn-local) | This image's private bundle, standing in for the retired R10b statics where no host accessor resolves: unit tests, statically linked tools, and provider images the host never installs a run for | process-wide (fallback of the retired statics) |
 | `LOCATED` (session accessor) | same file (fn-local) | This image's resolved pointer to the host's session accessor | already threaded (accessor seam over `ACTIVE_SESSION_STATE`; the bundle address itself is never cached, so the answer follows the installed session) |
-| `cells` (`SessionState`'s type-keyed map) | same file | The bundle's family cells: the region table, default heap, module table and plugin image registry, each family naming its rows with its own cell type (`SessionState::cell`) | the bundle owns it (R10b, issue #88); no process-wide static remains for the family |
+| `cells` (`SessionState`'s type-keyed map) | same file | The bundle's family cells: the region table, default heap, module table, plugin image registry and spoofed Windows version, each family naming its rows with its own cell type (`SessionState::cell`) | the bundle owns it (R10b, issues #88 and #89); no process-wide static remains for the family |
 
 ## Statics that stay process-wide (named reasons)
 

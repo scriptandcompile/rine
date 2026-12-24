@@ -1,7 +1,8 @@
 //! The per-session state bundle (issue #87, roadmap R10b): one
 //! [`SessionState`] holding the kernel handle space, the TLS slot index
 //! space and — since issue #88 — the region table, default heap, module
-//! table and plugin image registry a single guest run answers from.
+//! table and plugin image registry, and — since issue #89 — the spoofed
+//! Windows version a single guest run answers from.
 //!
 //! The session owns one bundle per run and installs it beside the run's
 //! claim on the process; every runtime image — the host binary and each
@@ -19,10 +20,10 @@
 //! slices contract away (docs/singleton-inventory.md): the kernel handle
 //! space and the TLS slots — their bitmap and thread-keyed values —
 //! live inside it, and so do the region table, the default heap, the
-//! module table and the plugin image registry, which live in crates
-//! above this one and reach the bundle through a type-keyed cell
-//! ([`SessionState::cell`], issue #88, roadmap R10b). The provider
-//! tables key by session with issue #90.
+//! module table, the plugin image registry and the spoofed Windows
+//! version, each reaching its rows through a type-keyed cell
+//! ([`SessionState::cell`], issues #88 and #89, roadmap R10b). The
+//! provider tables key by session with issue #90.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -64,7 +65,7 @@ impl TlsSlots {
 /// the `TlsAlloc`/`TlsFree` pair hands indices out of, and the family
 /// cells — [`SessionState::cell`] — the region table, default heap,
 /// module table and plugin image registry answer their rows from
-/// (issue #88, roadmap R10b).
+/// (issues #88 and #89, roadmap R10b).
 ///
 /// Owner: the `GuestSession` (GLOSSARY: session) that owns the run, and
 /// only while that session holds the run's claim on the process. A
@@ -178,9 +179,10 @@ impl SessionState {
     ///
     /// Families whose rows live in crates above `rine_types` — the
     /// region table, default heap, module table and plugin image
-    /// registry (issue #88, roadmap R10b) — reach the run's rows through
-    /// here: each family names its rows with its own cell type, and the
-    /// bundle answers each type once.
+    /// registry — and the version family inside this crate (issues #88
+    /// and #89, roadmap R10b) reach the run's rows through here: each
+    /// family names its rows with its own cell type, and the bundle
+    /// answers each type once.
     pub fn cell<T>(&self, make: impl FnOnce() -> T) -> &'static T
     where
         T: Any + Send + Sync,

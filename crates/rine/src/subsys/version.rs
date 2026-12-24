@@ -1,16 +1,19 @@
 //! Windows version spoofing initialization.
 //!
 //! Translates the per-app [`WindowsVersion`](rine_types::config::WindowsVersion)
-//! setting into the global [`VersionInfo`] used by `GetVersionEx`,
-//! `RtlGetVersion`, etc.
+//! setting into the [`VersionInfo`] used by `GetVersionEx`, `RtlGetVersion`
+//! and friends. The row rides the run's session state bundle (issue #89,
+//! roadmap R10b), so a second guest in one process spoofs from its own
+//! config.
 
 use rine_types::config::WindowsVersion;
 use rine_types::os::{VersionInfo, set_version};
 
-/// Populate the global version info from the per-app configuration.
+/// Populate the run's version info from the per-app configuration.
 ///
 /// Must be called before PE entry so that API calls return the
-/// configured Windows version.
+/// configured Windows version. The run's session state bundle holds the
+/// row (issue #89, roadmap R10b).
 pub fn init_version(ver: WindowsVersion) {
     let (major, minor, build) = ver.version_triple();
 
