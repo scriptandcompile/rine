@@ -3736,6 +3736,7 @@ dependencies = [
  "rine-channel",
  "rine-common-gdi32",
  "rine-common-kernel32",
+ "rine-common-msvcrt",
  "rine-dev-bridge",
  "rine-dlls",
  "rine-runtime-core",

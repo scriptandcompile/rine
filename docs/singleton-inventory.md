@@ -97,7 +97,7 @@ The process-wide keeps in this family — `MAIN_IMAGE`/`MAIN_IMAGE_SIZE`,
 | `SHARED` → `LOCATED` | retired with issue #91; the fn-local resolves the host's accessor once and re-calls it on each use | This image's resolved pointer to the host's `rine_gdi_state_acquire` accessor | already threaded (accessor seam over the bundle's GDI cell) |
 | `CACHE` (font faces) | `crates/platform/win-common/rine-common-gdi32/src/fonts.rs` | Host font faces by family/weight/italic | process-wide — a pure cache of host font faces; no GDI handle-space rows live here |
 | `LAST_ERROR` (dialogs) | retired with issue #91; the bundle's `DialogLastError` cell answers the run's `CommDlgExtendedError` cell (`crates/platform/win-common/rine-common-comdlg32/src/error.rs`) | `CommDlgExtendedError` cell | moved (R10d, issue #91) |
-| `ANSI_CODE_PAGE` | `crates/platform/win-common/rine-common-user32/src/char_navigation.rs` | The ACP cached from the hermetic registry's `Nls\CodePage` key | per-session (R10e; read from the per-session registry) |
+| `ANSI_CODE_PAGE` | retired with issue #92; the bundle's `OnceLock<u32>` cell answers the ACP through `ansi_code_page()` (`crates/platform/win-common/rine-common-user32/src/char_navigation.rs`) | The ACP cached from the hermetic registry's `Nls\CodePage` key | moved (R10e, issue #92) |
 | `THREAD_MESSAGE_QUEUE` | `crates/platform/win-common/rine-common-user32/src/queue_core.rs` (thread_local) | Each thread's message queue | thread-local (Win32 contract) |
 | `WINIT_BACKEND` | `crates/platform/win-common/rine-common-user32/src/backend/runtime.rs` (thread_local) | Each thread's window-backend state | thread-local |
 
@@ -109,33 +109,33 @@ carry exactly one row in "Statics that stay process-wide" below.
 
 | Static | Module | What it records | Disposition |
 |---|---|---|---|
-| `ENV` | `crates/platform/win-common/shared/environment-runtime/src/lib.rs` | The run's environment store: host allowlist seeds plus injected config/session values | per-session (R10e) |
-| `ENV_BLOCK_W` | `crates/platform/win-common/rine-common-kernel32/src/environment.rs` | The cached wide environment block `GetEnvironmentStringsW` answers | per-session (R10e) |
-| `REGISTRY_STORE` | `crates/platform/win-common/shared/registry-runtime/src/lib.rs` | The hermetic registry store the `Reg*` APIs answer from | per-session (R10e) |
+| `ENV` | retired with issue #92; the bundle's `Mutex<EnvStore>` cell answers through `env_store()` (`crates/platform/win-common/shared/environment-runtime/src/lib.rs`) | The run's environment store: host allowlist seeds plus injected config/session values | moved (R10e, issue #92) |
+| `ENV_BLOCK_W` | retired with issue #92; the bundle's `EnvironmentBlockCell` answers through `environment_block_cell()` (`crates/platform/win-common/rine-common-kernel32/src/environment.rs`) | The cached wide environment block `GetEnvironmentStringsW` answers | moved (R10e, issue #92) |
+| `REGISTRY_STORE` | retired with issue #92; the bundle's `RegistryCell` answers through `registry_store()` (`crates/platform/win-common/shared/registry-runtime/src/lib.rs`) | The hermetic registry store the `Reg*` APIs answer from | moved (R10e, issue #92) |
 
 ## Virtual clock
 
 | Static | Module | What it records | Disposition |
 |---|---|---|---|
-| `CLOCK` | `crates/platform/win-common/rine-common-kernel32/src/date_time.rs` (fn-local) | This image's `VirtualClock`, built from the config the launcher published | per-session (R10e) |
-| `PROCESS_START` | same file | The run's start instant, the `GetTickCount` baseline when no clock epoch is spelled | per-session (R10e) |
+| `CLOCK` | retired with issue #92; the bundle's `VirtualClock` cell answers through `clock()` (`crates/platform/win-common/rine-common-kernel32/src/date_time.rs`) | This image's `VirtualClock`, built from the config the launcher published | moved (R10e, issue #92) |
+| `PROCESS_START` | retired with issue #92; the run-start instant rides the cell's `VirtualClock` | The run's start instant, the `GetTickCount` baseline when no clock epoch is spelled | moved (R10e, issue #92) |
 
 ## CRT tables
 
 | Static | Module | What it records | Disposition |
 |---|---|---|---|
-| `MAIN_ARGS` / `WIDE_MAIN_ARGS` | `crates/platform/win-common/rine-common-msvcrt/src/args.rs` | The `argc`/`argv`/`envp` arrays `main` gets | per-session (R10e) |
-| `CMD_LINE` | `crates/platform/win-common/rine-common-kernel32/src/process.rs` | The `GetCommandLine*` strings cached from argv | per-session (R10e) |
-| `COMMODE_PTR` / `FMODE_PTR` / `INITENV_PTR` / `WINITENV_PTR` / `WCMDLN_STRING` / `WCMDLN_PTR` | `crates/platform/win-common/rine-common-msvcrt/src/data_cells.rs` | The CRT data cells: `_commode`, `_fmode`, `_environ`, `_wenviron`, `_wcmdln` | per-session (R10e) |
-| `ONEXIT_HANDLERS` / `ONEXIT_DRAINED` | `crates/platform/win-common/rine-common-msvcrt/src/crt_support.rs` | The `_onexit` chain and its drain flag | per-session (R10e) |
-| `CRT_LOCKS` | same file | The CRT `_lock`/`_unlock` table | per-session (R10e) |
-| `FAKE_IOB_32` / `FAKE_IOB_64` | same file | The fake `FILE` structs standing in for stdin/stdout/stderr | per-session (R10e) |
-| `APP_TYPE` | same file | The `_get_app_type`/`_set_app_type` cell — the tree's one `static mut` | per-session (R10e) |
-| `USER_MATH_ERR_HANDLER` | same file | The CRT math error hook slot | per-session (R10e) |
-| `SHARED_STREAM` | `crates/platform/win-common/rine-common-msvcrt/src/random.rs` | The run's seeded `rand`/`srand` stream | per-session (R10e) |
-| `LCONV` | `crates/platform/win-common/rine-common-msvcrt/src/locale.rs` | The C-locale `lconv` table | per-session (R10e) |
-| `LC_CODEPAGE` | same file | The `_get_current_lc_code_cp` data cell | per-session (R10e) |
-| `CRT_ALLOCATIONS` | `crates/platform/win-common/rine-common-msvcrt/src/memory.rs` | The CRT allocation tracker dev tools read | per-session (R10e) |
+| `MAIN_ARGS` / `WIDE_MAIN_ARGS` | retired with issue #92; the bundle's `ArgsCell` answers through `cached_main_args()` and `cached_wide_main_args()` (`crates/platform/win-common/rine-common-msvcrt/src/args.rs`) | The `argc`/`argv`/`envp` arrays `main` gets | moved (R10e, issue #92) |
+| `CMD_LINE` | retired with issue #92; the bundle's `CmdLineCache` cell answers through `cached_cmd_line()` (`crates/platform/win-common/rine-common-kernel32/src/process.rs`) | The `GetCommandLine*` strings cached from argv | moved (R10e, issue #92) |
+| `COMMODE_PTR` / `FMODE_PTR` / `INITENV_PTR` / `WINITENV_PTR` / `WCMDLN_STRING` / `WCMDLN_PTR` | retired with issue #92; the bundle's `DataCells` answers through `data_cells()` (`crates/platform/win-common/rine-common-msvcrt/src/data_cells.rs`) | The CRT data cells: `_commode`, `_fmode`, `_environ`, `_wenviron`, `_wcmdln` | moved (R10e, issue #92) |
+| `ONEXIT_HANDLERS` / `ONEXIT_DRAINED` | retired with issue #92; the bundle's `OnExitChain` answers through `on_exit_chain()` (`crates/platform/win-common/rine-common-msvcrt/src/crt_support.rs`) | The `_onexit` chain and its drain flag | moved (R10e, issue #92) |
+| `CRT_LOCKS` | retired with issue #92; the bundle's lock table answers through `crt_locks()` (`crates/platform/win-common/rine-common-msvcrt/src/crt_support.rs`) | The CRT `_lock`/`_unlock` table | moved (R10e, issue #92) |
+| `FAKE_IOB_32` / `FAKE_IOB_64` | retired with issue #92; the bundle's `FakeIobTables` answers through `fake_iob_tables()` (`crates/platform/win-common/rine-common-msvcrt/src/crt_support.rs`) | The fake `FILE` structs standing in for stdin/stdout/stderr | moved (R10e, issue #92) |
+| `APP_TYPE` | retired with issue #92; the bundle's `AppTypeCell` atomic answers through `app_type_cell()` (`crates/platform/win-common/rine-common-msvcrt/src/crt_support.rs`); the tree's one `static mut` retired | The `_get_app_type`/`_set_app_type` cell — the tree's one `static mut` | moved (R10e, issue #92) |
+| `USER_MATH_ERR_HANDLER` | retired with issue #92; the bundle's `MathErrHookCell` answers through `user_math_err_hook()` (`crates/platform/win-common/rine-common-msvcrt/src/crt_support.rs`) | The CRT math error hook slot | moved (R10e, issue #92) |
+| `SHARED_STREAM` | retired with issue #92; the bundle's `Mutex<RandStream>` cell answers through `shared_stream()` (`crates/platform/win-common/rine-common-msvcrt/src/random.rs`) | The run's seeded `rand`/`srand` stream | moved (R10e, issue #92) |
+| `LCONV` | retired with issue #92; the bundle's `LconvCell` answers through `lconv_cell()` (`crates/platform/win-common/rine-common-msvcrt/src/locale.rs`) | The C-locale `lconv` table | moved (R10e, issue #92) |
+| `LC_CODEPAGE` | retired with issue #92; the bundle's `SyncPtr` data cell answers through `lc_codepage_cell()` (`crates/platform/win-common/rine-common-msvcrt/src/locale.rs`) | The `_get_current_lc_code_cp` data cell | moved (R10e, issue #92) |
+| `CRT_ALLOCATIONS` | retired with issue #92; the bundle's `AllocationTracker` cell answers through `crt_allocations()` (`crates/platform/win-common/rine-common-msvcrt/src/memory.rs`) | The CRT allocation tracker dev tools read | moved (R10e, issue #92) |
 | `STRERROR_BUF` | `crates/platform/win-common/rine-common-msvcrt/src/string.rs` (thread_local) | Each thread's `strerror` buffer | thread-local |
 
 ## State-provider tables (dev bridge)

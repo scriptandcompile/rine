@@ -227,7 +227,15 @@ pub struct ResolvedDynamicExport {
 
 pub struct LoadedDynamicProviderLibrary {
     pub resolved: ResolvedDynamicProvider,
-    _library: Library,
+    /// The `dlopen` handle stays owned and is never closed: a provider image
+    /// owns the cells its family consults insert into the run's state bundle
+    /// (issue #92, roadmap R10e), and the drop glue plus resolved export
+    /// pointers of those boxed rows live in the image's mapping. Closing the
+    /// handle would unmap the image while the bundle's cell map still names
+    /// it, and dropping the bundle then faulted on dangling vtables. Provider
+    /// images stay mapped for the whole process, matching what the resolved
+    /// descriptors' `'static` pointers already assume.
+    _library: std::mem::ManuallyDrop<Library>,
 }
 
 #[derive(Debug, Error)]
@@ -491,7 +499,7 @@ impl LoadedDynamicProviderLibrary {
         }
         Ok(Self {
             resolved,
-            _library: library,
+            _library: std::mem::ManuallyDrop::new(library),
         })
     }
 }

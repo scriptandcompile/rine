@@ -29,10 +29,34 @@ pub struct CmdLineCache {
     pub wide: Vec<u16>,
 }
 
+impl CmdLineCache {
+    fn build() -> Self {
+        // Reconstruct a single command-line string from argv, quoting args
+        // that contain spaces (matches Windows convention loosely).
+        let args: Vec<String> = std::env::args().collect();
+        let joined = args
+            .iter()
+            .map(|a| {
+                if a.contains(' ') {
+                    format!("\"{a}\"")
+                } else {
+                    a.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let ansi = CString::new(joined.clone()).unwrap_or_default();
+        let mut wide: Vec<u16> = joined.encode_utf16().collect();
+        wide.push(0); // null-terminate
+
+        CmdLineCache { ansi, wide }
+    }
+}
+
 // Owner: the process module's command-line cache, the `GetCommandLine*`
-// pair. Addresses no handle space: cached strings. Process-wide today;
-// per-session per roadmap R10e.
-static CMD_LINE: OnceLock<CmdLineCache> = OnceLock::new();
+// pair. Addresses no handle space: cached strings. The run's session state
+// bundle owns the cache (issue #92, roadmap R10e); see [`cached_cmd_line`].
 // Owner: the guest's `SetUnhandledExceptionFilter` cell, the chain hook for
 // this process's one fault dispatcher. Stays process-wide: one dispatcher
 // per process carries the harness crash path (the exit-133 contract); the
@@ -61,28 +85,7 @@ const FATAL_SIGNALS: [i32; 6] = [
 // (issue #5).
 
 pub fn cached_cmd_line() -> &'static CmdLineCache {
-    CMD_LINE.get_or_init(|| {
-        // Reconstruct a single command-line string from argv, quoting args
-        // that contain spaces (matches Windows convention loosely).
-        let args: Vec<String> = std::env::args().collect();
-        let joined = args
-            .iter()
-            .map(|a| {
-                if a.contains(' ') {
-                    format!("\"{a}\"")
-                } else {
-                    a.clone()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        let ansi = CString::new(joined.clone()).unwrap_or_default();
-        let mut wide: Vec<u16> = joined.encode_utf16().collect();
-        wide.push(0); // null-terminate
-
-        CmdLineCache { ansi, wide }
-    })
+    rine_types::session_state::state_cell(CmdLineCache::build)
 }
 
 /// Get startup information for the current process (ANSI).

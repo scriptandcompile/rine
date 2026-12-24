@@ -4,7 +4,7 @@ use rine_types::errors::BOOL;
 use rine_types::strings::{LPCSTR, LPCWSTR};
 use text::{write_cstr, write_wstr};
 
-/// Thin wrapper so a raw pointer can live in a `static OnceLock`.
+/// Thin wrapper so a raw pointer can live in a `OnceLock` inside a cell.
 /// Cached wide environment block for `GetEnvironmentStringsW`.
 ///
 /// In a real Windows process this block is built at startup and freed by
@@ -15,10 +15,23 @@ struct SyncPtr(*mut u16);
 unsafe impl Send for SyncPtr {}
 unsafe impl Sync for SyncPtr {}
 
+/// The run's cached wide environment block: the leaked block
+/// `GetEnvironmentStringsW` answers, built from the run's own environment
+/// store.
+///
 // Owner: the environment module's cached wide environment block, which
 // `GetEnvironmentStringsW` answers. It addresses no handle space: one
-// leaked block. Process-wide today; per-session per roadmap R10e.
-static ENV_BLOCK_W: OnceLock<SyncPtr> = OnceLock::new();
+// leaked block. The run's session state bundle owns the cell (issue #92,
+// roadmap R10e); a second attempt in one process builds its own block
+// from its own environment store.
+#[derive(Default)]
+struct EnvironmentBlockCell {
+    block: OnceLock<SyncPtr>,
+}
+
+fn environment_block_cell() -> &'static EnvironmentBlockCell {
+    rine_types::session_state::state_cell(EnvironmentBlockCell::default)
+}
 
 /// Get the environment strings for the current process.
 ///
@@ -40,7 +53,8 @@ static ENV_BLOCK_W: OnceLock<SyncPtr> = OnceLock::new();
 /// - Pointer ownership validation by `FreeEnvironmentStringsA/W` is not enforced at this layer.
 #[unsafe(no_mangle)]
 pub unsafe fn get_environment_strings_a() -> *mut u8 {
-    ENV_BLOCK_W
+    environment_block_cell()
+        .block
         .get_or_init(|| {
             let block = environment_runtime::build_wide_block();
             let boxed = block.into_boxed_slice();
@@ -69,7 +83,8 @@ pub unsafe fn get_environment_strings_a() -> *mut u8 {
 /// - Pointer ownership validation by `FreeEnvironmentStringsA/W` is not enforced at this layer.
 #[unsafe(no_mangle)]
 pub unsafe fn get_environment_strings_w() -> *mut u16 {
-    ENV_BLOCK_W
+    environment_block_cell()
+        .block
         .get_or_init(|| {
             let block = environment_runtime::build_wide_block();
             let boxed = block.into_boxed_slice();
@@ -100,7 +115,7 @@ pub unsafe fn free_environment_strings_a(block: *mut u8) -> BOOL {
         return BOOL::FALSE;
     }
 
-    let Some(cached) = ENV_BLOCK_W.get() else {
+    let Some(cached) = environment_block_cell().block.get() else {
         return BOOL::FALSE;
     };
 
@@ -136,7 +151,7 @@ pub unsafe fn free_environment_strings_w(block: *mut u16) -> BOOL {
         return BOOL::FALSE;
     }
 
-    let Some(cached) = ENV_BLOCK_W.get() else {
+    let Some(cached) = environment_block_cell().block.get() else {
         return BOOL::FALSE;
     };
 

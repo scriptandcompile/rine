@@ -152,11 +152,12 @@ generates the wrappers.
 ## Global state (interim rule)
 
 Some registries are still process-wide statics today (font-face caches,
-debug-log switches, and what roadmap R10e still names); the families R10b
-and R10d moved — kernel handle space, TLS slots, region/module/version,
-window, class, GDI/device-context and their friends — live in the
-session's state bundle. Until the last of per-session state (roadmap R10)
-lands:
+debug-log switches, the run-claim guard, and the fake thread-id space);
+the families R10b–R10e moved — kernel handle space, TLS slots,
+region/module/version, window, class, GDI/device-context, the environment
+store, the hermetic registry store, the run clock and the CRT tables —
+live in the session's state bundle. Until the run-claim guard lifts
+(issue #93) and the last process-wide keep moves:
 
 - Do not add a new process-wide static without naming its owner and its
   handle space in a comment.

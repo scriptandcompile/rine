@@ -478,6 +478,21 @@ fn run(
 
     apply_dialog_policy_env(&app_config);
 
+    // The run's state bundle goes in before the run's config and
+    // registry seeds land (issue #87, roadmap R10b): the run's kernel
+    // handle space and TLS index space live in the one bundle, this
+    // helper's own runtime copy reads its install slot outright, and
+    // every provider `.so` opened below answers through the
+    // `rine_session_state_acquire` export above, so host and providers
+    // share one state. The helper's run ends with the process exiting,
+    // and the bundle lives as long as the installed slot points at it.
+    // Issue #92 (roadmap R10e) moved the environment store, hermetic
+    // registry, virtual clock and CRT tables into the bundle too, so
+    // the bundle must land before `init_registry_for_app` seeds the
+    // run's registry rows.
+    let session_state = std::sync::Arc::new(rine_types::session_state::SessionState::new());
+    rine_types::session_state::install_session_state(&session_state);
+
     // The registry store's persistence policy is the one switch that says
     // whether this run touches the state tree (issue #50).
     let hermetic = named_config.is_some();
@@ -520,16 +535,6 @@ fn run(
         &app_config,
         &config_file,
     );
-
-    // Install the run's state bundle before any provider library opens
-    // (issue #87): the run's kernel handle space and TLS index space live
-    // in the one bundle, this helper's own runtime copy reads its install
-    // slot outright, and every provider `.so` opened below answers through
-    // the `rine_session_state_acquire` export above, so host and providers
-    // share one state. The helper's run ends with the process exiting, and
-    // the bundle lives as long as the installed slot points at it.
-    let session_state = std::sync::Arc::new(rine_types::session_state::SessionState::new());
-    rine_types::session_state::install_session_state(&session_state);
 
     // Publish the run's config-file providers before any provider library
     // opens. Every provider `.so` opened afterwards installs them into its

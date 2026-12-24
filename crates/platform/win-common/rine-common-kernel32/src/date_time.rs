@@ -25,7 +25,7 @@ const TICKS_PER_MS: u64 = 10_000;
 /// first, and two runs of one read sequence answer byte-identically.
 const READ_STEP_100NS: u64 = TICKS_PER_MS;
 
-/// The one clock this image's time exports answer from. A run whose
+/// The one clock the run's time exports answer from. A run whose
 /// `[determinism]` section carries a clock epoch answers from this clock:
 /// it starts at the configured epoch and advances forward within the run.
 /// A run spelling no epoch keeps answering from the host wall clock, the
@@ -38,6 +38,11 @@ struct VirtualClock {
     /// 100 ns elapsed since the fixed epoch; each read leaves it a step
     /// forward.
     elapsed_100ns: AtomicU64,
+
+    /// The bundle's start: the `GetTickCount` baseline for a run that
+    /// spells no clock epoch. The clock has no fixed epoch to start at,
+    /// so the elapsed count tracks the run itself.
+    process_start: LazyLock<std::time::Instant>,
 }
 
 impl VirtualClock {
@@ -67,6 +72,7 @@ impl VirtualClock {
         Self {
             fixed_epoch_100ns,
             elapsed_100ns: AtomicU64::new(0),
+            process_start: LazyLock::new(std::time::Instant::now),
         }
     }
 
@@ -111,7 +117,7 @@ impl VirtualClock {
                     .fetch_add(READ_STEP_100NS, Ordering::Relaxed)
                     / TICKS_PER_MS
             }
-            None => PROCESS_START.elapsed().as_millis() as u64,
+            None => self.process_start.elapsed().as_millis() as u64,
         }
     }
 
@@ -123,21 +129,21 @@ impl VirtualClock {
             Some(_) => self
                 .elapsed_100ns
                 .fetch_add(READ_STEP_100NS, Ordering::Relaxed),
-            None => PROCESS_START.elapsed().as_nanos() as u64 / 100,
+            None => self.process_start.elapsed().as_nanos() as u64 / 100,
         }
     }
 }
 
-/// The clock of this plugin image, built once from the config the launcher
-/// published before PE entry — the way the guest file layer reads the
+/// The run's clock, answered from its session state bundle (issue #92,
+/// roadmap R10e) and built once from the config the launcher published
+/// before PE entry — the way the guest file layer reads the
 /// `[filesystem]` section (issue #51).
 fn clock() -> &'static VirtualClock {
-    // Owner: this image's date_time module, built from the config the
-    // launcher published before PE entry. The clock answers the run's
-    // times; no handle space. Process-wide today; per-session per roadmap
-    // R10e.
-    static CLOCK: LazyLock<VirtualClock> = LazyLock::new(VirtualClock::new);
-    &CLOCK
+    // Owner: the date_time module of the run's images. The clock answers
+    // the run's times; no handle space. The run's session state bundle
+    // owns the clock (issue #92, roadmap R10e); a second attempt in one
+    // process starts its elapsed count and epoch fresh.
+    rine_types::session_state::state_cell(VirtualClock::new)
 }
 
 /// The host wall clock's FILETIME instant.
@@ -147,14 +153,6 @@ fn host_now_100ns() -> u64 {
         .unwrap_or_default();
     UNIX_TO_1601_100NS + (since_unix.as_nanos() as u64 / 100)
 }
-
-/// The run's start, the `GetTickCount` baseline for a run that spells no
-/// clock epoch: the clock has no fixed epoch to start at, so the elapsed
-/// count tracks the run itself.
-//
-// Owner: the date_time module's elapsed-count baseline, no handle space.
-// Process-wide today; per-session per roadmap R10e.
-static PROCESS_START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
 
 /// The clock instant in FILETIME 100 ns units as a UTC datetime, or nothing
 /// when the instant steps out of chrono's representable range. The fixed

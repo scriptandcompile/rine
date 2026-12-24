@@ -39,6 +39,9 @@ thiserror = { workspace = true }
 winit = "0.28.7"
 
 [dev-dependencies]
+# The state-bundle lane probes the CRT tables the session state bundle
+# owns (issue #92) through this crate's own statically linked copy.
+rine-common-msvcrt = { workspace = true }
 # Parses the version string at both ends of the seam; see src/build_identity.rs.
 regex = { workspace = true }
 # The process-seam record test recomputes the guest digest from fixture bytes.

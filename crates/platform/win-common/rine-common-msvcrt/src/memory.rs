@@ -1,5 +1,4 @@
 use core::ffi::c_void;
-use std::sync::LazyLock;
 
 use rine_types::dev_notify;
 
@@ -8,11 +7,13 @@ use crate::AllocationTracker;
 /// CRT memory allocation tracking for debugging purposes.
 /// This is used to track allocations made through our custom `malloc`, `calloc`, and `realloc` implementations,
 /// so that we can notify the dev tools about memory usage and potential leaks.
-//
 // Owner: the CRT memory module's tracker, which dev tools read. It
-// addresses no handle space. Process-wide today; per-session per roadmap
-// R10e.
-pub static CRT_ALLOCATIONS: LazyLock<AllocationTracker> = LazyLock::new(AllocationTracker::new);
+// addresses no handle space. The run's session state bundle owns the
+// tracker (issue #92, roadmap R10e); a second attempt in one process
+// tracks only its own allocations.
+pub fn crt_allocations() -> &'static AllocationTracker {
+    rine_types::session_state::state_cell(AllocationTracker::new)
+}
 
 /// Allocate a block of memory.
 ///
@@ -28,7 +29,7 @@ pub static CRT_ALLOCATIONS: LazyLock<AllocationTracker> = LazyLock::new(Allocati
 pub unsafe fn malloc(size: usize) -> *mut c_void {
     let ptr = unsafe { libc::malloc(size) };
     if !ptr.is_null() {
-        CRT_ALLOCATIONS.record(ptr, size);
+        crt_allocations().record(ptr, size);
         dev_notify!(on_memory_allocated(ptr as u64, size as u64, "malloc", None));
     }
     ptr
@@ -50,7 +51,7 @@ pub unsafe fn calloc(count: usize, size: usize) -> *mut c_void {
     let ptr = unsafe { libc::calloc(count, size) };
     if !ptr.is_null() {
         let total = count.saturating_mul(size);
-        CRT_ALLOCATIONS.record(ptr, total);
+        crt_allocations().record(ptr, total);
         rine_types::dev_notify!(on_memory_allocated(
             ptr as u64,
             total as u64,
@@ -84,12 +85,12 @@ pub unsafe fn calloc(count: usize, size: usize) -> *mut c_void {
 /// Otherwise, the function attempts to resize the block pointed to by `ptr` to `size` bytes, possibly moving it to a new location.
 /// The contents of the block are preserved up to the lesser of the old and new sizes.
 pub unsafe fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
-    let old_size = CRT_ALLOCATIONS.forget(ptr);
+    let old_size = crt_allocations().forget(ptr);
 
     let new_ptr = unsafe { libc::realloc(ptr, size) };
     if new_ptr.is_null() {
         if let Some(sz) = old_size {
-            CRT_ALLOCATIONS.restore(ptr, sz);
+            crt_allocations().restore(ptr, sz);
         }
         return new_ptr;
     }
@@ -98,7 +99,7 @@ pub unsafe fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
         rine_types::dev_notify!(on_memory_freed(ptr as u64, sz as u64, "realloc", None));
     }
 
-    CRT_ALLOCATIONS.record(new_ptr, size);
+    crt_allocations().record(new_ptr, size);
     rine_types::dev_notify!(on_memory_allocated(
         new_ptr as u64,
         size as u64,
@@ -124,7 +125,7 @@ pub unsafe fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
 /// Otherwise, it frees the memory block pointed to by `ptr` and removes it from the allocation tracker,
 /// notifying the dev tools about the deallocation.
 pub unsafe fn free(ptr: *mut c_void) {
-    if let Some(sz) = CRT_ALLOCATIONS.forget(ptr) {
+    if let Some(sz) = crt_allocations().forget(ptr) {
         rine_types::dev_notify!(on_memory_freed(ptr as u64, sz as u64, "free", None));
     }
     unsafe { libc::free(ptr) }

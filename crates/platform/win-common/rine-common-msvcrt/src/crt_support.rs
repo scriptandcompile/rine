@@ -4,29 +4,85 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
-// Owner: the CRT support module both msvcrt bitnesses share. The fake iob
-// structs stand in for stdin/stdout/stderr and address no handle space.
-// Process-wide today; per-session per roadmap R10e
-// (docs/singleton-inventory.md).
-static FAKE_IOB_32: LazyLock<Box<[u8; 96]>> = LazyLock::new(build_fake_iob::<96, 32>);
-static FAKE_IOB_64: LazyLock<Box<[u8; 144]>> = LazyLock::new(build_fake_iob::<144, 48>);
-// Owner: the CRT lock table, the `_lock`/`_unlock` helpers' domain. Lock
-// ids are the CRT's own, not kernel handles. Per-session per roadmap R10e.
-static CRT_LOCKS: LazyLock<Mutex<HashMap<i32, Arc<RecursiveMutex>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-// Owner: the CRT `_onexit` chain, which `atexit` feeds, and its drain
-// guard. Addresses no handle space. Per-session per roadmap R10e.
-static ONEXIT_HANDLERS: LazyLock<Mutex<Vec<usize>>> = LazyLock::new(|| Mutex::new(Vec::new()));
-static ONEXIT_DRAINED: AtomicBool = AtomicBool::new(false);
-// Owner: the CRT math error hook slot — one function address. Per-session
-// per roadmap R10e.
-static USER_MATH_ERR_HANDLER: AtomicUsize = AtomicUsize::new(0);
-// Owner: the CRT support module, the app-type cell — the tree's only
-// mutable `static mut` form, a plain Rust `static mut` cell. No handle
-// space. Per-session per roadmap R10e.
-static mut APP_TYPE: LazyLock<AppType> = LazyLock::new(|| AppType::ConsoleApp);
+/// The run's fake iob structs, standing in for stdin/stdout/stderr: one
+/// table per bitness, built with the run.
+struct FakeIobTables {
+    narrow: Box<[u8; 96]>,
+    wide: Box<[u8; 144]>,
+}
+
+impl FakeIobTables {
+    fn new() -> Self {
+        Self {
+            narrow: build_fake_iob::<96, 32>(),
+            wide: build_fake_iob::<144, 48>(),
+        }
+    }
+}
+
+/// The run's fake iob tables (issue #92, roadmap R10e).
+///
+/// Owner: the CRT support module both msvcrt bitnesses share. The fake
+/// iob structs stand in for stdin/stdout/stderr and address no handle
+/// space. The run's session state bundle owns the tables
+/// (docs/singleton-inventory.md), so a second attempt in one process
+/// answers its own tables.
+fn fake_iob_tables() -> &'static FakeIobTables {
+    rine_types::session_state::state_cell(FakeIobTables::new)
+}
+
+/// The run's CRT lock table, the `_lock`/`_unlock` helpers' domain. Lock
+/// ids are the CRT's own, not kernel handles. The run's session state
+/// bundle owns the table (issue #92, roadmap R10e); a second attempt in
+/// one process finds every lock fresh.
+fn crt_locks() -> &'static Mutex<HashMap<i32, Arc<RecursiveMutex>>> {
+    rine_types::session_state::state_cell(|| Mutex::new(HashMap::new()))
+}
+
+/// The run's `_onexit` chain: the handlers `atexit` feeds, and the drain
+/// flag that lets the sweep run exactly once.
+#[derive(Default)]
+struct OnExitChain {
+    handlers: Mutex<Vec<usize>>,
+    drained: AtomicBool,
+}
+
+/// The run's `_onexit` chain (issue #92, roadmap R10e).
+///
+/// Owner: the CRT `_onexit` chain, which `atexit` feeds, and its drain
+/// guard. Addresses no handle space. A second attempt in one process
+/// answers an empty chain ready to drain, never the previous attempt's
+/// handlers.
+fn on_exit_chain() -> &'static OnExitChain {
+    rine_types::session_state::state_cell(OnExitChain::default)
+}
+
+/// The run's CRT math error hook slot: one function address.
+#[derive(Default)]
+struct MathErrHookCell(AtomicUsize);
+
+/// The run's math error hook (issue #92, roadmap R10e): a second attempt
+/// in one process starts with no hook installed.
+fn user_math_err_hook() -> &'static MathErrHookCell {
+    rine_types::session_state::state_cell(MathErrHookCell::default)
+}
+
+/// The run's app-type cell, stored as an atomic so no `static mut` form
+/// is left in the tree. No `Default`: the run's seed is the `_set_app_type`
+/// starting point, `AppType::ConsoleApp`, set by `app_type_cell` below.
+struct AppTypeCell(AtomicUsize);
+
+/// The run's app-type cell (issue #92, roadmap R10e): the CRT support
+/// module stores the `_set_app_type` answer here, in the run's session
+/// state bundle. The tree's last mutable `static mut` retired with this
+/// row; no handle space.
+fn app_type_cell() -> &'static AppTypeCell {
+    rine_types::session_state::state_cell(|| {
+        AppTypeCell(AtomicUsize::new(AppType::ConsoleApp as usize))
+    })
+}
 const AMSG_EXIT_PREFIX: &[u8] = b"\nruntime error R6";
 
 pub const CRT_DOMAIN_ERROR: i32 = 1;
@@ -126,9 +182,9 @@ impl Drop for RecursiveMutex {
 /// we always run as a console application. This now at least stores the app type in a variable, but we don't
 /// actually use it for anything yet.
 pub fn set_app_type(app_type: AppType) {
-    unsafe {
-        *APP_TYPE = app_type;
-    }
+    app_type_cell()
+        .0
+        .store(app_type as usize, Ordering::Release);
 }
 
 /// Set a custom math error handler.
@@ -144,7 +200,7 @@ pub fn set_app_type(app_type: AppType) {
 /// # Notes
 /// This stores the handler pointer so future floating-point error paths can call it.
 pub fn set_user_math_err(handler: usize) {
-    USER_MATH_ERR_HANDLER.store(handler, Ordering::Release);
+    user_math_err_hook().0.store(handler, Ordering::Release);
 }
 
 /// Invoke the user-defined math error handler, if one is set.
@@ -163,7 +219,7 @@ pub fn set_user_math_err(handler: usize) {
 /// The `exception` pointer must point to a valid `CrtMathException` structure with the expected layout.
 /// Incorrect handling could cause undefined behavior when math errors occur.
 pub unsafe fn invoke_user_math_err(exception: *mut CrtMathException) -> bool {
-    let handler = USER_MATH_ERR_HANDLER.load(Ordering::Acquire);
+    let handler = user_math_err_hook().0.load(Ordering::Acquire);
     if handler == 0 {
         return false;
     }
@@ -210,7 +266,7 @@ pub fn c_specific_handler_result(
 /// A pointer to an array of three FILE structures expected by the CRT for standard I/O operations.
 /// The CRT expects this to be exported as `_iob` and used by functions like `printf` and `fprintf`.
 pub fn fake_iob_32_ptr() -> *mut u8 {
-    FAKE_IOB_32.as_ptr() as *mut u8
+    fake_iob_tables().narrow.as_ptr() as *mut u8
 }
 
 /// Get a pointer to the CRT's internal array of three FILE structures for stdin, stdout, and stderr.
@@ -219,7 +275,7 @@ pub fn fake_iob_32_ptr() -> *mut u8 {
 /// A pointer to an array of three FILE structures expected by the CRT for standard I/O operations.
 /// The CRT expects this to be exported as `_iob` and used by functions like `printf` and `fprintf`.
 pub fn fake_iob_64_ptr() -> *mut u8 {
-    FAKE_IOB_64.as_ptr() as *mut u8
+    fake_iob_tables().wide.as_ptr() as *mut u8
 }
 
 /// Register a function to be called at process exit.
@@ -240,7 +296,7 @@ pub fn onexit(func: usize) -> usize {
         return 0;
     }
 
-    let mut handlers = ONEXIT_HANDLERS.lock().unwrap();
+    let mut handlers = on_exit_chain().handlers.lock().unwrap();
     handlers.push(func);
     func
 }
@@ -250,12 +306,13 @@ pub fn onexit(func: usize) -> usize {
 /// # Safety
 /// Each stored address must point to a valid C ABI function with signature `fn() -> i32`.
 pub unsafe fn run_onexit_handlers() {
-    if ONEXIT_DRAINED.swap(true, Ordering::AcqRel) {
+    let chain = on_exit_chain();
+    if chain.drained.swap(true, Ordering::AcqRel) {
         return;
     }
 
     let handlers = {
-        let mut guard = ONEXIT_HANDLERS.lock().unwrap();
+        let mut guard = chain.handlers.lock().unwrap();
         std::mem::take(&mut *guard)
     };
 
@@ -391,7 +448,7 @@ pub fn signal(sig: i32, handler: usize) -> usize {
 /// Incorrect usage could lead to undefined behavior when multiple threads access CRT resources.
 pub fn lock(locknum: i32) {
     let mutex = {
-        let mut locks = CRT_LOCKS.lock().unwrap();
+        let mut locks = crt_locks().lock().unwrap();
         locks
             .entry(locknum)
             .or_insert_with(|| Arc::new(RecursiveMutex::new()))
@@ -412,7 +469,7 @@ pub fn lock(locknum: i32) {
 /// threads access CRT resources.
 pub fn unlock(locknum: i32) {
     let mutex = {
-        let locks = CRT_LOCKS.lock().unwrap();
+        let locks = crt_locks().lock().unwrap();
         locks.get(&locknum).cloned()
     };
 

@@ -1,7 +1,7 @@
-//! Process-wide Windows environment variable store.
+//! The Windows environment variable store a session's run answers from.
 //!
 //! Windows PE executables reference variables like `%USERPROFILE%`,
-//! `%TEMP%`, `%SYSTEMROOT%`, etc. This module maintains a global store
+//! `%TEMP%`, `%SYSTEMROOT%`, etc. This module maintains a per-run store
 //! seeded with sensible defaults that map well-known Windows variables
 //! to rine's Linux drive layout, hung off rine's state root —
 //! `~/.rine/drives/c` by default, under the scratch root when one names it
@@ -17,7 +17,7 @@
 //! the environment the existing lanes read.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
 /// A `;`-separated list naming the entries a session injects into the
 /// guest's environment. The launchers write the names here and the values
@@ -170,17 +170,27 @@ fn num_cpus() -> usize {
         .unwrap_or(1)
 }
 
-// Owner: the environment runtime, which the `GetEnvironment*`/
-// `SetEnvironment*` APIs answer from. It addresses no handle space: the
-// store maps names to values. Process-wide today; per-session per roadmap
-// R10e (docs/singleton-inventory.md).
-static ENV: LazyLock<Mutex<EnvStore>> = LazyLock::new(|| Mutex::new(EnvStore::new()));
+/// The run's environment store: the Windows variables the store seeds,
+/// plus the host variables the launcher allowlists and the entries the
+/// session injects (issue #68).
+///
+/// Owner: the environment runtime, which the `GetEnvironment*`/
+/// `SetEnvironment*` APIs answer from. It addresses no handle space: the
+/// store maps names to values. The run's session state bundle owns the
+/// store (issue #92, roadmap R10e), so a second attempt in one process
+/// seeds its own store from the drive root, the canonical locale and the
+/// knobs the session published, and answers its own environment block.
+/// An image the host never installs a run for keeps today's process-wide
+/// store.
+fn env_store() -> &'static Mutex<EnvStore> {
+    rine_types::session_state::state_cell(|| Mutex::new(EnvStore::new()))
+}
 
 /// Retrieve a Windows environment variable (case-insensitive).
 ///
 /// Returns `None` if the variable is not set.
 pub fn get_var(name: &str) -> Option<String> {
-    let store = ENV.lock().unwrap();
+    let store = env_store().lock().unwrap();
     store.vars.get(&name.to_ascii_uppercase()).cloned()
 }
 
@@ -189,7 +199,7 @@ pub fn get_var(name: &str) -> Option<String> {
 /// If `value` is `None` the variable is removed (matching
 /// `SetEnvironmentVariable` semantics when `lpValue` is NULL).
 pub fn set_var(name: &str, value: Option<&str>) {
-    let mut store = ENV.lock().unwrap();
+    let mut store = env_store().lock().unwrap();
     let key = name.to_ascii_uppercase();
     match value {
         Some(v) => {
@@ -206,7 +216,7 @@ pub fn set_var(name: &str, value: Option<&str>) {
 /// Unrecognised variables are left as-is (including the `%` delimiters),
 /// matching Windows `ExpandEnvironmentStrings` behaviour.
 pub fn expand_vars(src: &str) -> String {
-    let store = ENV.lock().unwrap();
+    let store = env_store().lock().unwrap();
     let mut result = String::with_capacity(src.len());
     let mut chars = src.chars().peekable();
 
@@ -244,7 +254,7 @@ pub fn expand_vars(src: &str) -> String {
 /// Build a Windows-style environment block (null-separated, double-null
 /// terminated) as ANSI bytes.
 pub fn build_ansi_block() -> Vec<u8> {
-    let store = ENV.lock().unwrap();
+    let store = env_store().lock().unwrap();
     let mut block = Vec::new();
     let mut sorted: Vec<_> = store.vars.iter().collect();
     sorted.sort_by_key(|(k, _)| k.to_ascii_uppercase());
@@ -260,7 +270,7 @@ pub fn build_ansi_block() -> Vec<u8> {
 
 /// Build a Windows-style environment block encoded as UTF-16LE.
 pub fn build_wide_block() -> Vec<u16> {
-    let store = ENV.lock().unwrap();
+    let store = env_store().lock().unwrap();
     let mut block = Vec::new();
     let mut sorted: Vec<_> = store.vars.iter().collect();
     sorted.sort_by_key(|(k, _)| k.to_ascii_uppercase());

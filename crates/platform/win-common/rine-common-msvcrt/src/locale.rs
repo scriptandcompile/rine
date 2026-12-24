@@ -1,6 +1,5 @@
 use rine_types::locale::lconv;
 use std::ffi::CString;
-use std::sync::LazyLock;
 
 const DEFAULT_ANSI_CODE_PAGE: u32 = 1252;
 
@@ -14,46 +13,72 @@ fn make_c_str(s: &str) -> *mut libc::c_char {
     CString::new(s).unwrap().into_raw() as *mut libc::c_char
 }
 
-/// Static `lconv` describing the C locale conventions. Leaked string
-/// buffers live for the process lifetime.
-// Owner: the CRT locale module, the C-locale `lconv` table. Addresses no
-// handle space. Process-wide today; per-session per roadmap R10e.
-static LCONV: LazyLock<lconv> = LazyLock::new(|| lconv {
-    decimal_point: make_c_str("."),
-    thousands_sep: make_c_str(""),
-    grouping: make_c_str(""),
-    int_curr_symbol: make_c_str(""),
-    currency_symbol: make_c_str(""),
-    mon_decimal_point: make_c_str(""),
-    mon_thousands_sep: make_c_str(""),
-    mon_grouping: make_c_str(""),
-    positive_sign: make_c_str(""),
-    negative_sign: make_c_str(""),
-    int_frac_digits: CHAR_MAX,
-    frac_digits: CHAR_MAX,
-    p_cs_precedes: CHAR_MAX,
-    p_sep_by_space: CHAR_MAX,
-    n_cs_precedes: CHAR_MAX,
-    n_sep_by_space: CHAR_MAX,
-    p_sign_posn: CHAR_MAX,
-    n_sign_posn: CHAR_MAX,
-    int_n_cs_precedes: CHAR_MAX,
-    int_n_sep_by_space: CHAR_MAX,
-    int_n_sign_posn: CHAR_MAX,
-    int_p_cs_precedes: CHAR_MAX,
-    int_p_sep_by_space: CHAR_MAX,
-    int_p_sign_posn: CHAR_MAX,
-});
+/// The run's C-locale `lconv` table: leaked string buffers built with
+/// the run.
+struct LconvCell(lconv);
+
+// SAFETY: the raw pointers in the `lconv` table are leaked and never
+// mutated after the table is built.
+unsafe impl Send for LconvCell {}
+unsafe impl Sync for LconvCell {}
+
+impl LconvCell {
+    fn new() -> Self {
+        Self(lconv {
+            decimal_point: make_c_str("."),
+            thousands_sep: make_c_str(""),
+            grouping: make_c_str(""),
+            int_curr_symbol: make_c_str(""),
+            currency_symbol: make_c_str(""),
+            mon_decimal_point: make_c_str(""),
+            mon_thousands_sep: make_c_str(""),
+            mon_grouping: make_c_str(""),
+            positive_sign: make_c_str(""),
+            negative_sign: make_c_str(""),
+            int_frac_digits: CHAR_MAX,
+            frac_digits: CHAR_MAX,
+            p_cs_precedes: CHAR_MAX,
+            p_sep_by_space: CHAR_MAX,
+            n_cs_precedes: CHAR_MAX,
+            n_sep_by_space: CHAR_MAX,
+            p_sign_posn: CHAR_MAX,
+            n_sign_posn: CHAR_MAX,
+            int_n_cs_precedes: CHAR_MAX,
+            int_n_sep_by_space: CHAR_MAX,
+            int_n_sign_posn: CHAR_MAX,
+            int_p_cs_precedes: CHAR_MAX,
+            int_p_sep_by_space: CHAR_MAX,
+            int_p_sign_posn: CHAR_MAX,
+        })
+    }
+}
+
+/// The run's `lconv` table (issue #92, roadmap R10e).
+///
+/// Owner: the CRT locale module, the C-locale `lconv` table. Addresses
+/// no handle space. The run's session state bundle owns the table, so a
+/// second attempt in one process answers its own table.
+fn lconv_cell() -> &'static LconvCell {
+    rine_types::session_state::state_cell(LconvCell::new)
+}
 
 struct SyncPtr<T>(T);
 
 unsafe impl<T> Sync for SyncPtr<T> {}
 unsafe impl<T> Send for SyncPtr<T> {}
 
-// Owner: the CRT `_get_current_lc_code_cp` data cell, holding one code-page
-// number. Addresses no handle space. Per-session per roadmap R10e.
-static LC_CODEPAGE: LazyLock<SyncPtr<*mut u32>> =
-    LazyLock::new(|| SyncPtr(Box::into_raw(Box::new(DEFAULT_ANSI_CODE_PAGE))));
+/// The run's `_get_current_lc_code_cp` data cell: one leaked code-page
+/// number the run answers, and mutates through the CRT's locale hooks.
+///
+// Owner: the CRT `_get_current_lc_code_cp` data cell, holding one
+// code-page number. Addresses no handle space. The run's session state
+// bundle owns the cell (issue #92, roadmap R10e); a second attempt in
+// one process answers 1252 again.
+fn lc_codepage_cell() -> &'static SyncPtr<*mut u32> {
+    rine_types::session_state::state_cell(|| {
+        SyncPtr(Box::into_raw(Box::new(DEFAULT_ANSI_CODE_PAGE)))
+    })
+}
 
 /// Returns a pointer to the current locale's `lconv` structure, which describes
 /// numeric and monetary formatting conventions (e.g., decimal point, thousands
@@ -77,10 +102,11 @@ static LC_CODEPAGE: LazyLock<SyncPtr<*mut u32>> =
 /// (decimal separator, digit grouping, currency symbol) instead of returning
 /// the minimal C locale defaults.
 pub fn localeconv() -> *mut lconv {
-    // SAFETY: LCONV is a process-lifetime static; the returned pointer is
-    // stable and the struct is never deallocated. The const-to-mut cast
-    // matches MSVCRT's `localeconv` signature (`struct lconv *`).
-    std::ptr::from_ref(&*LCONV).cast_mut()
+    // SAFETY: the run's own `lconv` table outlives the run; the returned
+    // pointer is stable and the struct is never deallocated. The
+    // const-to-mut cast matches MSVCRT's `localeconv` signature
+    // (`struct lconv *`).
+    std::ptr::from_ref(&lconv_cell().0).cast_mut()
 }
 
 /// Returns a pointer to the current locale's code page.
@@ -96,7 +122,7 @@ pub fn localeconv() -> *mut lconv {
 /// per-thread locale data that changes when `setlocale()` is called. Currently,
 /// the code page value is fixed and cannot be modified via locale changes.
 pub fn ___lc_codepage_func() -> *mut u32 {
-    LC_CODEPAGE.0
+    lc_codepage_cell().0
 }
 
 /// Returns the maximum number of bytes in a multibyte character for the current locale.

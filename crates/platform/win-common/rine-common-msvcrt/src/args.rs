@@ -26,13 +26,24 @@ impl MainArgs {
 unsafe impl Send for MainArgs {}
 unsafe impl Sync for MainArgs {}
 
-// Owner: the CRT startup cell for `main`'s argc/argv/envp arrays, built
-// from the process's own argv. Addresses no handle space. Process-wide
-// today; per-session per roadmap R10e.
-static MAIN_ARGS: OnceLock<MainArgs> = OnceLock::new();
+/// The run's CRT startup cells: the `main` argv/envp array and its wide
+/// mirror, built from the process's own argv.
+#[derive(Default)]
+struct ArgsCell {
+    narrow: OnceLock<MainArgs>,
+    wide: OnceLock<MainArgsW>,
+}
+
+// Owner: the CRT startup cells for `main`'s argc/argv/envp arrays, built
+// from the process's own argv. Addresses no handle space. The run's
+// session state bundle owns the cells (issue #92, roadmap R10e); a
+// second attempt in one process builds its own arrays.
+fn args_cell() -> &'static ArgsCell {
+    rine_types::session_state::state_cell(ArgsCell::default)
+}
 
 pub fn cached_main_args() -> &'static MainArgs {
-    MAIN_ARGS.get_or_init(|| {
+    args_cell().narrow.get_or_init(|| {
         let args: Vec<String> = std::env::args().collect();
         let argv_strings: Vec<CString> = args
             .iter()
@@ -101,9 +112,11 @@ impl MainArgsW {
 unsafe impl Send for MainArgsW {}
 unsafe impl Sync for MainArgsW {}
 
-// Owner: the CRT startup cell's wide mirror, `wmain`'s argv arrays.
-// Addresses no handle space. Per-session per roadmap R10e.
-static WIDE_MAIN_ARGS: OnceLock<MainArgsW> = OnceLock::new();
+// Owner: the CRT startup cells' wide mirror, `wmain`'s argv arrays —
+// the same bundle cell above (issue #92, roadmap R10e).
+fn cached_wide_main_args_cell() -> &'static OnceLock<MainArgsW> {
+    &args_cell().wide
+}
 
 /// Convert a Rust `&str` into a null-terminated UTF-16 `Vec<u16>`.
 fn to_wide(s: &str) -> Vec<u16> {
@@ -119,7 +132,7 @@ fn to_wide(s: &str) -> Vec<u16> {
 /// - Wildcard expansion is not performed (same as the narrow variant).
 /// - Environment variables are formatted as `"KEY=VALUE"` wide strings.
 pub fn cached_wide_main_args() -> &'static MainArgsW {
-    WIDE_MAIN_ARGS.get_or_init(|| {
+    cached_wide_main_args_cell().get_or_init(|| {
         let args: Vec<String> = std::env::args().collect();
 
         let argv_strings: Vec<Vec<u16>> = args.iter().map(|arg| to_wide(arg.as_str())).collect();

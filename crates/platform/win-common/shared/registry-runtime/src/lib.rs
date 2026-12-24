@@ -293,16 +293,25 @@ fn populate_hkcu(root: &mut RegistryKey) {
 // Owner: the registry runtime's hermetic store, which the `Reg*` APIs answer
 // from. Its open keys enter the kernel handle space only as
 // `HandleEntry::RegistryKey` rows in the handle table; the store itself maps
-// key paths to values. Process-wide today; per-session per roadmap R10e
-// (docs/singleton-inventory.md).
-static REGISTRY_STORE: OnceLock<RegistryStore> = OnceLock::new();
+// key paths to values. The run's session state bundle owns the store
+// (issue #92, roadmap R10e): a second attempt in one process answers its
+// own registry rows, seeded from its own version defaults and persisted
+// only under the persistence policy its config names (issue #50).
+#[derive(Default)]
+struct RegistryCell {
+    store: OnceLock<RegistryStore>,
+}
 
-/// Access the process-wide registry store.
+fn registry_cell() -> &'static RegistryCell {
+    rine_types::session_state::state_cell(RegistryCell::default)
+}
+
+/// Access the run's registry store.
 ///
 /// If [`init_registry_for_app`] was not called first, returns a store
 /// pre-populated with Win11 defaults.
 pub fn registry_store() -> &'static RegistryStore {
-    REGISTRY_STORE.get_or_init(RegistryStore::new)
+    registry_cell().store.get_or_init(RegistryStore::new)
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -379,26 +388,26 @@ pub fn init_registry_for_app(
     version: WindowsVersion,
     policy: PersistencePolicy,
 ) {
-    if REGISTRY_STORE.get().is_some() {
+    if registry_cell().store.get().is_some() {
         return;
     }
 
     let store = load_registry_store_for_app(exe_path, version, policy);
-    let _ = REGISTRY_STORE.set(store);
+    let _ = registry_cell().store.set(store);
 }
 
 pub fn reinit_registry_for_app(exe_path: &std::path::Path, version: WindowsVersion) {
     // The config command's own flow always reads the file it writes.
     let store = load_registry_store_for_app(exe_path, version, PersistencePolicy::Persist);
 
-    if let Some(existing) = REGISTRY_STORE.get() {
+    if let Some(existing) = registry_cell().store.get() {
         let mut existing_inner = existing.inner.lock().unwrap();
         let new_roots = store.inner.into_inner().unwrap_or_else(|e| e.into_inner());
         *existing_inner = new_roots;
         return;
     }
 
-    let _ = REGISTRY_STORE.set(store);
+    let _ = registry_cell().store.set(store);
 }
 
 fn load_registry_store_for_app(

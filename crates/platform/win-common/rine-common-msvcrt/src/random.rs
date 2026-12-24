@@ -3,7 +3,7 @@
 //! way the virtual clock reads its epoch (issue #52), starts the run's
 //! seeded random stream; the guest's own `srand` reseeds it.
 
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
 /// The linear congruential step MSVC's `rand` advances by: multiply the
 /// state by 214013, add 2531011, and read the answer from bits 16 to 30
@@ -60,13 +60,15 @@ fn initial_state() -> u32 {
 }
 
 /// The run's seeded random stream: one stream every `rand` and `srand`
-/// call in the image shares, locked because guest threads overlap freely
+/// call in the run shares, locked because guest threads overlap freely
 /// on the CRT.
 // Owner: the CRT random module, the `rand`/`srand` pair. It addresses no
-// handle space: the run's seeded stream. Process-wide today; per-session
-// per roadmap R10e.
-static SHARED_STREAM: LazyLock<Mutex<RandStream>> =
-    LazyLock::new(|| Mutex::new(RandStream::seeded(initial_state())));
+// handle space: the run's seeded stream. The run's session state bundle
+// owns the stream (issue #92, roadmap R10e): a second attempt in one
+// process reseeds the run's stream from its own config seed.
+fn shared_stream() -> &'static Mutex<RandStream> {
+    rine_types::session_state::state_cell(|| Mutex::new(RandStream::seeded(initial_state())))
+}
 
 /// `rand`: the next value of the run's seeded random stream. A panicked
 /// holder left the stream mid-step, never torn, so its answer carries on.
@@ -74,7 +76,7 @@ static SHARED_STREAM: LazyLock<Mutex<RandStream>> =
 /// # Safety
 /// Steps the locked seeded random stream and takes no pointer arguments.
 pub unsafe fn rand() -> core::ffi::c_int {
-    let mut stream = SHARED_STREAM
+    let mut stream = shared_stream()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     stream.next()
@@ -85,7 +87,7 @@ pub unsafe fn rand() -> core::ffi::c_int {
 /// # Safety
 /// Restarts the locked seeded random stream and takes no pointer arguments.
 pub unsafe fn srand(seed: core::ffi::c_uint) {
-    let mut stream = SHARED_STREAM
+    let mut stream = shared_stream()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     stream.reseed(seed);

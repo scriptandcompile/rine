@@ -9,11 +9,15 @@ use rine_types::strings::LPCSTR;
 const DEFAULT_ANSI_CODE_PAGE: u32 = 1252;
 const ANSI_CODE_PAGE_REG_PATH: &str = "SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage";
 
-// Owner: the character-navigation helpers' cached ANSI code page, read once
-// from the hermetic registry's `Nls\CodePage` key. It addresses no handle
-// space: one code-page number. Process-wide today; per-session per roadmap
-// R10e with the registry it reads.
-static ANSI_CODE_PAGE: OnceLock<u32> = OnceLock::new();
+// Owner: the character-navigation helpers' cached ANSI code page, read
+// once from the hermetic registry's `Nls\CodePage` key. It addresses no
+// handle space: one code-page number. The run's session state bundle
+// owns the row (issue #92, roadmap R10e), beside the per-session
+// registry it reads; a second attempt in one process reads the row
+// again.
+fn ansi_code_page() -> &'static OnceLock<u32> {
+    rine_types::session_state::state_cell(OnceLock::<u32>::new)
+}
 
 /// CharNextA-compatible advancement over an ANSI string.
 ///
@@ -42,7 +46,7 @@ fn ptr_to_lpcstr(ptr: *const u8) -> LPCSTR {
 }
 
 fn cached_ansi_code_page() -> u32 {
-    *ANSI_CODE_PAGE.get_or_init(resolve_ansi_code_page)
+    *ansi_code_page().get_or_init(resolve_ansi_code_page)
 }
 
 fn resolve_ansi_code_page() -> u32 {

@@ -2695,13 +2695,70 @@ const STATE_LANE_FRESH_MODULE_BASE: usize = 0x0006_0000;
 // kept beside the lane so the window rows' base is spelled in one place.
 const STATE_LANE_WINDOW_BASE: usize = 0x10000;
 
+/// The registry rows the lane's private store answers before the claim:
+/// a dirty row the run's re-seeded store must not inherit, beside the
+/// path the version defaults answer from.
+const LANE_REGISTRY_DIRTY_PATH: &str = "SOFTWARE\\RineLane";
+const LANE_CURRENT_VERSION_PATH: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+
+/// The clock epoch the lane's published config file names: 2000-01-01
+/// 00:00:00Z, as the `[determinism]` knob spells it (Unix seconds) and
+/// as the FILETIME seconds the clock answers rides since 1601
+/// (issue #92).
+const LANE_CLOCK_EPOCH_UNIX_SECONDS: u64 = 946_684_800;
+const LANE_CLOCK_EPOCH_100NS_SECONDS: u64 = 11_644_473_600 + LANE_CLOCK_EPOCH_UNIX_SECONDS;
+
+/// The lanes count the times the private `_onexit` marker and the private
+/// math error handler fired: one answer each (issue #92).
+static LANE_ONEXIT_FIRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LANE_MATH_FIRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The lane's `_onexit` marker: it fires only when a still-registered
+/// chain drains, so the run's fresh chain must never fire it.
+unsafe extern "C" fn lane_onexit_marker() -> i32 {
+    LANE_ONEXIT_FIRED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    0
+}
+
+/// The lane's math error handler: it fires only when the hook slot still
+/// carries it, so the run's fresh slot must never call it (issue #92).
+unsafe extern "C" fn lane_math_handler(
+    _exception: *mut rine_common_msvcrt::CrtMathException,
+) -> i32 {
+    LANE_MATH_FIRED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    1
+}
+
+/// Whether the wide environment block at `block` names `entry`: the
+/// block scans as the double-null-terminated `NAME=value` list the
+/// `GetEnvironmentStringsW` answer carries.
+fn lane_env_block_contains(block: *const u16, entry: &str) -> bool {
+    let mut cursor = block;
+    unsafe {
+        while *cursor != 0 {
+            let mut len = 0usize;
+            while *cursor.add(len) != 0 {
+                len += 1;
+            }
+            let name = String::from_utf16_lossy(std::slice::from_raw_parts(cursor, len));
+            if name.split('=').next() == Some(entry) {
+                return true;
+            }
+            cursor = cursor.add(len + 1);
+        }
+        false
+    }
+}
+
 /// The child side: this image's copy of the runtime answers from its private
 /// bundle before any session runs, a first attempt then fails before its
 /// claim installs anything, and the attempt that follows answers fresh kernel
 /// handle values, TLS indices, region rows, the default heap, module rows,
-/// the spoofed Windows version, window manager rows and GDI object handles
-/// through the bundle the session installed. The answers the child took land
-/// in the lane's JSON, where the parent reads them.
+/// the spoofed Windows version, window manager rows, GDI object handles, and
+/// the environment store, registry store, environment block, command-line
+/// cache, run clock and CRT tables of issue #92 through the bundle the
+/// session installed. The answers the child took land in the lane's JSON,
+/// where the parent reads them.
 #[test]
 fn session_state_bundle_child_run() {
     // The interim global-state rule, as for every in-process embed test.
@@ -2779,8 +2836,8 @@ fn session_state_bundle_child_run() {
     // session hands out cannot be inherited by accident. Two rows in each,
     // where the fresh spaces restart at their bases, so a fresh answer
     // that merely continued the private counter would stand out.
-    let dirty_window = rine_types::windows::window_manager().create_window(
-        rine_types::windows::WindowState {
+    let dirty_window =
+        rine_types::windows::window_manager().create_window(rine_types::windows::WindowState {
             hwnd: rine_types::windows::HWND::NULL,
             class_name: "Private".into(),
             title: "private lane window".into(),
@@ -2795,26 +2852,23 @@ fn session_state_bundle_child_run() {
             user_data: 0,
             menu: None,
             system_menu: None,
-        },
-    );
-    let _ = rine_types::windows::window_manager().create_window(
-        rine_types::windows::WindowState {
-            hwnd: rine_types::windows::HWND::NULL,
-            class_name: "Private".into(),
-            title: "second private window".into(),
-            style: 0,
-            ex_style: 0,
-            rect: rine_types::windows::Rect::default(),
-            client_rect: rine_types::windows::Rect::default(),
-            parent: rine_types::windows::HWND::NULL,
-            visible: false,
-            enabled: false,
-            wnd_proc: 0,
-            user_data: 0,
-            menu: None,
-            system_menu: None,
-        },
-    );
+        });
+    let _ = rine_types::windows::window_manager().create_window(rine_types::windows::WindowState {
+        hwnd: rine_types::windows::HWND::NULL,
+        class_name: "Private".into(),
+        title: "second private window".into(),
+        style: 0,
+        ex_style: 0,
+        rect: rine_types::windows::Rect::default(),
+        client_rect: rine_types::windows::Rect::default(),
+        parent: rine_types::windows::HWND::NULL,
+        visible: false,
+        enabled: false,
+        wnd_proc: 0,
+        user_data: 0,
+        menu: None,
+        system_menu: None,
+    });
     assert_eq!(
         rine_types::windows::window_manager()
             .get_window(dirty_window)
@@ -2857,6 +2911,76 @@ fn session_state_bundle_child_run() {
         rine_common_gdi32::GDI_HANDLE_BASE + 1,
         "the private GDI table answers its rows from the handle base"
     );
+    // The same for the families issue #92 moved: the environment store,
+    // the registry store, the cached environment block and command line,
+    // the run clock, and the CRT tables answer from this image's private
+    // bundle first. The private store's entry and registry row ride the
+    // private cells, so the fresh answers the run lands cannot be
+    // inherited by accident.
+    environment_runtime::set_var("RINE_LANE_PRIVATE_ENV", Some("private value"));
+    let private_env_block =
+        unsafe { rine_common_kernel32::environment::get_environment_strings_w() };
+    let private_cmd_line = rine_common_kernel32::process::cached_cmd_line();
+    // The private clock answers the host wall clock until a published
+    // config names an epoch (issue #52): the lane epoch lands the
+    // difference in the installed bundle's clock, not this cell's.
+    let mut private_stamp = rine_types::date_time::FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    unsafe {
+        rine_common_kernel32::date_time::get_system_time_as_file_time(
+            rine_types::date_time::LPFILETIME::from_raw(&raw mut private_stamp),
+        )
+    };
+    assert!(
+        private_stamp.as_u64() / 10_000_000 > LANE_CLOCK_EPOCH_100NS_SECONDS,
+        "the private clock answers the host wall clock"
+    );
+    // A private registry row the re-seeded store must not inherit.
+    let registry_private_row = {
+        let store = registry_runtime::registry_store();
+        let seeded = store.with_root_mut(rine_types::registry::HKEY_LOCAL_MACHINE, |root| {
+            root.create_subkey(LANE_REGISTRY_DIRTY_PATH).set_value(
+                "Dirty".into(),
+                rine_types::registry::RegistryValue::String("private row".into()),
+            );
+        });
+        let answered = store.with_root(rine_types::registry::HKEY_LOCAL_MACHINE, |root| {
+            root.open_subkey(LANE_REGISTRY_DIRTY_PATH).is_some()
+        });
+        seeded.is_some() && answered == Some(true)
+    };
+    assert!(
+        registry_private_row,
+        "the private registry store answers its own row"
+    );
+    // The CRT tables stand in the private bundle too: the private
+    // `_onexit` chain and math hook answer their own rows, and the
+    // pointer-valued tables record the cell they build first.
+    rine_common_msvcrt::onexit(lane_onexit_marker as *const () as usize);
+    let private_iob = rine_common_msvcrt::fake_iob_32_ptr();
+    let private_commode = rine_common_msvcrt::commode_ptr();
+    let private_lc_codepage = rine_common_msvcrt::___lc_codepage_func();
+    let private_lconv = rine_common_msvcrt::localeconv();
+    let private_main_args = rine_common_msvcrt::cached_main_args();
+    let private_allocations = rine_common_msvcrt::crt_allocations();
+    rine_common_msvcrt::set_user_math_err(lane_math_handler as *const () as usize);
+    let math_answered_before = {
+        let mut exception = rine_common_msvcrt::CrtMathException {
+            type_: 0,
+            name: std::ptr::null(),
+            arg1: 0.0,
+            arg2: 0.0,
+            retval: 0.0,
+        };
+        let answered = unsafe { rine_common_msvcrt::invoke_user_math_err(&mut exception) };
+        answered && LANE_MATH_FIRED.load(std::sync::atomic::Ordering::SeqCst) == 1
+    };
+    assert!(
+        math_answered_before,
+        "the private math hook answers its own row"
+    );
 
     let dir = std::env::temp_dir().join("embed-session");
     std::fs::create_dir_all(&dir).expect("a lane temp dir");
@@ -2892,9 +3016,17 @@ fn session_state_bundle_child_run() {
     // The second attempt claims the process and installs its bundle, then
     // returns before the guest's entry: the minimal probe image never maps.
     // Its config spoofs Windows XP, so the bundle's own answer is the one
-    // the second attempt's config landed (issue #89).
+    // the second attempt's config landed (issue #89). The same config names
+    // the run clock's `[determinism]` epoch (issue #52) and the
+    // `[environment]` entry the run's environment store seeds (issue #68):
+    // the session publishes the run's config file behind it, so the
+    // bundle's clock and store answer those rows (issue #92, roadmap R10e).
     let mut config = AppConfig::default();
     config.windows_version = rine_types::config::WindowsVersion::WinXP;
+    config.determinism.epoch = Some(LANE_CLOCK_EPOCH_UNIX_SECONDS);
+    config
+        .environment
+        .insert("RINE_LANE_SESSION_ENV".into(), "session value".into());
     let session = GuestSession::new(&guest)
         .with_config(config)
         .with_run_record_destination(Destination::Stdout);
@@ -2927,8 +3059,8 @@ fn session_state_bundle_child_run() {
     let stale_window_gone = rine_types::windows::window_manager()
         .get_window(dirty_window)
         .is_none();
-    let fresh_window = rine_types::windows::window_manager().create_window(
-        rine_types::windows::WindowState {
+    let fresh_window =
+        rine_types::windows::window_manager().create_window(rine_types::windows::WindowState {
             hwnd: rine_types::windows::HWND::NULL,
             class_name: "Lane".into(),
             title: "fresh lane window".into(),
@@ -2943,8 +3075,7 @@ fn session_state_bundle_child_run() {
             user_data: 0,
             menu: None,
             system_menu: None,
-        },
-    );
+        });
     let fresh_window_is_base = fresh_window.as_raw() == STATE_LANE_WINDOW_BASE;
     let fresh_window_visible = rine_types::windows::window_manager()
         .get_window(fresh_window)
@@ -3042,6 +3173,92 @@ fn session_state_bundle_child_run() {
         });
     let fresh_module_handle = rine_common_kernel32::process::get_module_handle("fresh.dll");
 
+    // The environment store, registry store, environment block, command
+    // line, run clock and CRT tables answer the same way through the
+    // installed bundle (issue #92): the run seeds its own config entries
+    // and version defaults, its leaked block and cache are fresh, its
+    // clock answers the published epoch, and no row of the private
+    // cells rides into the run's answers.
+    //
+    // The environment store: the private entry answers nothing in the
+    // run's store, and the run's config entry landed.
+    let env_private_gone = environment_runtime::get_var("RINE_LANE_PRIVATE_ENV").is_none();
+    let env_session_landed =
+        environment_runtime::get_var("RINE_LANE_SESSION_ENV").as_deref() == Some("session value");
+    // The run's cached environment block is its own, and carries the
+    // session's entry.
+    let fresh_env_block = unsafe { rine_common_kernel32::environment::get_environment_strings_w() };
+    let env_block_fresh = !fresh_env_block.is_null() && fresh_env_block != private_env_block;
+    let env_block_session_entry = lane_env_block_contains(fresh_env_block, "RINE_LANE_SESSION_ENV");
+    // The command-line cache is the run's own, too.
+    let cmd_line_fresh = !std::ptr::eq(
+        rine_common_kernel32::process::cached_cmd_line(),
+        private_cmd_line,
+    );
+    // The registry store: no private row rides the run's store, which
+    // answers the second attempt's config version defaults.
+    let registry_private_gone = registry_runtime::registry_store()
+        .with_root(rine_types::registry::HKEY_LOCAL_MACHINE, |root| {
+            root.open_subkey(LANE_REGISTRY_DIRTY_PATH).is_none()
+        })
+        == Some(true);
+    let registry_answers_xp = registry_runtime::registry_store().with_root(
+        rine_types::registry::HKEY_LOCAL_MACHINE,
+        |root| {
+            root.open_subkey(LANE_CURRENT_VERSION_PATH)
+                .and_then(|key| key.get_value("ProductName"))
+                .map(|value| match value {
+                    rine_types::registry::RegistryValue::String(name) => {
+                        name == "Windows XP Professional"
+                    }
+                    _ => false,
+                })
+        },
+    ) == Some(Some(true));
+    // The run clock answers the published epoch, not the host wall
+    // clock: its counter starts at the epoch and advances from there.
+    let clock_answers_lane_epoch = {
+        let mut stamp = rine_types::date_time::FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        unsafe {
+            rine_common_kernel32::date_time::get_system_time_as_file_time(
+                rine_types::date_time::LPFILETIME::from_raw(&raw mut stamp),
+            )
+        };
+        stamp.as_u64() / 10_000_000 == LANE_CLOCK_EPOCH_100NS_SECONDS
+    };
+    // The CRT tables: no private pointer rides the run's tables, and the
+    // run's `_onexit` chain and math hook slot start fresh.
+    let iob_fresh = rine_common_msvcrt::fake_iob_32_ptr() != private_iob;
+    let data_cells_fresh = rine_common_msvcrt::commode_ptr() != private_commode;
+    let lc_codepage_fresh = rine_common_msvcrt::___lc_codepage_func() != private_lc_codepage;
+    let lconv_fresh = rine_common_msvcrt::localeconv() != private_lconv;
+    let args_fresh = !std::ptr::eq(rine_common_msvcrt::cached_main_args(), private_main_args);
+    let allocations_fresh =
+        !std::ptr::eq(rine_common_msvcrt::crt_allocations(), private_allocations);
+    // The private chain's marker never fires into the run's drain.
+    // SAFETY: the lane's own marker and handler, never registered in the
+    // run's tables.
+    unsafe {
+        LANE_ONEXIT_FIRED.store(0, std::sync::atomic::Ordering::SeqCst);
+        rine_common_msvcrt::_cexit();
+    }
+    let onexit_chain_fresh = LANE_ONEXIT_FIRED.load(std::sync::atomic::Ordering::SeqCst) == 0;
+    let math_hook_fresh = {
+        LANE_MATH_FIRED.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut exception = rine_common_msvcrt::CrtMathException {
+            type_: 0,
+            name: std::ptr::null(),
+            arg1: 0.0,
+            arg2: 0.0,
+            retval: 0.0,
+        };
+        let invoked = unsafe { rine_common_msvcrt::invoke_user_math_err(&mut exception) };
+        !invoked && LANE_MATH_FIRED.load(std::sync::atomic::Ordering::SeqCst) == 0
+    };
+
     // The session retiring clears its install slot: no image answers a
     // bundle behind a freed one.
     drop(session);
@@ -3049,14 +3266,20 @@ fn session_state_bundle_child_run() {
     // And with the bundle retired, the private cell answers its own spoof
     // again: the run's XP spoof never left the bundle (issue #89).
     let private_spoof_restored = rine_types::os::get_version().csd_version == "private-spoof";
+    // The environment store and the CRT tables retire the same way: the
+    // private answers own their cells again, and no row the run built in
+    // the bundle crossed back (issue #92).
+    let private_env_restored =
+        environment_runtime::get_var("RINE_LANE_PRIVATE_ENV").as_deref() == Some("private value");
+    let iob_restored = rine_common_msvcrt::fake_iob_32_ptr() == private_iob;
     // The window manager, class registry and GDI table retire the same
     // way: the private spaces answer their own rows again, their counters
     // continuing where the private rows left off — no row the run
     // allocated in the bundle crossed back, and no fresh space restarted
     // at the bases (issue #91).
     let private_window_continues = {
-        let next = rine_types::windows::window_manager().create_window(
-            rine_types::windows::WindowState {
+        let next =
+            rine_types::windows::window_manager().create_window(rine_types::windows::WindowState {
                 hwnd: rine_types::windows::HWND::NULL,
                 class_name: "Private".into(),
                 title: "third private window".into(),
@@ -3071,8 +3294,7 @@ fn session_state_bundle_child_run() {
                 user_data: 0,
                 menu: None,
                 system_menu: None,
-            },
-        );
+            });
         next.as_raw()
     };
     let private_class_restored = rine_types::windows::window_class_registry()
@@ -3089,39 +3311,68 @@ fn session_state_bundle_child_run() {
     };
 
     let answers = std::fs::File::create(&answers_file).expect("the answers lane is writable");
-    serde_json::to_writer(
-        std::io::BufWriter::new(answers),
-        &serde_json::json!({
-            "refused_before_claim": installed_by_refusal,
-            "private_spoof_intact": private_spoof_intact,
-            "installed": installed,
-            "session_spoof_is_xp": session_spoof_is_xp,
-            "private_spoof_restored": private_spoof_restored,
-            "fresh_handle_base": fresh_handle.as_raw(),
-            "dirty_row_gone": dirty_row_gone,
-            "fresh_index": fresh_index,
-            "fresh_value": fresh_value,
-            "cleared_on_drop": cleared,
-            "dirty_region_gone": dirty_region_gone,
-            "fresh_region_visible": fresh_region_visible,
-            "dirty_heap_base": dirty_heap.as_raw(),
-            "fresh_heap_base": fresh_heap.as_raw(),
-            "dirty_module_gone": dirty_module_gone,
-            "fresh_module_handle": fresh_module_handle,
-            "stale_window_gone": stale_window_gone,
-            "fresh_window_is_base": fresh_window_is_base,
-            "fresh_window_visible": fresh_window_visible,
-            "stale_class_gone": stale_class_gone,
-            "fresh_class_registered": fresh_class_registered,
-            "fresh_pen_base": fresh_pen_base,
-            "fresh_pen_visible": fresh_pen_visible,
-            "stale_pens_gone": stale_pens_gone,
-            "private_window_continues": private_window_continues as u64,
-            "private_class_restored": private_class_restored,
-            "private_gdi_continues": private_gdi_continues as u64,
-        }),
-    )
-    .expect("the answers serialize");
+    // The R10b–R10d rows beside the R10e rows: one object per family
+    // group, merged before the write, so the macro recursion stays in
+    // its depth budget.
+    let mut answers_json = serde_json::json!({
+        "refused_before_claim": installed_by_refusal,
+        "private_spoof_intact": private_spoof_intact,
+        "installed": installed,
+        "session_spoof_is_xp": session_spoof_is_xp,
+        "private_spoof_restored": private_spoof_restored,
+        "fresh_handle_base": fresh_handle.as_raw(),
+        "dirty_row_gone": dirty_row_gone,
+        "fresh_index": fresh_index,
+        "fresh_value": fresh_value,
+        "cleared_on_drop": cleared,
+        "dirty_region_gone": dirty_region_gone,
+        "fresh_region_visible": fresh_region_visible,
+        "dirty_heap_base": dirty_heap.as_raw(),
+        "fresh_heap_base": fresh_heap.as_raw(),
+        "dirty_module_gone": dirty_module_gone,
+        "fresh_module_handle": fresh_module_handle,
+        "stale_window_gone": stale_window_gone,
+        "fresh_window_is_base": fresh_window_is_base,
+        "fresh_window_visible": fresh_window_visible,
+        "stale_class_gone": stale_class_gone,
+        "fresh_class_registered": fresh_class_registered,
+        "fresh_pen_base": fresh_pen_base,
+        "fresh_pen_visible": fresh_pen_visible,
+        "stale_pens_gone": stale_pens_gone,
+        "private_window_continues": private_window_continues as u64,
+        "private_class_restored": private_class_restored,
+        "private_gdi_continues": private_gdi_continues as u64,
+    });
+    let r10e_answers = serde_json::json!({
+        "env_private_gone": env_private_gone,
+        "env_session_landed": env_session_landed,
+        "env_block_fresh": env_block_fresh,
+        "env_block_session_entry": env_block_session_entry,
+        "cmd_line_fresh": cmd_line_fresh,
+        "registry_private_gone": registry_private_gone,
+        "registry_answers_xp": registry_answers_xp,
+        "clock_answers_lane_epoch": clock_answers_lane_epoch,
+        "iob_fresh": iob_fresh,
+        "data_cells_fresh": data_cells_fresh,
+        "lc_codepage_fresh": lc_codepage_fresh,
+        "lconv_fresh": lconv_fresh,
+        "args_fresh": args_fresh,
+        "allocations_fresh": allocations_fresh,
+        "onexit_chain_fresh": onexit_chain_fresh,
+        "math_answered_before": math_answered_before,
+        "math_hook_fresh": math_hook_fresh,
+        "private_env_restored": private_env_restored,
+        "iob_restored": iob_restored,
+    });
+    let serde_json::Value::Object(r10e_answers) = r10e_answers else {
+        panic!("the issue #92 answers are a json object");
+    };
+    answers_json
+        .as_object_mut()
+        .expect("a json object")
+        .extend(r10e_answers);
+    serde_json::to_writer(std::io::BufWriter::new(answers), &answers_json)
+        .expect("the answers serialize");
 }
 
 /// One embedded session per re-exec for the state-bundle lane: the child is
@@ -3142,7 +3393,10 @@ fn spawn_session_state_child(answers_file: &Path, home: &Path) -> std::process::
         .env_remove("RINE_STATE_DIR")
         .env_remove("RINE_CANONICAL_OS_BUILD")
         .env_remove("RINE_CANONICAL_LOCALE")
-        .env_remove("RINE_CANONICAL_CODE_PAGE");
+        .env_remove("RINE_CANONICAL_CODE_PAGE")
+        .env_remove(environment_runtime::GUEST_ENV_INJECTED_ENV)
+        .env_remove(environment_runtime::GUEST_ENV_HOST_ALLOWLIST_ENV)
+        .env_remove(rine_types::filesystem::CONFIG_FILE_ENV);
     child
         .output()
         .expect("could not re-exec the test binary for one state-bundle session")
@@ -3152,11 +3406,14 @@ fn spawn_session_state_child(answers_file: &Path, home: &Path) -> std::process::
 /// first attempt that fails before claiming, then a second attempt that
 /// installs its bundle and answers fresh kernel handle values, TLS indices,
 /// region rows, the default heap, module rows, the spoofed Windows version,
-/// and fresh window manager rows and GDI object handles through the bundle
-/// the session installed — the bundle rides the claim, and the session that
-/// owns it retires it (issue #87, and issues #88–#91 for the family rows).
+/// fresh window manager rows and GDI object handles, and the environment
+/// store, hermetic registry store, environment block, command line, run
+/// clock and CRT tables of issue #92 through the bundle the session
+/// installed — the bundle rides the claim, and the session that owns it
+/// retires it (issue #87, issues #88–#91 for the earlier family rows, and
+/// issue #92 for the environment, registry, clock and CRT families).
 #[test]
-fn a_second_attempt_in_one_process_answers_fresh_kernel_tls_windows_and_gdi_rows() {
+fn a_second_attempt_in_one_process_answers_fresh_kernel_tls_windows_gdi_and_session_rows() {
     let lane = unique_temp_dir("embed-session-state-lane");
     let home = lane.join("home");
     std::fs::create_dir_all(&home).expect("a lane home");
@@ -3305,4 +3562,90 @@ fn a_second_attempt_in_one_process_answers_fresh_kernel_tls_windows_and_gdi_rows
         Some((rine_common_gdi32::GDI_HANDLE_BASE + 2) as i64),
         "the private GDI table keeps its own counter across the run, stderr:\n{stderr}"
     );
+    // The environment store, registry store, environment block, command
+    // line, run clock and CRT tables rode the bundle the same way
+    // (issue #92): the run seeds its own config entries and version
+    // defaults, builds its own leaked block and command-line cache,
+    // answers the published clock epoch, and never inherits a row of the
+    // private cells.
+    assert_eq!(
+        answers["env_private_gone"], true,
+        "the installed bundle answers no private environment entry, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["env_session_landed"], true,
+        "the installed bundle answers the run's own config environment, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["env_block_fresh"], true,
+        "the installed bundle builds its own environment block, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["env_block_session_entry"], true,
+        "the run's environment block carries its own config entry, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["cmd_line_fresh"], true,
+        "the installed bundle caches its own command line, stderr:\n{stderr}",
+    );
+    assert_eq!(
+        answers["registry_private_gone"], true,
+        "the installed bundle answers no private registry row, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["registry_answers_xp"], true,
+        "the installed bundle's registry answers the run's own config version, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["clock_answers_lane_epoch"], true,
+        "the installed bundle's clock answers the published epoch, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["iob_fresh"], true,
+        "the installed bundle builds its own fake iob tables, stderr:\n{stderr}",
+    );
+    assert_eq!(
+        answers["data_cells_fresh"], true,
+        "the installed bundle leaks its own CRT data cells, stderr:\n{stderr}",
+    );
+    assert_eq!(
+        answers["lc_codepage_fresh"], true,
+        "the installed bundle owns its own code-page cell, stderr:\n{stderr}",
+    );
+    assert_eq!(
+        answers["lconv_fresh"], true,
+        "the installed bundle builds its own lconv table, stderr:\n{stderr}",
+    );
+    assert_eq!(
+        answers["args_fresh"], true,
+        "the installed bundle builds its own main args arrays, stderr:\n{stderr}",
+    );
+    assert_eq!(
+        answers["allocations_fresh"], true,
+        "the installed bundle tracks only its own allocations, stderr:\n{stderr}",
+    );
+    assert_eq!(
+        answers["onexit_chain_fresh"], true,
+        "the installed bundle drains its own empty _onexit chain, stderr:\n{stderr}",
+    );
+    assert_eq!(
+        answers["math_answered_before"], true,
+        "the private math hook answered its own row before the run, stderr:\n{stderr}",
+    );
+    assert_eq!(
+        answers["math_hook_fresh"], true,
+        "the installed bundle's math hook slot starts with no handler, stderr:\n{stderr}",
+    );
+    assert_eq!(
+        answers["private_env_restored"], true,
+        "the private environment store answers its own entry again when the session retires, stderr:\n{stderr}",
+    );
+    assert_eq!(
+        answers["iob_restored"], true,
+        "the private fake iob tables answer their own rows again when the session retires, stderr:\n{stderr}",
+    );
+    // The hermetic-runs contract of issue #50: the second attempt's config
+    // arrived as input, so it persisted nothing under its state tree either
+    // (the state root hangs off the child's `HOME`, the lane home).
+    assert_no_state_written(&home);
 }
