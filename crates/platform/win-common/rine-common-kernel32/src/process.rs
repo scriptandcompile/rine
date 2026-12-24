@@ -4,7 +4,7 @@ use std::panic::{UnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use rine_dlls::{DllRegistry, LookupResult, WinApiFunc};
 use rine_runtime_core::loader::memory::LoadedImage;
@@ -398,7 +398,8 @@ pub struct MappedModule {
     pub parsed_pe: Option<Arc<ParsedPe>>,
 }
 
-/// The process-wide table of DLL modules rine mapped itself.
+/// The table of DLL modules the run's loader mapped, answered through
+/// `module_table` from the run's session state bundle.
 ///
 /// # Handle space
 ///
@@ -413,7 +414,14 @@ pub struct MappedModule {
 /// registers it here, and owns the mapping through the record: `FreeLibrary`
 /// drops both once the module's last load reference has run its detach
 /// notification (issue #19).
-static MODULE_TABLE: LazyLock<Mutex<Vec<MappedModule>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+///
+/// The rows live in the run's session state bundle (issue #88, roadmap
+/// R10b); the fallback where no host accessor resolves is spelled out in
+/// [`rine_types::session_state::state_cell`]. The session lanes name the
+/// rows through this table to pin what a run answers.
+pub fn module_table() -> &'static Mutex<Vec<MappedModule>> {
+    rine_types::session_state::state_cell(|| Mutex::new(Vec::new()))
+}
 
 /// The name the module table keys on: file name portion, lowercased, with
 /// the extension the guest left off restored the way the loader appends it.
@@ -496,11 +504,34 @@ pub struct LoaderAbi {
 /// plugin asks the dynamic linker which file hosts its code, and registers
 /// that file as a dynamic provider: guest DLL imports of the provided
 /// names then resolve to the plugin's own exports.
-// Owner: the loader, which registers plugin-backed DLLs in this image's
-// copy and answers guest imports from them; the plugin DLL handles name
-// MODULE_TABLE's handle space. Process-wide today; per-session per roadmap
-// R10b.
-static DLL_PLUGINS: LazyLock<DllRegistry> = LazyLock::new(|| {
+// Owner: the loader, which registers plugin-backed DLLs and answers
+// guest imports from them; the plugin DLL handles name the module
+// table's handle space. The rows ride the run's session state bundle
+// (issue #88, roadmap R10b): the installed bundle's rows while a session
+// owns the run, and this image's private bundle's rows where none is
+// installed — unit tests, statically linked tools, and the x86 helper's
+// provider images keep today's process-static behavior.
+fn dll_plugins() -> &'static DllRegistry {
+    dll_plugins_cell().registry.get_or_init(build_dll_plugins)
+}
+
+/// The run's plugin image registry and the install-count baseline the
+/// re-patch pass compares against ride one cell: the registry is built
+/// at the first consult, and the counter is that registry's baseline
+/// from the build.
+#[derive(Default)]
+struct DllPluginsCell {
+    registry: OnceLock<DllRegistry>,
+    repatched_installs: AtomicUsize,
+}
+
+/// The run's plugin image registry cell, answered from the session state
+/// bundle (issue #88, roadmap R10b).
+fn dll_plugins_cell() -> &'static DllPluginsCell {
+    rine_types::session_state::state_cell(DllPluginsCell::default)
+}
+
+fn build_dll_plugins() -> DllRegistry {
     let mut registry = DllRegistry::new_lazy();
     // The launcher installs the run's config-file providers into this image
     // when it opens the plugin (issue #59). Providers the run's search order
@@ -564,20 +595,13 @@ static DLL_PLUGINS: LazyLock<DllRegistry> = LazyLock::new(|| {
     // provider that registered after the bind (issue #62).
     repatch_bound_images(&registry);
     // A provider the registry opens lazily on a later lookup installs after
-    // this point; the counter below is the baseline the next consult
-    // compares against.
-    REPATCHED_PROVIDER_INSTALLS.store(registry.metrics().providers_installed, Ordering::Relaxed);
+    // this point; the baseline is the counter the next consult compares
+    // against.
+    dll_plugins_cell()
+        .repatched_installs
+        .store(registry.metrics().providers_installed, Ordering::Relaxed);
     registry
-});
-
-/// Providers this image's DLL registry had installed the last time the
-/// re-patch pass ran. A lazy provider opens on the first lookup that names
-/// its DLL, and the count moves there, not at plugin-directory registration
-/// (issue #62).
-// Owner: the loader's lazy re-patch pass, counting the providers this
-// image installed. The count guards no handle space beyond the DLL plugin
-// registry itself. Process-wide today; per-session per roadmap R10b.
-static REPATCHED_PROVIDER_INSTALLS: AtomicUsize = AtomicUsize::new(0);
+}
 
 /// A provider the launcher never registered can still stand in this image:
 /// the run's plugin directory names it, and the registry opens it on the
@@ -585,13 +609,20 @@ static REPATCHED_PROVIDER_INSTALLS: AtomicUsize = AtomicUsize::new(0);
 /// pass, every bound image — the main exe and the modules the loader mapped
 /// — takes one more import pass, so the guest's next call through a slot
 /// the launcher bound lands on the late provider (issue #62).
+///
+/// The baseline counter sits in the run's plugin registry cell (issue #88,
+/// roadmap R10b): a lazy provider opens on the first lookup that names its
+/// DLL, and the count moves there, not at plugin-directory registration
+/// (issue #62).
 fn repatch_if_late_providers_arrived() {
-    let installed = DLL_PLUGINS.metrics().providers_installed;
-    if installed == 0 || installed == REPATCHED_PROVIDER_INSTALLS.load(Ordering::Relaxed) {
+    let cell = dll_plugins_cell();
+    let registry = cell.registry.get_or_init(build_dll_plugins);
+    let installed = registry.metrics().providers_installed;
+    if installed == 0 || installed == cell.repatched_installs.load(Ordering::Relaxed) {
         return;
     }
-    REPATCHED_PROVIDER_INSTALLS.store(installed, Ordering::Relaxed);
-    repatch_bound_images(&DLL_PLUGINS);
+    cell.repatched_installs.store(installed, Ordering::Relaxed);
+    repatch_bound_images(registry);
 }
 
 /// Re-patch every image bound before the providers `registry` just installed
@@ -634,7 +665,7 @@ fn repatch_bound_images(registry: &DllRegistry) {
 
     // The module images: records the loader mapped earlier in this run,
     // still holding their own file-parsed import metadata.
-    let table = MODULE_TABLE.lock().unwrap();
+    let table = module_table().lock().unwrap();
     for module in table.iter() {
         let (Some(image), Some(parsed)) = (module.image.as_ref(), module.parsed_pe.as_ref()) else {
             continue;
@@ -761,7 +792,7 @@ fn library_search_candidates(file_name: &str) -> Vec<PathBuf> {
 /// `name`, with its reference count bumped for the calling load.
 fn take_module_reference(name: &str) -> Option<usize> {
     let name = module_name(name);
-    let mut table = MODULE_TABLE.lock().unwrap();
+    let mut table = module_table().lock().unwrap();
     let module = table.iter_mut().find(|module| module.name == name)?;
     module.reference_count += 1;
     Some(module.base)
@@ -782,7 +813,7 @@ fn plugin_module_handle(name: &str) -> usize {
 /// own load; a `GetModuleHandle` lookup takes none, and a record an earlier
 /// lookup registered still takes the load's reference.
 fn register_plugin_module(name: &str, takes_load_reference: bool) -> usize {
-    let mut table = MODULE_TABLE.lock().unwrap();
+    let mut table = module_table().lock().unwrap();
     if let Some(module) = table.iter_mut().find(|module| module.name == name) {
         if takes_load_reference {
             module.reference_count += 1;
@@ -810,7 +841,7 @@ fn register_plugin_module(name: &str, takes_load_reference: bool) -> usize {
 /// lock is held, so no borrow outlives the guard.
 fn find_loaded_dll(dll_name: &str) -> Option<(usize, usize, bool)> {
     let name = module_name(dll_name);
-    let table = MODULE_TABLE.lock().unwrap();
+    let table = module_table().lock().unwrap();
     table
         .iter()
         .find(|module| module.name == name)
@@ -835,7 +866,7 @@ fn find_loaded_dll(dll_name: &str) -> Option<(usize, usize, bool)> {
 /// space while the guest runs. The `file_name` must name a DLL whose image
 /// stays mapped while the table answers its handle: the record owns the
 /// mapping, and `FreeLibrary` unloads it at the last reference (see
-/// `MODULE_TABLE`'s handle-space notes).
+/// the module table's handle-space notes).
 ///
 /// # Returns
 /// The module handle (its guest-visible image base), or 0 on failure, with
@@ -949,14 +980,14 @@ unsafe fn load_module(
     // provider or built-in answer, and a PE file of that name beside the
     // exe never maps (issue #61).
     let dll_name = module_name(file_name);
-    if DLL_PLUGINS.is_forced_stub_dll(&dll_name) {
+    if dll_plugins().is_forced_stub_dll(&dll_name) {
         debug!(
             api = "LoadLibraryExW",
             file_name, "plugin-backed module answers a DLL name the config file forces to stub"
         );
         return register_plugin_module(&dll_name, true);
     }
-    if DLL_PLUGINS.has_dll(&dll_name) {
+    if dll_plugins().has_dll(&dll_name) {
         debug!(
             api = "LoadLibraryExW",
             file_name, "plugin-backed module answers a DLL name an implemented plugin covers"
@@ -1020,7 +1051,7 @@ unsafe fn load_module(
 
     // The record owns the mapping until `FreeLibrary` drops it at the last
     // reference (issue #19).
-    MODULE_TABLE.lock().unwrap().push(MappedModule {
+    module_table().lock().unwrap().push(MappedModule {
         base,
         size,
         name: dll_name,
@@ -1079,8 +1110,8 @@ unsafe fn bind_dll_imports(
     for entry in &import_data.import_data {
         let dll_name = entry.name;
         if find_loaded_dll(dll_name).is_some()
-            || DLL_PLUGINS.is_forced_stub_dll(dll_name)
-            || DLL_PLUGINS.has_dll(dll_name)
+            || dll_plugins().is_forced_stub_dll(dll_name)
+            || dll_plugins().has_dll(dll_name)
         {
             continue;
         }
@@ -1161,7 +1192,7 @@ fn resolve_mapped_import(
     });
     if let Some((base, size)) = mapped {
         // SAFETY: the module table answers only mappings the loader owns
-        // until they free (see MODULE_TABLE's handle-space notes).
+        // until they free (see the module table's handle-space notes).
         let image = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
         let exported = match function {
             // The number counts off the mapped DLL's own ordinal base into
@@ -1179,8 +1210,8 @@ fn resolve_mapped_import(
     // nor the number: the plugin lookup answers unimplemented, and the load
     // fails with ERROR_PROC_NOT_FOUND.
     match function {
-        ImportedFunction::Name(name) => DLL_PLUGINS.resolve_by_name(dll_name, name),
-        ImportedFunction::Ordinal(ordinal) => DLL_PLUGINS.resolve_by_ordinal(dll_name, ordinal),
+        ImportedFunction::Name(name) => dll_plugins().resolve_by_name(dll_name, name),
+        ImportedFunction::Ordinal(ordinal) => dll_plugins().resolve_by_ordinal(dll_name, ordinal),
     }
 }
 
@@ -1321,7 +1352,7 @@ impl std::fmt::Display for ProcName<'_> {
 /// raw memory. The `module` handle must come from `LoadLibraryExW` and name
 /// a mapping the table still answers: `FreeLibrary` drops the record before
 /// it unmaps, so an answered handle names a mapped image (see
-/// [`MODULE_TABLE`]'s handle space notes).
+/// the module table's handle-space notes).
 ///
 /// # Returns
 /// The export's guest-visible address, or 0 with `GetLastError` set when
@@ -1369,11 +1400,11 @@ pub unsafe fn get_proc_address_by_ordinal(module: usize, ordinal: u16) -> usize 
 /// `module` must name a mapping the module table still answers, or a
 /// plugin-backed handle the table registered: an answered handle owns a
 /// mapped image the lookup reads its export table from (see
-/// [`MODULE_TABLE`]'s handle space notes).
+/// the module table's handle-space notes).
 unsafe fn lookup_proc_address(module: usize, proc_name: ProcName<'_>) -> usize {
     // A plugin-backed module reads the DLL plugin's export table, not an
     // image base: the handle named no mapping to read exports from.
-    let plugin_dll = MODULE_TABLE
+    let plugin_dll = module_table()
         .lock()
         .unwrap()
         .iter()
@@ -1384,7 +1415,7 @@ unsafe fn lookup_proc_address(module: usize, proc_name: ProcName<'_>) -> usize {
         return unsafe { registry_get_proc_address(&dll_name, proc_name) };
     }
 
-    let Some(size) = MODULE_TABLE
+    let Some(size) = module_table()
         .lock()
         .unwrap()
         .iter()
@@ -1396,7 +1427,7 @@ unsafe fn lookup_proc_address(module: usize, proc_name: ProcName<'_>) -> usize {
     };
 
     // SAFETY: the record holds the mapping it answers, so an answered
-    // handle names a mapped image (see MODULE_TABLE's handle space notes).
+    // handle names a mapped image (see the module table's handle-space notes).
     let image = unsafe { std::slice::from_raw_parts(module as *const u8, size) };
     let found = match proc_name {
         ProcName::Name(name) => exports::find_export(image, name),
@@ -1464,7 +1495,7 @@ fn forwarder_parts(forwarder: &str) -> Option<(&str, &str)> {
 /// # Safety
 /// Reads guest memory: every mapped record of the module table names an
 /// image readable for its recorded size while its record lives (see
-/// [`MODULE_TABLE`]'s handle space notes). A record whose image was
+/// the module table's handle-space notes). A record whose image was
 /// unmapped would hand this function dangling reads.
 unsafe fn resolve_forwarded_export(forwarder: &str) -> Option<usize> {
     let mut forwarder = forwarder.to_owned();
@@ -1476,7 +1507,7 @@ unsafe fn resolve_forwarded_export(forwarder: &str) -> Option<usize> {
         // a module the loader mapped, its DLL plugin's export table for a
         // plugin-backed module. The triple is copied while the table lock
         // is held, so no borrow outlives the guard.
-        let record = MODULE_TABLE
+        let record = module_table()
             .lock()
             .unwrap()
             .iter()
@@ -1488,7 +1519,7 @@ unsafe fn resolve_forwarded_export(forwarder: &str) -> Option<usize> {
         // the export's maturity tag on its log line.
         let answers_plugin = match record {
             Some((_, _, plugin_backed)) => plugin_backed,
-            None => DLL_PLUGINS.is_forced_stub_dll(&dll_name) || DLL_PLUGINS.has_dll(&dll_name),
+            None => dll_plugins().is_forced_stub_dll(&dll_name) || dll_plugins().has_dll(&dll_name),
         };
         if answers_plugin {
             let address = unsafe { registry_get_proc_address(&dll_name, ProcName::Name(export)) };
@@ -1545,8 +1576,8 @@ unsafe fn resolve_forwarded_export(forwarder: &str) -> Option<usize> {
 /// name is ever searched.
 unsafe fn registry_get_proc_address(dll_name: &str, proc_name: ProcName<'_>) -> usize {
     let lookup = match proc_name {
-        ProcName::Name(name) => DLL_PLUGINS.resolve_by_name(dll_name, name),
-        ProcName::Ordinal(ordinal) => DLL_PLUGINS.resolve_by_ordinal(dll_name, ordinal),
+        ProcName::Name(name) => dll_plugins().resolve_by_name(dll_name, name),
+        ProcName::Ordinal(ordinal) => dll_plugins().resolve_by_ordinal(dll_name, ordinal),
     };
     // The lookup named a DLL whose providers the registry opened lazily: a
     // late install lands on the images the guest already bound before this
@@ -1630,7 +1661,7 @@ unsafe fn registry_get_proc_address(dll_name: &str, proc_name: ProcName<'_>) -> 
 ///   unload as Windows does: a `FreeLibrary` issued from code inside the
 ///   module being freed would return into unmapped memory.
 pub unsafe fn free_library(module: usize, abi: &LoaderAbi) -> BOOL {
-    let mut table = MODULE_TABLE.lock().unwrap();
+    let mut table = module_table().lock().unwrap();
     let index = match table.iter().position(|record| record.base == module) {
         Some(index) => index,
         None => {
@@ -1663,8 +1694,8 @@ pub unsafe fn free_library(module: usize, abi: &LoaderAbi) -> BOOL {
         // The reverse export index may still map this module's registered
         // export addresses to its dropped handle: forget the name so the
         // next address query refills the index, and drop the stale entries.
-        let mut addresses = PLUGIN_EXPORT_ADDRESSES.lock().unwrap();
-        let mut indexed = PLUGIN_EXPORT_INDEXED_DLLS.lock().unwrap();
+        let mut addresses = plugin_export_addresses().lock().unwrap();
+        let mut indexed = plugin_indexed_dlls().lock().unwrap();
         addresses.retain(|_, handle| *handle != record.base);
         indexed.remove(record.name.as_str());
     }
@@ -2335,7 +2366,7 @@ fn restore_fault_signal_handlers(previous: &[libc::sigaction; FATAL_SIGNALS.len(
 /// - Modules a side-by-side manifest loaded are not in the table at all.
 pub fn get_module_handle(spelling: &str) -> usize {
     let name = module_name(spelling);
-    let found = MODULE_TABLE
+    let found = module_table()
         .lock()
         .unwrap()
         .iter()
@@ -2350,7 +2381,7 @@ pub fn get_module_handle(spelling: &str) -> usize {
     // lookup of that name answers the same handle. A forced DLL answers
     // the same way: its exports read the fallback stub, never a file
     // (issue #61).
-    if DLL_PLUGINS.is_forced_stub_dll(&name) || DLL_PLUGINS.has_dll(&name) {
+    if dll_plugins().is_forced_stub_dll(&name) || dll_plugins().has_dll(&name) {
         return register_plugin_module(&name, false);
     }
 
@@ -2399,7 +2430,7 @@ pub fn get_module_handle_for_address(address: usize) -> usize {
 /// `address`, or `None` when the table holds no such record. A
 /// plugin-backed record names no image to stand across anything.
 fn mapped_module_handle_for_address(address: usize) -> Option<usize> {
-    MODULE_TABLE
+    module_table()
         .lock()
         .unwrap()
         .iter()
@@ -2418,19 +2449,21 @@ fn mapped_module_handle_for_address(address: usize) -> Option<usize> {
 /// address query that needs it.
 // Owner: the loader's `GetModuleHandleExW(FROM_ADDRESS)` lane — every
 // registered export address of every plugin-backed module maps to its
-// module handle, a row of MODULE_TABLE's handle space. Process-wide today;
-// per-session per roadmap R10b.
-static PLUGIN_EXPORT_ADDRESSES: LazyLock<Mutex<HashMap<usize, usize>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+// module handle, a row of the module table's handle space. The rows ride
+// the run's session state bundle (issue #88, roadmap R10b).
+fn plugin_export_addresses() -> &'static Mutex<HashMap<usize, usize>> {
+    rine_types::session_state::state_cell(|| Mutex::new(HashMap::new()))
+}
 
 /// The DLL names whose registered export addresses the index already
 /// carries: a later query asks the DLL registry once per name.
 ///
 /// Owner: the same `GetModuleHandleExW(FROM_ADDRESS)` index bookkeeping —
 /// which DLL names it has filled. It addresses no handle space of its own;
-/// process-wide today; per-session per roadmap R10b.
-static PLUGIN_EXPORT_INDEXED_DLLS: LazyLock<Mutex<HashSet<String>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+/// the rows ride the run's session state bundle (issue #88, roadmap R10b).
+fn plugin_indexed_dlls() -> &'static Mutex<HashSet<String>> {
+    rine_types::session_state::state_cell(|| Mutex::new(HashSet::new()))
+}
 
 /// The handle of the plugin-backed module whose DLL registry registered an
 /// export at `address`. The module table records a plugin-backed module at
@@ -2438,7 +2471,7 @@ static PLUGIN_EXPORT_INDEXED_DLLS: LazyLock<Mutex<HashSet<String>>> =
 /// registry once per such name: a later query answers from the index
 /// instead of reading the registry again.
 fn plugin_module_for_address(address: usize) -> Option<usize> {
-    let plugin_backed: Vec<(String, usize)> = MODULE_TABLE
+    let plugin_backed: Vec<(String, usize)> = module_table()
         .lock()
         .unwrap()
         .iter()
@@ -2446,11 +2479,11 @@ fn plugin_module_for_address(address: usize) -> Option<usize> {
         .map(|module| (module.name.clone(), module.base))
         .collect();
 
-    let mut index = PLUGIN_EXPORT_ADDRESSES.lock().unwrap();
-    let mut indexed = PLUGIN_EXPORT_INDEXED_DLLS.lock().unwrap();
+    let mut index = plugin_export_addresses().lock().unwrap();
+    let mut indexed = plugin_indexed_dlls().lock().unwrap();
     for (dll_name, handle) in plugin_backed {
         if !indexed.contains(dll_name.as_str()) {
-            for export_address in DLL_PLUGINS.export_addresses(&dll_name) {
+            for export_address in dll_plugins().export_addresses(&dll_name) {
                 index.insert(export_address, handle);
             }
             indexed.insert(dll_name);
@@ -2759,7 +2792,7 @@ mod tests {
         reference_count: usize,
         format: Option<PeFormat>,
     ) {
-        MODULE_TABLE.lock().unwrap().push(MappedModule {
+        module_table().lock().unwrap().push(MappedModule {
             base,
             size: 0x1000,
             name: name.to_owned(),
@@ -2804,7 +2837,7 @@ mod tests {
         // back its handle instead of mapping the DLL a second time, and the
         // second load bumps the one reference count the handle shares.
         let _guard = TEST_GUARD.lock().unwrap();
-        MODULE_TABLE.lock().unwrap().push(MappedModule {
+        module_table().lock().unwrap().push(MappedModule {
             base: 0x1000_0000,
             size: 0x1000,
             name: "table_backed_module.dll".to_owned(),
@@ -2819,7 +2852,7 @@ mod tests {
             unsafe { load_library("table_backed_module.dll", &TEST_ABI) },
             0x1000_0000
         );
-        let table = MODULE_TABLE.lock().unwrap();
+        let table = module_table().lock().unwrap();
         let module = table
             .iter()
             .find(|module| module.name == "table_backed_module.dll")
@@ -2938,7 +2971,7 @@ mod tests {
         // plugin declares answers 0 with an accurate error: rine never
         // hands out the stub address the lookup names.
         let _guard = TEST_GUARD.lock().unwrap();
-        MODULE_TABLE.lock().unwrap().push(MappedModule {
+        module_table().lock().unwrap().push(MappedModule {
             base: 0x3100_0000,
             size: 0,
             name: "dll_unit_ordinal_plugin.dll".to_owned(),
@@ -3088,7 +3121,7 @@ mod tests {
     }
 
     fn push_image_module(table_name: &str, image: &[u8]) {
-        MODULE_TABLE.lock().unwrap().push(MappedModule {
+        module_table().lock().unwrap().push(MappedModule {
             base: image.as_ptr() as usize,
             size: image.len(),
             name: table_name.to_owned(),
@@ -3155,7 +3188,7 @@ mod tests {
     #[test]
     fn get_module_handle_answers_a_recorded_module_by_another_spelling() {
         let _guard = TEST_GUARD.lock().unwrap();
-        MODULE_TABLE.lock().unwrap().push(MappedModule {
+        module_table().lock().unwrap().push(MappedModule {
             base: 0x2000_0000,
             size: 0x1000,
             name: "recorded_spelling.dll".to_owned(),
@@ -3174,7 +3207,7 @@ mod tests {
             get_module_handle("sub/dir/RECORDED_SPELLING.Dll"),
             0x2000_0000
         );
-        let table = MODULE_TABLE.lock().unwrap();
+        let table = module_table().lock().unwrap();
         let module = table
             .iter()
             .find(|module| module.name == "recorded_spelling.dll")
@@ -3188,7 +3221,7 @@ mod tests {
         // every address in its image, so interior addresses name its one
         // handle — the base inclusive, the size exclusive.
         let _guard = TEST_GUARD.lock().unwrap();
-        MODULE_TABLE.lock().unwrap().push(MappedModule {
+        module_table().lock().unwrap().push(MappedModule {
             base: 0x0410_0000,
             size: 0x2000,
             name: "address_owner.dll".to_owned(),
@@ -3202,7 +3235,7 @@ mod tests {
         assert_eq!(get_module_handle_for_address(0x0410_0000), 0x0410_0000);
         assert_eq!(get_module_handle_for_address(0x0410_0120), 0x0410_0000);
         assert_eq!(get_module_handle_for_address(0x0410_1fff), 0x0410_0000);
-        let table = MODULE_TABLE.lock().unwrap();
+        let table = module_table().lock().unwrap();
         let record = table
             .iter()
             .find(|record| record.name == "address_owner.dll")
@@ -3234,7 +3267,7 @@ mod tests {
         // table, and an export that table lacks fails with an accurate
         // error rather than searching the disk file of the same name.
         let _guard = TEST_GUARD.lock().unwrap();
-        MODULE_TABLE.lock().unwrap().push(MappedModule {
+        module_table().lock().unwrap().push(MappedModule {
             base: 0x3000_0000,
             size: 0,
             name: "plugin_backed_module.dll".to_owned(),

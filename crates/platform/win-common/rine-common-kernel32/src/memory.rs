@@ -1,6 +1,6 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{LazyLock, Mutex, Once};
+use std::sync::{Mutex, Once, OnceLock};
 
 use rine_types::errors::BOOL;
 use rine_types::handles::{HANDLE, HGLOBAL, HLOCAL, HandleEntry, HeapState, handle_table};
@@ -162,20 +162,35 @@ impl MemoryRegionRecord {
     }
 }
 
-/// The region table: every region rine's memory APIs and the loader know about.
+/// The run's region table: every region rine's memory APIs and the loader
+/// know about, keyed by base address so a query walks the range ending at
+/// or before the queried address.
 ///
-/// `VirtualQuery` answers a record from this table, and `VirtualProtect` reads
-/// its prior protection from the same record it then updates.
-/// Its owner: the memory APIs in this module, which `VirtualAlloc` inserts a record
-/// for and `VirtualFree` drops it; the loader, whose `LoadLibrary` and
-/// `FreeLibrary` in `process` insert and drop the images it maps; and the
-/// launcher, whose published environment names the main image. Process-wide
-/// until roadmap R10 moves it behind a session.
-///
-/// Keyed by base address so a query walks the range ending at or before the
-/// queried address.
-pub static VIRTUAL_REGIONS: LazyLock<Mutex<BTreeMap<usize, MemoryRegionRecord>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+/// `VirtualQuery` answers a record from the rows, and `VirtualProtect`
+/// reads its prior protection from the same record it then updates.
+/// Its owner: the memory APIs in this module, which `VirtualAlloc` inserts
+/// a record for and `VirtualFree` drops it; the loader, whose `LoadLibrary`
+/// and `FreeLibrary` in `process` insert and drop the images it maps; and
+/// the launcher, whose published environment names the main image. The
+/// run's session state bundle owns the rows (issue #88, roadmap R10b); see
+/// [`region_table`].
+#[derive(Default)]
+struct RegionTable {
+    rows: Mutex<BTreeMap<usize, MemoryRegionRecord>>,
+    /// The main image's record enters the table once, from the base and
+    /// size the launcher publishes. The kernel32 image's plugin copy never
+    /// sees the launcher's mapping, so the environment is the channel (see
+    /// `main_image_base`). The guard travels with the rows it seeds, so a
+    /// fresh bundle answers a fresh main-image row.
+    main_image_seeded: Once,
+}
+
+/// The run's region table, answered from the run's session state bundle
+/// (issue #88, roadmap R10b); the fallback where no host accessor resolves
+/// is spelled out in [`rine_types::session_state::state_cell`].
+fn region_table() -> &'static RegionTable {
+    rine_types::session_state::state_cell(RegionTable::default)
+}
 
 /// The record covering `address`, keyed by its base address so `VirtualProtect`
 /// can write its protection onto the record `VirtualQuery` answers.
@@ -190,21 +205,14 @@ fn covering_mut(
         .filter(|record| record.covers(address))
 }
 
-/// The main image's record enters the table once, from the base and size the
-/// launcher publishes. The kernel32 image's plugin copy never sees the
-/// launcher's mapping, so the environment is the channel (see `main_image_base`).
-// Owner: the region table's main-image insert, fired once from the
-// launcher's published base and size; it guards no handle space beyond the
-// table itself. Process-wide today; per-session per roadmap R10b.
-static MAIN_IMAGE_REGION: Once = Once::new();
-
 /// Records an image region the loader mapped, so a query inside it answers an
 /// image region rather than a free range.
 pub fn map_image_region(base: usize, size: usize) {
     if base == 0 || size == 0 {
         return;
     }
-    VIRTUAL_REGIONS
+    region_table()
+        .rows
         .lock()
         .unwrap()
         .insert(base, MemoryRegionRecord::image(base, size));
@@ -212,31 +220,42 @@ pub fn map_image_region(base: usize, size: usize) {
 
 /// Drops the image region a `FreeLibrary` unmapped.
 pub fn unmap_image_region(base: usize) {
-    VIRTUAL_REGIONS.lock().unwrap().remove(&base);
+    region_table().rows.lock().unwrap().remove(&base);
 }
 
 /// Puts the main image's region in the table, once, reading the launcher's
 /// published base and size.
 fn seed_main_image_region() {
-    MAIN_IMAGE_REGION.call_once(|| {
+    region_table().main_image_seeded.call_once(|| {
         let (base, size) = crate::process::main_image_region();
         map_image_region(base, size);
     });
 }
 
+/// The run's default heap: the row the session's kernel handle space keeps
+/// for it, taken at the first use (issue #88, roadmap R10b).
+#[derive(Default)]
+struct DefaultHeap {
+    handle: OnceLock<HANDLE>,
+}
+
 /// The default process heap, used by HeapAlloc with a null heap handle.
 /// This is lazily initialized on first use.
-//
+///
 // Owner: the memory module, which `HeapAlloc`/`HeapFree` drive; the cell
-// holds the default heap's handle — the value of the row the kernel handle
-// space keeps — taken at the first use. Process-wide today; per-session per
-// roadmap R10b.
-pub static DEFAULT_HEAP: LazyLock<HANDLE> = LazyLock::new(|| {
-    handle_table().insert(HandleEntry::Heap(HeapState {
-        allocations: Mutex::new(HashMap::new()),
-        flags: 0,
-    }))
-});
+// holds the default heap's handle — the value of the row the session's
+// kernel handle space keeps — taken at the first use. The run's session
+// state bundle owns the cell (issue #88, roadmap R10b).
+pub fn default_heap() -> HANDLE {
+    *rine_types::session_state::state_cell(DefaultHeap::default)
+        .handle
+        .get_or_init(|| {
+            handle_table().insert(HandleEntry::Heap(HeapState {
+                allocations: Mutex::new(HashMap::new()),
+                flags: 0,
+            }))
+        })
+}
 
 /// Create a new private heap.
 ///
@@ -464,7 +483,7 @@ pub unsafe fn heap_realloc(
 /// The default process heap cannot be destroyed, and attempting to do so will fail.
 pub fn heap_destroy(heap_handle: HANDLE) -> BOOL {
     // Don't allow destroying the default process heap.
-    if heap_handle == *DEFAULT_HEAP {
+    if heap_handle == default_heap() {
         return BOOL::FALSE;
     }
 
@@ -644,7 +663,8 @@ pub unsafe fn virtual_alloc(
         protect,
         alloc_type & (MEM_COMMIT | MEM_RESERVE),
     );
-    VIRTUAL_REGIONS
+    region_table()
+        .rows
         .lock()
         .unwrap()
         .insert(ptr as usize, record.clone());
@@ -707,7 +727,7 @@ pub unsafe fn virtual_free(address: *mut u8, _size: usize, free_type: u32) -> BO
         // leaves it through `FreeLibrary`, so an image record put back is
         // the free's answer.
         let record = {
-            let mut table = VIRTUAL_REGIONS.lock().unwrap();
+            let mut table = region_table().rows.lock().unwrap();
             match table.remove(&(address as usize)) {
                 Some(record) if record.region_type == MEM_PRIVATE => record,
                 Some(record) => {
@@ -724,7 +744,8 @@ pub unsafe fn virtual_free(address: *mut u8, _size: usize, free_type: u32) -> BO
             // The mapping outlived the failed unmap: put the record back
             // so `VirtualQuery` and the free's own retry answer the region
             // until a later free takes the record with the traffic.
-            VIRTUAL_REGIONS
+            region_table()
+                .rows
                 .lock()
                 .unwrap()
                 .insert(address as usize, record);
@@ -793,7 +814,8 @@ pub fn query_buffer_accepts(buffer: *const u8, length: usize, record_size: usize
 ///   mapped an image into.
 pub fn virtual_query(address: usize) -> MemoryRegionRecord {
     seed_main_image_region();
-    let record = VIRTUAL_REGIONS
+    let record = region_table()
+        .rows
         .lock()
         .unwrap()
         .range(..=address)
@@ -867,7 +889,7 @@ pub unsafe fn virtual_protect(
     // One critical section around the record: read the protection the region
     // carries now, hand it back as the prior protection, and leave the record
     // holding the new one.
-    let mut table = VIRTUAL_REGIONS.lock().unwrap();
+    let mut table = region_table().rows.lock().unwrap();
     let prior = covering_mut(&mut table, address as usize).map(|record| record.protect);
 
     let prot = win_protect_to_linux(new_protect);
@@ -921,7 +943,7 @@ pub unsafe fn virtual_protect(
 /// but for new code or code that requires more advanced heap management features,
 /// it is recommended to use `HeapAlloc` with the default heap handle instead.
 pub unsafe fn local_alloc(_uflags: u32, size: usize) -> HLOCAL {
-    HLOCAL::from_raw(heap_alloc(*DEFAULT_HEAP, HEAP_ZERO_MEMORY, size) as isize)
+    HLOCAL::from_raw(heap_alloc(default_heap(), HEAP_ZERO_MEMORY, size) as isize)
 }
 
 /// Allocates a block of memory from the default process heap.
@@ -961,7 +983,7 @@ pub unsafe fn local_alloc(_uflags: u32, size: usize) -> HLOCAL {
 /// but for new code or code that requires more advanced heap management features,
 /// it is recommended to use `HeapAlloc` with the default heap handle instead.
 pub unsafe fn global_alloc(_uflags: u32, size: usize) -> HGLOBAL {
-    HGLOBAL::from_raw(heap_alloc(*DEFAULT_HEAP, HEAP_ZERO_MEMORY, size) as isize)
+    HGLOBAL::from_raw(heap_alloc(default_heap(), HEAP_ZERO_MEMORY, size) as isize)
 }
 
 /// Frees the specified local memory object and invalidates its handle.
@@ -984,7 +1006,7 @@ pub unsafe fn local_free(hmem: HLOCAL) -> HLOCAL {
         return HLOCAL::NULL;
     }
 
-    if heap_free(*DEFAULT_HEAP, 0, ptr) == BOOL::TRUE {
+    if heap_free(default_heap(), 0, ptr) == BOOL::TRUE {
         HLOCAL::NULL
     } else {
         hmem

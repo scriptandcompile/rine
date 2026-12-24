@@ -92,7 +92,7 @@ pub unsafe extern "stdcall" fn LoadLibraryA(file_name: LPCSTR) -> usize {
     };
 
     // SAFETY: the loader keeps the mapped DLL named by `file_name` for the
-    // process lifetime (see MODULE_TABLE's handle-space notes).
+    // process lifetime (see the module table's handle-space notes).
     unsafe { common::process::load_library(&file_name, &LOADER_ABI) }
 }
 

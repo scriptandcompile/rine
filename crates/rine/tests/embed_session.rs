@@ -2692,12 +2692,19 @@ fn windows_and_gdi_objects_answer_the_run_state_mid_run() {
 /// The child test's name for the session-state-bundle re-exec lane.
 const SESSION_STATE_CHILD_TEST: &str = "session_state_bundle_child_run";
 
+/// The fake bases the lane names its region and module rows at: nothing
+/// the guest or the loader maps, so no row of either run collides.
+const STATE_LANE_REGION_BASE: usize = 0x2234_0000;
+const STATE_LANE_FRESH_REGION_BASE: usize = 0x4433_0000;
+const STATE_LANE_DIRTY_MODULE_BASE: usize = 0x0005_0000;
+const STATE_LANE_FRESH_MODULE_BASE: usize = 0x0006_0000;
+
 /// The child side: this image's copy of the runtime answers from its private
 /// bundle before any session runs, a first attempt then fails before its
 /// claim installs anything, and the attempt that follows answers fresh kernel
-/// handle values and TLS indices through the bundle the session installed.
-/// The answers the child took land in the lane's JSON, where the parent
-/// reads them.
+/// handle values, TLS indices, region rows, the default heap, and module
+/// rows through the bundle the session installed. The answers the child took
+/// land in the lane's JSON, where the parent reads them.
 #[test]
 fn session_state_bundle_child_run() {
     // The interim global-state rule, as for every in-process embed test.
@@ -2717,11 +2724,43 @@ fn session_state_bundle_child_run() {
     // behavior, kept for images the host never installs a run for). Dirty
     // them first, so the fresh spaces the session hands out cannot be
     // inherited by accident.
+    // The default heap row first: in the private space it takes the
+    // first id, where the run's own row takes the id after its fresh
+    // handle — so the lane can name both values (issue #88).
+    let dirty_heap = rine_common_kernel32::memory::default_heap();
     let dirty_handle =
         rine_types::handles::handle_table().insert(rine_types::handles::HandleEntry::File(41));
     let dirty_index =
         rine_types::session_state::tls_alloc().expect("the private index space hands one out");
     assert!(rine_types::session_state::tls_set_value(dirty_index, 9));
+    // The same for the region table and the module table: private rows
+    // first, so the fresh rows the session hands out cannot be inherited
+    // by accident (issue #88).
+    rine_common_kernel32::memory::map_image_region(STATE_LANE_REGION_BASE, 0x1000);
+    assert_eq!(
+        rine_common_kernel32::memory::virtual_query(STATE_LANE_REGION_BASE).region_type,
+        rine_common_kernel32::memory::MEM_IMAGE,
+        "the private region table answers its row"
+    );
+    rine_common_kernel32::process::module_table()
+        .lock()
+        .unwrap()
+        .push(rine_common_kernel32::process::MappedModule {
+            base: STATE_LANE_DIRTY_MODULE_BASE,
+            size: 0,
+            name: "dirty.dll".into(),
+            reference_count: 1,
+            plugin_backed: true,
+            entry_rva: 0,
+            format: None,
+            image: None,
+            parsed_pe: None,
+        });
+    assert_eq!(
+        rine_common_kernel32::process::get_module_handle("dirty.dll"),
+        STATE_LANE_DIRTY_MODULE_BASE,
+        "the private module table answers its row"
+    );
 
     let dir = std::env::temp_dir().join("embed-session");
     std::fs::create_dir_all(&dir).expect("a lane temp dir");
@@ -2780,6 +2819,35 @@ fn session_state_bundle_child_run() {
     let fresh_index = rine_types::session_state::tls_alloc();
     let fresh_value = rine_types::session_state::tls_get_value(dirty_index);
 
+    // The region table, the default heap, and the module table answer the
+    // same way through the installed bundle: no row of the private
+    // tables rides the run, and the run's own rows land in the bundle
+    // (issue #88).
+    let dirty_region_gone = rine_common_kernel32::memory::virtual_query(STATE_LANE_REGION_BASE)
+        .state
+        == rine_common_kernel32::memory::MEM_FREE;
+    rine_common_kernel32::memory::map_image_region(STATE_LANE_FRESH_REGION_BASE, 0x1000);
+    let fresh_region_visible =
+        rine_common_kernel32::memory::virtual_query(STATE_LANE_FRESH_REGION_BASE).region_type
+            == rine_common_kernel32::memory::MEM_IMAGE;
+    let fresh_heap = rine_common_kernel32::memory::default_heap();
+    let dirty_module_gone = rine_common_kernel32::process::get_module_handle("dirty.dll") == 0;
+    rine_common_kernel32::process::module_table()
+        .lock()
+        .unwrap()
+        .push(rine_common_kernel32::process::MappedModule {
+            base: STATE_LANE_FRESH_MODULE_BASE,
+            size: 0,
+            name: "fresh.dll".into(),
+            reference_count: 1,
+            plugin_backed: true,
+            entry_rva: 0,
+            format: None,
+            image: None,
+            parsed_pe: None,
+        });
+    let fresh_module_handle = rine_common_kernel32::process::get_module_handle("fresh.dll");
+
     // The session retiring clears its install slot: no image answers a
     // bundle behind a freed one.
     drop(session);
@@ -2796,6 +2864,12 @@ fn session_state_bundle_child_run() {
             "fresh_index": fresh_index,
             "fresh_value": fresh_value,
             "cleared_on_drop": cleared,
+            "dirty_region_gone": dirty_region_gone,
+            "fresh_region_visible": fresh_region_visible,
+            "dirty_heap_base": dirty_heap.as_raw(),
+            "fresh_heap_base": fresh_heap.as_raw(),
+            "dirty_module_gone": dirty_module_gone,
+            "fresh_module_handle": fresh_module_handle,
         }),
     )
     .expect("the answers serialize");
@@ -2827,9 +2901,10 @@ fn spawn_session_state_child(answers_file: &Path, home: &Path) -> std::process::
 
 /// The parent side: a process whose private runtime statics are dirty sees a
 /// first attempt that fails before claiming, then a second attempt that
-/// installs its bundle and answers fresh kernel handle values and TLS
-/// indices — the bundle rides the claim, and the session that owns it retires
-/// it.
+/// installs its bundle and answers fresh kernel handle values, TLS indices,
+/// region rows, the default heap, and module rows — the bundle rides the
+/// claim, and the session that owns it retires it (issue #87, and issue #88
+/// for the family rows).
 #[test]
 fn a_second_attempt_in_one_process_answers_fresh_kernel_handle_values_and_tls_indices() {
     let lane = unique_temp_dir("embed-session-state-lane");
@@ -2883,5 +2958,35 @@ fn a_second_attempt_in_one_process_answers_fresh_kernel_handle_values_and_tls_in
     assert_eq!(
         answers["cleared_on_drop"], true,
         "the session retiring its bundle clears the install slot, stderr:\n{stderr}"
+    );
+    // The region table, the default heap, and the module table rode the
+    // bundle too (issue #88): the private rows answer nothing in the
+    // run's tables, and the run's own rows land in the bundle.
+    assert_eq!(
+        answers["dirty_region_gone"], true,
+        "the installed bundle answers no private region row, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["fresh_region_visible"], true,
+        "the installed bundle answers its own region row, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["dirty_heap_base"].as_i64(),
+        Some(0x1000),
+        "the private default heap keeps its own kernel handle space's id, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["fresh_heap_base"].as_i64(),
+        Some(0x1001),
+        "the run's default heap is a row of its own kernel handle space, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["dirty_module_gone"], true,
+        "the installed bundle answers no private module row, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["fresh_module_handle"].as_i64(),
+        Some(0x0006_0000),
+        "the installed bundle answers its own module row, stderr:\n{stderr}"
     );
 }

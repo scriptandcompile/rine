@@ -54,20 +54,20 @@ mutable state and carry no rows. The fixture providers under
 
 | Static | Module | What it records | Disposition |
 |---|---|---|---|
-| `VIRTUAL_REGIONS` | `crates/platform/win-common/rine-common-kernel32/src/memory.rs` | Every region of the guest address space the memory APIs and the loader know about; `VirtualQuery` answers from it | per-session (R10b) |
-| `MAIN_IMAGE_REGION` | same file | Once-guard inserting the main image's record into the table | per-session (R10b; guard travels with the table) |
-| `DEFAULT_HEAP` | same file | The default heap's `HANDLE` — one row of the kernel handle space, taken at the first `HeapAlloc` | per-session (R10b) |
+| `VIRTUAL_REGIONS` | retired with issue #88; the table now answers from the session's bundle through `region_table()` (`crates/platform/win-common/rine-common-kernel32/src/memory.rs`) | Every region of the guest address space the memory APIs and the loader know about; `VirtualQuery` answers from it | moved (R10b, issue #88) |
+| `MAIN_IMAGE_REGION` | retired with issue #88; the guard rides the region table cell, seeding the main image's row once per bundle | Once-guard inserting the main image's record into the table | moved (R10b, issue #88; guard travels with the table) |
+| `DEFAULT_HEAP` | retired with issue #88; `default_heap()` answers the run's row | The default heap's `HANDLE` — one row of the kernel handle space, taken at the first `HeapAlloc` | moved (R10b, issue #88) |
 
 ## Module table and plugin image registry
 
 | Static | Module | What it records | Disposition |
 |---|---|---|---|
-| `MODULE_TABLE` | `crates/platform/win-common/rine-common-kernel32/src/process.rs` | The loader's mapped modules; its handle space is the module handles, whose value is the module base address | per-session (R10b) |
-| `DLL_PLUGINS` | same file | This image's copy of the `DllRegistry`: plugin-backed DLLs and their providers | per-session (R10b) |
-| `PLUGIN_EXPORT_ADDRESSES` | same file | Plugin export address → owning module handle, the `GetModuleHandleExW(FROM_ADDRESS)` index | per-session (R10b) |
-| `PLUGIN_EXPORT_INDEXED_DLLS` | same file | Which DLL names that index has already filled | per-session (R10b) |
-| `REPATCHED_PROVIDER_INSTALLS` | same file | Provider installs the lazy re-patch pass last saw | per-session (R10b) |
-| `LAST_UNIMPLEMENTED_SLOT` | `crates/rine-dlls/src/registry.rs` | The last unimplemented lookup the registry served, named for the fault record | per-session (R10b) |
+| `MODULE_TABLE` | retired with issue #88; the loader answers from the session's bundle through `module_table()` (`crates/platform/win-common/rine-common-kernel32/src/process.rs`) | The loader's mapped modules; its handle space is the module handles, whose value is the module base address | moved (R10b, issue #88) |
+| `DLL_PLUGINS` | retired with issue #88; the run's copy of the registry is built once into the bundle and answered through `dll_plugins()` | This image's copy of the `DllRegistry`: plugin-backed DLLs and their providers | moved (R10b, issue #88) |
+| `PLUGIN_EXPORT_ADDRESSES` | retired with issue #88; `plugin_export_addresses()` answers the run's index | Plugin export address → owning module handle, the `GetModuleHandleExW(FROM_ADDRESS)` index | moved (R10b, issue #88) |
+| `PLUGIN_EXPORT_INDEXED_DLLS` | retired with issue #88; `plugin_indexed_dlls()` answers which names the index has filled | Which DLL names that index has already filled | moved (R10b, issue #88) |
+| `REPATCHED_PROVIDER_INSTALLS` | retired with issue #88; the counter rides the plugin registry cell (`dll_plugins_cell()`) | Provider installs the lazy re-patch pass last saw | moved (R10b, issue #88) |
+| `LAST_UNIMPLEMENTED_SLOT` | retired with issue #88; `last_unimplemented_slot()` answers the run's row (`crates/rine-dlls/src/registry.rs`) | The last unimplemented lookup the registry served, named for the fault record | moved (R10b, issue #88) |
 
 The process-wide keeps in this family — `MAIN_IMAGE`/`MAIN_IMAGE_SIZE`,
 `STUB_DISPOSITION`, `UNIMPLEMENTED_EXPORT_FAULT`, and the `HOST_DEV_HOOK`,
@@ -167,6 +167,7 @@ of how they get there:
 | `ACTIVE_SESSION_STATE` | `crates/rine-types/src/session_state.rs` | The install slot holding the active session's bundle, so the host's `rine_session_state_acquire` accessor hands it out | process-wide (the one install slot the family keeps; it addresses no handle space itself, and the session owns what it points at) |
 | `LOCAL_SESSION_STATE` | same file (fn-local) | This image's private bundle, standing in for the retired R10b statics where no host accessor resolves: unit tests, statically linked tools, and provider images the host never installs a run for | process-wide (fallback of the retired statics) |
 | `LOCATED` (session accessor) | same file (fn-local) | This image's resolved pointer to the host's session accessor | already threaded (accessor seam over `ACTIVE_SESSION_STATE`; the bundle address itself is never cached, so the answer follows the installed session) |
+| `cells` (`SessionState`'s type-keyed map) | same file | The bundle's family cells: the region table, default heap, module table and plugin image registry, each family naming its rows with its own cell type (`SessionState::cell`) | the bundle owns it (R10b, issue #88); no process-wide static remains for the family |
 
 ## Statics that stay process-wide (named reasons)
 

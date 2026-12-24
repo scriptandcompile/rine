@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rine_types::config::{DllConfig, StubDisposition};
 use rine_types::fault_record::{
@@ -143,12 +143,15 @@ pub unsafe extern "C" fn rine_install_host_stub_disposition(
 /// the export it called; a run with several names the last one its delay
 /// pass resolved, whichever slot it then calls.
 ///
-/// Owner: the registry itself, recording the last unimplemented lookup it
-/// served so the `raise` fault record names the DLL and function. It
-/// addresses no handle space of its own. Process-wide today; per-session
-/// per roadmap R10b.
-static LAST_UNIMPLEMENTED_SLOT: LazyLock<Mutex<Option<SlotIdentity>>> =
-    LazyLock::new(|| Mutex::new(None));
+// Owner: the registry itself, recording the last unimplemented lookup it
+// served so the `raise` fault record names the DLL and function. It
+// addresses no handle space of its own. The row rides the run's session
+// state bundle (issue #88, roadmap R10b); the fallback where no host
+// accessor resolves is spelled out in
+// `rine_types::session_state::state_cell`.
+fn last_unimplemented_slot() -> &'static Mutex<Option<SlotIdentity>> {
+    rine_types::session_state::state_cell(|| Mutex::new(None))
+}
 
 #[derive(Clone)]
 struct SlotIdentity {
@@ -162,7 +165,7 @@ struct SlotIdentity {
 const UNIMPLEMENTED_MATURITY_TAG: &str = "unimplemented";
 
 fn note_unimplemented_slot(dll: &str, function: &str) {
-    let mut slot = LAST_UNIMPLEMENTED_SLOT
+    let mut slot = last_unimplemented_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *slot = Some(SlotIdentity {
@@ -176,7 +179,7 @@ fn note_unimplemented_slot(dll: &str, function: &str) {
 /// registry's last fallback slot fills. No fault address belongs to a slot
 /// that never ran guest code, so the record leaves it null-zeroed.
 fn synthesized_fault_record() -> FaultRecord {
-    let named = LAST_UNIMPLEMENTED_SLOT
+    let named = last_unimplemented_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
@@ -1158,6 +1161,7 @@ fn unimplemented_fallback() -> WinApiFunc {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::LazyLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;

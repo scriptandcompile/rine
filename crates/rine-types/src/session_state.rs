@@ -1,6 +1,7 @@
 //! The per-session state bundle (issue #87, roadmap R10b): one
-//! [`SessionState`] holding the kernel handle space and the TLS slot
-//! index space a single guest run answers from.
+//! [`SessionState`] holding the kernel handle space, the TLS slot index
+//! space and — since issue #88 — the region table, default heap, module
+//! table and plugin image registry a single guest run answers from.
 //!
 //! The session owns one bundle per run and installs it beside the run's
 //! claim on the process; every runtime image — the host binary and each
@@ -17,13 +18,18 @@
 //! The bundle lands beside the process-wide registries the later R10
 //! slices contract away (docs/singleton-inventory.md): the kernel handle
 //! space and the TLS slots — their bitmap and thread-keyed values —
-//! live inside it. The region table and module table join with issues
-//! #88 and #89, and the provider tables key by session with issue #90.
+//! live inside it, and so do the region table, the default heap, the
+//! module table and the plugin image registry, which live in crates
+//! above this one and reach the bundle through a type-keyed cell
+//! ([`SessionState::cell`], issue #88, roadmap R10b). The provider
+//! tables key by session with issue #90.
 
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::fmt;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::handles::HandleTable;
 
@@ -54,18 +60,36 @@ impl TlsSlots {
 
 /// The state bundle one session owns for one run: the kernel handle
 /// space the guest's file, waitable, process, heap, registry-key, window
-/// and accelerator APIs land their handles in, and the TLS slot index
-/// space the `TlsAlloc`/`TlsFree` pair hands indices out of.
+/// and accelerator APIs land their handles in, the TLS slot index space
+/// the `TlsAlloc`/`TlsFree` pair hands indices out of, and the family
+/// cells — [`SessionState::cell`] — the region table, default heap,
+/// module table and plugin image registry answer their rows from
+/// (issue #88, roadmap R10b).
 ///
 /// Owner: the `GuestSession` (GLOSSARY: session) that owns the run, and
 /// only while that session holds the run's claim on the process. A
 /// test-built bundle has its own kernel handle space and TLS index
 /// space, so it cannot collide with another test's — the GdiState
 /// precedent.
-#[derive(Debug)]
 pub struct SessionState {
     handle_table: HandleTable,
     tls: Mutex<TlsSlots>,
+    // The R10b family cells: the region table, module table, default
+    // heap and plugin image registry live in crates above this one and
+    // reach the bundle through [`SessionState::cell`], keyed by their own
+    // type. A cell's rows live in the bundle exactly like the handle
+    // space and TLS slots, and stay in the map until the bundle drops.
+    cells: RwLock<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
+}
+
+impl fmt::Debug for SessionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionState")
+            .field("handle_table", &self.handle_table)
+            .field("tls", &self.tls)
+            .field("cells", &self.cells.read().unwrap().len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for SessionState {
@@ -82,6 +106,7 @@ impl SessionState {
         Self {
             handle_table: HandleTable::new(),
             tls: Mutex::new(TlsSlots::new()),
+            cells: RwLock::new(HashMap::new()),
         }
     }
 
@@ -146,6 +171,55 @@ impl SessionState {
         values[index] = value;
         true
     }
+
+    /// The bundle's cell of family state `T`: its rows live inside the
+    /// bundle, built by `make` at the first consult and kept until the
+    /// bundle drops.
+    ///
+    /// Families whose rows live in crates above `rine_types` — the
+    /// region table, default heap, module table and plugin image
+    /// registry (issue #88, roadmap R10b) — reach the run's rows through
+    /// here: each family names its rows with its own cell type, and the
+    /// bundle answers each type once.
+    pub fn cell<T>(&self, make: impl FnOnce() -> T) -> &'static T
+    where
+        T: Any + Send + Sync,
+    {
+        let id = TypeId::of::<T>();
+        let once: &'static OnceLock<T> = {
+            let mut cells = self.cells.write().unwrap();
+            let boxed = cells
+                .entry(id)
+                .or_insert_with(|| Box::new(OnceLock::<T>::new()));
+            // A cell is keyed by the type id it was boxed with, so the
+            // downcast never misses.
+            let found = boxed
+                .downcast_ref::<OnceLock<T>>()
+                .expect("a cell keyed by its own type id answers its own type");
+            // SAFETY: the map never removes or replaces a boxed cell
+            // once installed — a rehash moves the box's pointer, not
+            // the heap allocation it owns — and the bundle keeps the map
+            // alive while it itself lives: the same lifetime contract
+            // the bundle's handle space and TLS slots hand out.
+            unsafe { &*(found as *const OnceLock<T>) }
+        };
+        // `make` runs outside the map's lock: a family's first consult —
+        // the plugin registry's builder dlopens provider images — must
+        // not deadlock the map or itself through it.
+        once.get_or_init(make)
+    }
+}
+
+/// The active session's cell of family state `T` (issue #88, roadmap
+/// R10b): the installed bundle's rows while a session owns the run, and
+/// this image's private bundle's rows where no bundle is handed out —
+/// unit tests, statically linked tools, and the x86 helper's provider
+/// images keep today's process-static behavior.
+pub fn state_cell<T>(make: impl FnOnce() -> T) -> &'static T
+where
+    T: Any + Send + Sync,
+{
+    session_state_or_local().cell(make)
 }
 
 /// The calling thread's key into the TLS values. The C library names the
@@ -344,6 +418,67 @@ mod tests {
     use super::*;
     use crate::handles::HandleEntry;
 
+    // The install slot is one process-wide static: the tests that hand a
+    // bundle to it take this lock, so they never race each other's
+    // install through the slot.
+    static INSTALL_SLOT_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_bundle_answers_each_family_cell_type_from_its_own_rows() {
+        // The R10b family cells (issue #88): each family type lives once
+        // inside its bundle, built at the first consult.
+        #[derive(Default)]
+        struct RegionRows(Mutex<u32>);
+        let first = SessionState::new();
+        let second = SessionState::new();
+
+        *first.cell(|| RegionRows(Mutex::new(7))).0.lock().unwrap() = 9;
+        assert_eq!(
+            *first.cell(|| RegionRows(Mutex::new(0))).0.lock().unwrap(),
+            9,
+            "the first consult built the cell, and the next consult answers its row"
+        );
+        assert_eq!(
+            *second.cell(|| RegionRows(Mutex::new(0))).0.lock().unwrap(),
+            0,
+            "the bundle next to it keeps its own rows"
+        );
+    }
+
+    #[test]
+    fn state_cells_answer_the_installed_bundle_and_the_image_private_bundle_apart() {
+        #[derive(Default)]
+        struct HeapRows(Mutex<u32>);
+
+        let _slot = INSTALL_SLOT_LOCK.lock().unwrap();
+        let bundle = Arc::new(SessionState::new());
+        install_session_state(&bundle);
+
+        // The installed bundle owns the rows the run writes.
+        *state_cell(|| HeapRows(Mutex::new(1))).0.lock().unwrap() = 5;
+        assert_eq!(
+            *state_cell(|| HeapRows(Mutex::new(0))).0.lock().unwrap(),
+            5,
+            "the run's rows live in the installed bundle"
+        );
+
+        uninstall_session_state_if(&bundle);
+        // With the bundle retired, the image-private bundle answers its
+        // own cell: no row of the run, the same behavior the process
+        // statics kept for unit tests and provider images.
+        assert_eq!(
+            *state_cell(|| HeapRows(Mutex::new(0))).0.lock().unwrap(),
+            0,
+            "the image-private bundle starts its own cell fresh"
+        );
+        *state_cell(|| HeapRows(Mutex::new(0))).0.lock().unwrap() = 4;
+        assert_eq!(
+            *state_cell(|| HeapRows(Mutex::new(0))).0.lock().unwrap(),
+            4,
+            "and the private cell answers the next consult too"
+        );
+    }
+
     #[test]
     fn two_test_built_bundles_answer_their_own_spaces() {
         // The GdiState precedent: each constructed bundle carries its own
@@ -439,6 +574,7 @@ mod tests {
 
     #[test]
     fn the_install_slot_hands_out_the_installed_bundle() {
+        let _slot = INSTALL_SLOT_LOCK.lock().unwrap();
         let first = Arc::new(SessionState::new());
         let second = Arc::new(SessionState::new());
 

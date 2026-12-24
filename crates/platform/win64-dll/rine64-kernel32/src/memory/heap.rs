@@ -12,7 +12,7 @@ use super::*;
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetProcessHeap() -> HANDLE {
-    *common::memory::DEFAULT_HEAP
+    common::memory::default_heap()
 }
 
 /// HeapCreate — create a new private heap.
