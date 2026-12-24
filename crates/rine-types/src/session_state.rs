@@ -2,9 +2,10 @@
 //! [`SessionState`] holding the kernel handle space, the TLS slot index
 //! space and — since issue #88 — the region table, default heap, module
 //! table and plugin image registry, — since issue #89 — the spoofed
-//! Windows version a single guest run answers from, and — since issue
+//! Windows version a single guest run answers from, — since issue
 //! #90 — the state provider's row tables the run's dev traffic folds
-//! into.
+//! into, and — since issue #85 — the fake thread-id space the run's
+//! `CreateThread` calls answer their thread rows with.
 //!
 //! The session owns one bundle per run and installs it as the run's own
 //! (issue #93 retired the run-claim guard); every runtime image — the

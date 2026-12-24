@@ -2,7 +2,8 @@ use rine_types::{
     errors::BOOL,
     os::{
         OsVersionInfoA, OsVersionInfoExA, OsVersionInfoExW, OsVersionInfoW, SIZEOF_OSVERSIONINFOA,
-        SIZEOF_OSVERSIONINFOEXA, SIZEOF_OSVERSIONINFOEXW, SIZEOF_OSVERSIONINFOW, get_version,
+        SIZEOF_OSVERSIONINFOEXA, SIZEOF_OSVERSIONINFOEXW, SIZEOF_OSVERSIONINFOW, VersionInfo,
+        get_version,
     },
 };
 
@@ -22,6 +23,13 @@ use tracing::{debug, warn};
 pub fn get_version_packed() -> u32 {
     let ver = get_version();
     debug!("GetVersion: {}.{}.{}", ver.major, ver.minor, ver.build);
+    version_packed(&ver)
+}
+
+/// Pack the explicit version struct it was handed: the entry above reads
+/// the run's spoofed version from its session state bundle, and this
+/// seam lets a test pack two versions side by side.
+fn version_packed(ver: &VersionInfo) -> u32 {
     let lo = (ver.major & 0xFF) | ((ver.minor & 0xFF) << 8);
     let hi = ver.build & 0xFFFF;
     (hi << 16) | lo
@@ -39,11 +47,22 @@ pub fn get_version_packed() -> u32 {
 /// `info` must point to a valid, writable `OSVERSIONINFOW` or
 /// `OSVERSIONINFOEXW` whose `dwOSVersionInfoSize` field is set correctly.
 pub unsafe fn get_version_ex_w(info: *mut OsVersionInfoW) -> BOOL {
+    get_version_ex_w_from(&get_version(), info)
+}
+
+/// `GetVersionExW` against the explicit version struct it was handed:
+/// the entry above reads the run's spoofed version from its session
+/// state bundle, and this seam lets a test fill from two versions side
+/// by side.
+///
+/// # Safety
+/// Same as `get_version_ex_w`: `info` must be a valid, writable pointer
+/// whose `os_version_info_size` field is set correctly.
+unsafe fn get_version_ex_w_from(ver: &VersionInfo, info: *mut OsVersionInfoW) -> BOOL {
     if info.is_null() {
         return BOOL::FALSE;
     }
 
-    let ver = get_version();
     let size = unsafe { (*info).os_version_info_size };
 
     match size {
@@ -81,11 +100,22 @@ pub unsafe fn get_version_ex_w(info: *mut OsVersionInfoW) -> BOOL {
 /// # Returns
 /// `BOOL::TRUE` on success, `BOOL::FALSE` (0) on failure.
 pub unsafe fn get_version_ex_a(info: *mut OsVersionInfoA) -> BOOL {
+    get_version_ex_a_from(&get_version(), info)
+}
+
+/// `GetVersionExA` against the explicit version struct it was handed:
+/// the entry above reads the run's spoofed version from its session
+/// state bundle, and this seam lets a test fill from two versions side
+/// by side.
+///
+/// # Safety
+/// Same as `get_version_ex_a`: `info` must be a valid, writable pointer
+/// whose `os_version_info_size` field is set correctly.
+unsafe fn get_version_ex_a_from(ver: &VersionInfo, info: *mut OsVersionInfoA) -> BOOL {
     if info.is_null() {
         return BOOL::FALSE;
     }
 
-    let ver = get_version();
     let size = unsafe { (*info).os_version_info_size };
 
     match size {
@@ -116,11 +146,8 @@ pub unsafe fn get_version_ex_a(info: *mut OsVersionInfoA) -> BOOL {
 mod tests {
     use super::*;
     use rine_types::os::{
-        VER_NT_WORKSTATION, VER_PLATFORM_WIN32_NT, VER_SUITE_SINGLEUSERTS, VersionInfo, set_version,
+        VER_NT_WORKSTATION, VER_PLATFORM_WIN32_NT, VER_SUITE_SINGLEUSERTS, VersionInfo,
     };
-    use std::sync::{LazyLock, Mutex};
-
-    static TEST_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     fn pack(major: u32, minor: u32, build: u32) -> u32 {
         let lo = (major & 0xFF) | ((minor & 0xFF) << 8);
@@ -128,68 +155,87 @@ mod tests {
         (hi << 16) | lo
     }
 
+    // The lane for the moved family (story 17 of the spec): each test
+    // drives an explicit version struct directly, so the version the run
+    // answers from its session state bundle needs no shared-static guard.
+
     // ── get_version_packed ──────────────────────────────────────
 
     #[test]
     fn packed_default_version() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        set_version(VersionInfo::default());
-        assert_eq!(get_version_packed(), pack(10, 0, 22631));
+        assert_eq!(version_packed(&VersionInfo::default()), pack(10, 0, 22631));
     }
 
     #[test]
     fn packed_windows_7() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        set_version(VersionInfo {
+        let run = VersionInfo {
             major: 6,
             minor: 1,
             build: 7601,
             ..Default::default()
-        });
-        assert_eq!(get_version_packed(), pack(6, 1, 7601));
+        };
+        assert_eq!(version_packed(&run), pack(6, 1, 7601));
     }
 
     #[test]
     fn packed_windows_xp() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        set_version(VersionInfo {
+        let run = VersionInfo {
             major: 5,
             minor: 1,
             build: 2600,
             ..Default::default()
-        });
-        assert_eq!(get_version_packed(), pack(5, 1, 2600));
+        };
+        assert_eq!(version_packed(&run), pack(5, 1, 2600));
     }
 
     #[test]
     fn packed_all_zeros() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        set_version(VersionInfo {
+        let run = VersionInfo {
             major: 0,
             minor: 0,
             build: 0,
             ..Default::default()
-        });
-        assert_eq!(get_version_packed(), 0);
+        };
+        assert_eq!(version_packed(&run), 0);
     }
 
     #[test]
     fn packed_max_values() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        set_version(VersionInfo {
+        let run = VersionInfo {
             major: 255,
             minor: 255,
             build: 65535,
             ..Default::default()
-        });
-        assert_eq!(get_version_packed(), 0xFFFFFFFF);
+        };
+        assert_eq!(version_packed(&run), 0xFFFFFFFF);
+    }
+
+    #[test]
+    fn two_runs_answer_their_own_packed_versions() {
+        let first = VersionInfo {
+            major: 10,
+            minor: 0,
+            build: 22631,
+            ..Default::default()
+        };
+        let second = VersionInfo {
+            major: 5,
+            minor: 1,
+            build: 2600,
+            ..Default::default()
+        };
+        assert_eq!(version_packed(&first), pack(10, 0, 22631));
+        assert_eq!(
+            version_packed(&second),
+            pack(5, 1, 2600),
+            "the next run's struct never saw the first's rows"
+        );
     }
 
     // ── get_version_ex_w ────────────────────────────────────────
 
     #[test]
     fn version_ex_w_null() {
-        let _guard = TEST_MUTEX.lock().unwrap();
         assert_eq!(
             unsafe { get_version_ex_w(std::ptr::null_mut()) },
             BOOL::FALSE
@@ -198,14 +244,13 @@ mod tests {
 
     #[test]
     fn version_ex_w_base() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        set_version(VersionInfo {
+        let run = VersionInfo {
             major: 10,
             minor: 0,
             build: 22631,
             csd_version: "Test".into(),
             ..Default::default()
-        });
+        };
         let mut info = OsVersionInfoW {
             os_version_info_size: SIZEOF_OSVERSIONINFOW,
             major_version: 0,
@@ -214,7 +259,7 @@ mod tests {
             platform_id: 0,
             csd_version: [0u16; 128],
         };
-        let result = unsafe { get_version_ex_w(&mut info) };
+        let result = unsafe { get_version_ex_w_from(&run, &mut info) };
         assert_eq!(result, BOOL::TRUE);
         assert_eq!(info.major_version, 10);
         assert_eq!(info.minor_version, 0);
@@ -228,15 +273,14 @@ mod tests {
 
     #[test]
     fn version_ex_w_extended() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        set_version(VersionInfo {
+        let run = VersionInfo {
             major: 10,
             minor: 0,
             build: 22631,
             service_pack_major: 1,
             service_pack_minor: 2,
             ..Default::default()
-        });
+        };
         let mut info = OsVersionInfoExW {
             os_version_info_size: SIZEOF_OSVERSIONINFOEXW,
             major_version: 0,
@@ -251,7 +295,7 @@ mod tests {
             reserved: 0,
         };
         let ptr = &mut info as *mut OsVersionInfoExW as *mut OsVersionInfoW;
-        let result = unsafe { get_version_ex_w(ptr) };
+        let result = unsafe { get_version_ex_w_from(&run, ptr) };
         assert_eq!(result, BOOL::TRUE);
         assert_eq!(info.major_version, 10);
         assert_eq!(info.minor_version, 0);
@@ -264,7 +308,6 @@ mod tests {
 
     #[test]
     fn version_ex_w_invalid_size() {
-        let _guard = TEST_MUTEX.lock().unwrap();
         let mut info = OsVersionInfoW {
             os_version_info_size: 0xDEAD,
             major_version: 0,
@@ -280,7 +323,6 @@ mod tests {
 
     #[test]
     fn version_ex_a_null() {
-        let _guard = TEST_MUTEX.lock().unwrap();
         assert_eq!(
             unsafe { get_version_ex_a(std::ptr::null_mut()) },
             BOOL::FALSE
@@ -289,14 +331,13 @@ mod tests {
 
     #[test]
     fn version_ex_a_base() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        set_version(VersionInfo {
+        let run = VersionInfo {
             major: 6,
             minor: 1,
             build: 7601,
             csd_version: "SP1".into(),
             ..Default::default()
-        });
+        };
         let mut info = OsVersionInfoA {
             os_version_info_size: SIZEOF_OSVERSIONINFOA,
             major_version: 0,
@@ -305,7 +346,7 @@ mod tests {
             platform_id: 0,
             csd_version: [0u8; 128],
         };
-        let result = unsafe { get_version_ex_a(&mut info) };
+        let result = unsafe { get_version_ex_a_from(&run, &mut info) };
         assert_eq!(result, BOOL::TRUE);
         assert_eq!(info.major_version, 6);
         assert_eq!(info.minor_version, 1);
@@ -317,15 +358,14 @@ mod tests {
 
     #[test]
     fn version_ex_a_extended() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        set_version(VersionInfo {
+        let run = VersionInfo {
             major: 6,
             minor: 1,
             build: 7601,
             service_pack_major: 1,
             service_pack_minor: 0,
             ..Default::default()
-        });
+        };
         let mut info = OsVersionInfoExA {
             os_version_info_size: SIZEOF_OSVERSIONINFOEXA,
             major_version: 0,
@@ -340,7 +380,7 @@ mod tests {
             reserved: 0,
         };
         let ptr = &mut info as *mut OsVersionInfoExA as *mut OsVersionInfoA;
-        let result = unsafe { get_version_ex_a(ptr) };
+        let result = unsafe { get_version_ex_a_from(&run, ptr) };
         assert_eq!(result, BOOL::TRUE);
         assert_eq!(info.major_version, 6);
         assert_eq!(info.minor_version, 1);
@@ -353,7 +393,6 @@ mod tests {
 
     #[test]
     fn version_ex_a_invalid_size() {
-        let _guard = TEST_MUTEX.lock().unwrap();
         let mut info = OsVersionInfoA {
             os_version_info_size: 0xDEAD,
             major_version: 0,

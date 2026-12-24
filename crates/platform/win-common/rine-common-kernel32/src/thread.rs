@@ -11,11 +11,33 @@ use threading_runtime as threading;
 use tracing::{debug, warn};
 
 const CREATE_SUSPENDED: u32 = 0x04;
-// Owner: the thread module, which `CreateThread` and `GetCurrentThreadId`
-// drive. It owns the fake thread-id space the run answers with, beside the
-// kernel handle space's thread rows. Process-wide today; per-session per
-// roadmap R10b.
-static NEXT_THREAD_ID: AtomicU32 = AtomicU32::new(1000);
+
+/// The fake thread id the run's first `CreateThread` answers with, beside
+/// the kernel handle space's thread rows.
+const FIRST_FAKE_THREAD_ID: u32 = 1000;
+
+/// The run's fake thread-id space: the counter `CreateThread` hands its
+/// thread rows' ids out of. It rides the session's state bundle like the
+/// other kernel-side families (roadmap R10b, issue #85), so a later
+/// attempt in one process answers ids the failed attempt never took.
+struct ThreadIdCell {
+    next: AtomicU32,
+}
+
+impl ThreadIdCell {
+    fn new() -> Self {
+        Self {
+            next: AtomicU32::new(FIRST_FAKE_THREAD_ID),
+        }
+    }
+}
+
+/// The run's fake thread-id space, resolved through the installed
+/// session's bundle or this image's private bundle where none resolves,
+/// as [`rine_types::session_state::state_cell`] spells out.
+fn thread_id_cell() -> &'static ThreadIdCell {
+    rine_types::session_state::state_cell(ThreadIdCell::new)
+}
 
 /// Create and start a new thread.
 ///
@@ -66,7 +88,7 @@ where
 
     let exit_code = Arc::new(AtomicU32::new(STILL_ACTIVE));
     let completed = Arc::new((Mutex::new(false), Condvar::new()));
-    let tid = NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed);
+    let tid = thread_id_cell().next.fetch_add(1, Ordering::Relaxed);
 
     let waitable = ThreadWaitable {
         exit_code: Arc::clone(&exit_code),
@@ -446,6 +468,29 @@ mod tests {
     use super::*;
     use rine_types::threading::{EventInner, EventWaitable, WaitStatus};
     use std::sync::{Arc, Condvar, Mutex};
+
+    #[test]
+    fn two_thread_id_cells_answer_their_own_fake_thread_ids() {
+        // The moved-family test pattern (story 17): two state structs
+        // built directly, no shared static guarded. Each run's cell hands
+        // out its ids from the base.
+        let run = ThreadIdCell::new();
+        let retry = ThreadIdCell::new();
+        assert_eq!(
+            run.next.fetch_add(1, Ordering::Relaxed),
+            FIRST_FAKE_THREAD_ID
+        );
+        assert_eq!(
+            retry.next.fetch_add(1, Ordering::Relaxed),
+            FIRST_FAKE_THREAD_ID,
+            "the retry's cell never saw the failed attempt's ids"
+        );
+        assert_eq!(
+            run.next.load(Ordering::Relaxed),
+            FIRST_FAKE_THREAD_ID + 1,
+            "the failed attempt's cell keeps its own count"
+        );
+    }
 
     fn signaled_event() -> Waitable {
         Waitable::Event(EventWaitable {

@@ -40,7 +40,6 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
 | R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | the x86 run through the rine32 helper, then retiring baseline entries as the ported case's imports land |
-| R10 | **Per-session context** — the global registries move behind a session struct | `rine-types`, `rine-common-*`, `rine-runtime-core` | R7, R8 | moving the run's fake thread-id space (the inventory's one left row still planned for a landed slice); the run-claim guard lift and the interim global-state rule retirement landed with the contract step (issue #93), as did R10b–R10e — the session struct, the kernel-side families, the dev bridge's per-session state provider, the window and GDI registries the plugin images keep, and the environment store, registry store, clock and CRT tables (issues #87–89, #90, #91 and #92) |
 | R11 | **Dashboard field maps** — PE headers and the fake TEB/PEB blocks name their bytes in the snapshot hex view | `rine-dev`, `rine`, `rine32` | R8 | loader computes the `{name, offset, size}` field list at map time |
 
 ## Ordering rationale
@@ -165,8 +164,8 @@ lane, and the x86 helper bridge). Two seams pin it: the CLI process seam, where 
 delegates to the session so today's integration lanes exercise the engine for
 free, and one new self-re-exec seam driving the typed embedding API in-process
 (callback, provenance out, env control) with no dev socket. The session is the
-GLOSSARY's planned session object: one session per process until R10 moves the
-registries inside it.
+GLOSSARY's planned session object: one session per process; the planned
+per-run registries moved inside the session when roadmap R10 closed (issue #85).
 
 ### R8 — State snapshots + queries
 
@@ -179,7 +178,7 @@ lane answers query frames on the connection the events ride, and the session
 answers in-process for drivers with no socket. First slice: the query schema
 plus the region-map answer; then handles, threads and children (the `/proc`
 sniff replacement), then TLS/TEB scalars, then window/GDI once the traffic
-reports those registries. Plugin-image registry ownership stays R10's.
+reports those registries. Plugin-image registry ownership stayed R10's.
 
 Landed so far: the region-map answer (#72, #73 — R8a, R8b), the handle-table
 answer (#74 — R8c), the threads and children answers (#75 — R8d), the TLS
@@ -194,8 +193,8 @@ Closed as #71: every answer family the track scoped — region map, handle
 table, threads and children, TLS slots, fake TEB/PEB, windows and GDI objects
 — answers on both consumer lanes, and the `/proc` sniff the Endgame's item 3
 names is replaced. What the track deliberately left out stays out: plugin-image
-registry ownership is R10's, and the differential runner that drives these
-query lanes is R9's.
+registry ownership was left to R10, closed as issue #85, and the
+differential runner that drives these query lanes is R9's.
 
 ### R9 — Differential conformance runner
 
@@ -262,19 +261,22 @@ report that quotes it.
 
 ### R10 — Per-session context
 
-Picked up as #85, sliced into sub-issues #86–#93 in dependency order: the
-audit's inventory of singletons with owners lands first (#86, kept at
-`docs/singleton-inventory.md`, with an `// Owner:` comment beside every
-process-wide static it inventories), and the
-`GuestAlreadyRan` run-claim guard lifted only at the contract step (#93),
-after every state family sat inside the session — a retry would else have
-read the first attempt's still-process-wide environment, registry and CRT
-state. The one slice left after #93 is moving the fake thread-id space.
-The embed session lane is the test seam the refactor's answers pin.
-
-Move `HANDLE_TABLE`, `TLS_BITMAP`, `VIRTUAL_REGIONS`/`DEFAULT_HEAP`,
-window/GDI registries, version globals behind a session struct; enables
-multi-guest-per-process, replay from recorded events, and snapshot/restore.
+Closed as #85: every family the track scoped sits inside the session's
+state bundle now — the kernel handle space, TLS bitmap and values, region
+table and default heap, module table and plugin image registry, and version
+globals (#87–#89); the dev bridge's provider tables (#90); the window and
+GDI family the plugin images keep (#91); the environment store, hermetic
+registry store, clock and CRT tables (#92) — and with the last slice, the
+run's fake thread-id space. The `GuestAlreadyRan` run-claim guard lifted at
+the contract step (#93), after every state family sat inside the session — a
+retry would else have read the first attempt's still-process-wide
+environment, registry and CRT state. The interim global-state rule and the
+moved-family `TEST_MUTEX` serializations retired with it: the unit tests for
+the moved registries construct two state structs directly and drive
+`&State` seams through them, the way the `GdiState` tests do. What stays
+process-wide is inventoried with its reason in
+`docs/singleton-inventory.md`. The bundle is what a later snapshot/restore
+or replay-from-recorded-events track restores into.
 
 ### R11 — Dashboard field maps
 

@@ -5,24 +5,32 @@ use rine_types::windows::*;
 use text::{write_ansi_truncating_nul, write_wide_truncating_nul};
 
 use crate::backend::set_native_title;
-use crate::window_lifecycle::invalidate_rect;
+use crate::window_lifecycle::invalidate_rect_on;
 
 /// SetWindowText — set the title bar text for a window.
 ///
 /// Returns `BOOL::TRUE` on success, `BOOL::FALSE` if the HWND is not found.
 pub fn set_window_text(hwnd: HWND, text: String) -> BOOL {
-    if window_manager().get_window(hwnd).is_none() {
+    set_window_text_on(window_manager(), hwnd, text)
+}
+
+/// `SetWindowText` against the window manager it was handed: the entry
+/// above reads the run's manager from its session state bundle, and this
+/// seam lets a moved-family test title its own bundle's window (story 17
+/// of the per-session spec).
+pub(crate) fn set_window_text_on(manager: &WindowManager, hwnd: HWND, text: String) -> BOOL {
+    if manager.get_window(hwnd).is_none() {
         return BOOL::FALSE;
     }
 
     let backend_title = text.clone();
 
-    window_manager().update_window(hwnd, |state| {
+    manager.update_window(hwnd, |state| {
         state.title = text;
     });
 
     set_native_title(hwnd, &backend_title);
-    let _ = invalidate_rect(hwnd, None, BOOL::FALSE);
+    let _ = invalidate_rect_on(manager, hwnd, None, BOOL::FALSE);
 
     BOOL::TRUE
 }
@@ -34,7 +42,23 @@ pub fn set_window_text(hwnd: HWND, text: String) -> BOOL {
 /// # Safety
 /// `buffer` must point to at least `max_count` bytes of writable memory.
 pub unsafe fn get_window_text_a(hwnd: HWND, buffer: *mut u8, max_count: i32) -> i32 {
-    let title = match window_manager().get_window(hwnd) {
+    unsafe { get_window_text_a_on(window_manager(), hwnd, buffer, max_count) }
+}
+
+/// `GetWindowTextA` against the window manager it was handed: the entry
+/// above reads the run's manager from its session state bundle, and this
+/// seam lets a moved-family test read its own bundle's window titles
+/// (story 17 of the per-session spec).
+///
+/// # Safety
+/// Same as `get_window_text_a`.
+pub(crate) unsafe fn get_window_text_a_on(
+    manager: &WindowManager,
+    hwnd: HWND,
+    buffer: *mut u8,
+    max_count: i32,
+) -> i32 {
+    let title = match manager.get_window(hwnd) {
         Some(state) => state.title,
         None => return 0,
     };
@@ -49,7 +73,23 @@ pub unsafe fn get_window_text_a(hwnd: HWND, buffer: *mut u8, max_count: i32) -> 
 /// # Safety
 /// `buffer` must point to at least `max_count` u16s of writable memory.
 pub unsafe fn get_window_text_w(hwnd: HWND, buffer: *mut u16, max_count: i32) -> i32 {
-    let title = match window_manager().get_window(hwnd) {
+    unsafe { get_window_text_w_on(window_manager(), hwnd, buffer, max_count) }
+}
+
+/// `GetWindowTextW` against the window manager it was handed: the entry
+/// above reads the run's manager from its session state bundle, and this
+/// seam lets a moved-family test read its own bundle's window titles
+/// (story 17 of the per-session spec).
+///
+/// # Safety
+/// Same as `get_window_text_w`.
+pub(crate) unsafe fn get_window_text_w_on(
+    manager: &WindowManager,
+    hwnd: HWND,
+    buffer: *mut u16,
+    max_count: i32,
+) -> i32 {
+    let title = match manager.get_window(hwnd) {
         Some(state) => state.title,
         None => return 0,
     };
@@ -62,7 +102,15 @@ pub unsafe fn get_window_text_w(hwnd: HWND, buffer: *mut u16, max_count: i32) ->
 ///
 /// Returns the character count, not counting the null terminator.
 pub fn get_window_text_length(hwnd: HWND) -> i32 {
-    match window_manager().get_window(hwnd) {
+    get_window_text_length_on(window_manager(), hwnd)
+}
+
+/// `GetWindowTextLength` against the window manager it was handed: the
+/// entry above reads the run's manager from its session state bundle, and
+/// this seam lets a moved-family test measure its own bundle's window
+/// titles (story 17 of the per-session spec).
+pub(crate) fn get_window_text_length_on(manager: &WindowManager, hwnd: HWND) -> i32 {
+    match manager.get_window(hwnd) {
         Some(state) => state.title.len() as i32,
         None => 0,
     }
@@ -71,9 +119,10 @@ pub fn get_window_text_length(hwnd: HWND) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{LazyLock, Mutex};
 
-    static TEST_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    // The moved-family lane (story 17 of the per-session spec): each test
+    // drives its own window manager directly, so the lane needs no
+    // shared-static guard for the window rows it answers.
 
     fn test_window_state(title: &str) -> WindowState {
         WindowState {
@@ -96,181 +145,185 @@ mod tests {
 
     #[test]
     fn set_window_text_updates_title() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = window_manager().create_window(test_window_state(""));
-        assert_eq!(set_window_text(hwnd, "new title".to_owned()), BOOL::TRUE);
-        let state = window_manager().get_window(hwnd).unwrap();
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state(""));
+        assert_eq!(
+            set_window_text_on(&run, hwnd, "new title".to_owned()),
+            BOOL::TRUE
+        );
+        let state = run.get_window(hwnd).unwrap();
         assert_eq!(state.title, "new title");
-        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn set_window_text_replaces_existing() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = window_manager().create_window(test_window_state("old"));
-        assert_eq!(set_window_text(hwnd, "updated".to_owned()), BOOL::TRUE);
-        let state = window_manager().get_window(hwnd).unwrap();
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state("old"));
+        assert_eq!(
+            set_window_text_on(&run, hwnd, "updated".to_owned()),
+            BOOL::TRUE
+        );
+        let state = run.get_window(hwnd).unwrap();
         assert_eq!(state.title, "updated");
-        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn get_window_text_a_copies_ansi_title() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = window_manager().create_window(test_window_state("Hello"));
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state("Hello"));
         let mut buf = [0u8; 16];
-        let len = unsafe { get_window_text_a(hwnd, buf.as_mut_ptr(), 16) };
+        let len = unsafe { get_window_text_a_on(&run, hwnd, buf.as_mut_ptr(), 16) };
         assert_eq!(len, 5);
         assert_eq!(&buf[..6], b"Hello\0");
-        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn get_window_text_a_truncates_to_buffer() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = window_manager().create_window(test_window_state("Hello World"));
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state("Hello World"));
         let mut buf = [0u8; 6];
-        let len = unsafe { get_window_text_a(hwnd, buf.as_mut_ptr(), 6) };
+        let len = unsafe { get_window_text_a_on(&run, hwnd, buf.as_mut_ptr(), 6) };
         assert_eq!(len, 5);
         assert_eq!(&buf[..6], b"Hello\0");
-        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn get_window_text_a_null_buffer_returns_zero() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = window_manager().create_window(test_window_state("test"));
-        let len = unsafe { get_window_text_a(hwnd, std::ptr::null_mut(), 16) };
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state("test"));
+        let len = unsafe { get_window_text_a_on(&run, hwnd, std::ptr::null_mut(), 16) };
         assert_eq!(len, 0);
-        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn get_window_text_a_zero_max_count_returns_zero() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = window_manager().create_window(test_window_state("test"));
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state("test"));
         let mut buf = [0u8; 16];
-        let len = unsafe { get_window_text_a(hwnd, buf.as_mut_ptr(), 0) };
+        let len = unsafe { get_window_text_a_on(&run, hwnd, buf.as_mut_ptr(), 0) };
         assert_eq!(len, 0);
-        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn get_window_text_a_negative_max_count_returns_zero() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = window_manager().create_window(test_window_state("test"));
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state("test"));
         let mut buf = [0u8; 16];
-        let len = unsafe { get_window_text_a(hwnd, buf.as_mut_ptr(), -1) };
+        let len = unsafe { get_window_text_a_on(&run, hwnd, buf.as_mut_ptr(), -1) };
         assert_eq!(len, 0);
-        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn get_window_text_a_invalid_hwnd_returns_zero() {
-        let _guard = TEST_MUTEX.lock().unwrap();
+        let run = WindowManager::new();
         let mut buf = [0u8; 16];
-        let len = unsafe { get_window_text_a(HWND::NULL, buf.as_mut_ptr(), 16) };
+        let len = unsafe { get_window_text_a_on(&run, HWND::NULL, buf.as_mut_ptr(), 16) };
         assert_eq!(len, 0);
     }
 
     #[test]
     fn get_window_text_w_copies_wide_title() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = window_manager().create_window(test_window_state("Hi"));
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state("Hi"));
         let mut buf = [0u16; 16];
-        let len = unsafe { get_window_text_w(hwnd, buf.as_mut_ptr(), 16) };
+        let len = unsafe { get_window_text_w_on(&run, hwnd, buf.as_mut_ptr(), 16) };
         assert_eq!(len, 2);
         assert_eq!(buf[0], b'H' as u16);
         assert_eq!(buf[1], b'i' as u16);
         assert_eq!(buf[2], 0);
-        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn get_window_text_w_truncates_to_buffer() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = window_manager().create_window(test_window_state("ABCDEFGHIJ"));
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state("ABCDEFGHIJ"));
         let mut buf = [0u16; 4];
-        let len = unsafe { get_window_text_w(hwnd, buf.as_mut_ptr(), 4) };
+        let len = unsafe { get_window_text_w_on(&run, hwnd, buf.as_mut_ptr(), 4) };
         assert_eq!(len, 3);
         assert_eq!(buf[0], b'A' as u16);
         assert_eq!(buf[1], b'B' as u16);
         assert_eq!(buf[2], b'C' as u16);
         assert_eq!(buf[3], 0);
-        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn get_window_text_w_null_buffer_returns_zero() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = window_manager().create_window(test_window_state("test"));
-        let len = unsafe { get_window_text_w(hwnd, std::ptr::null_mut(), 16) };
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state("test"));
+        let len = unsafe { get_window_text_w_on(&run, hwnd, std::ptr::null_mut(), 16) };
         assert_eq!(len, 0);
-        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn get_window_text_w_zero_max_count_returns_zero() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = window_manager().create_window(test_window_state("test"));
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state("test"));
         let mut buf = [0u16; 16];
-        let len = unsafe { get_window_text_w(hwnd, buf.as_mut_ptr(), 0) };
+        let len = unsafe { get_window_text_w_on(&run, hwnd, buf.as_mut_ptr(), 0) };
         assert_eq!(len, 0);
-        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn get_window_text_w_invalid_hwnd_returns_zero() {
-        let _guard = TEST_MUTEX.lock().unwrap();
+        let run = WindowManager::new();
         let mut buf = [0u16; 16];
-        let len = unsafe { get_window_text_w(HWND::NULL, buf.as_mut_ptr(), 16) };
+        let len = unsafe { get_window_text_w_on(&run, HWND::NULL, buf.as_mut_ptr(), 16) };
         assert_eq!(len, 0);
     }
 
     #[test]
     fn get_window_text_length_valid_window() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = window_manager().create_window(test_window_state("Hello"));
-        assert_eq!(get_window_text_length(hwnd), 5);
-        window_manager().destroy_window(hwnd);
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state("Hello"));
+        assert_eq!(get_window_text_length_on(&run, hwnd), 5);
     }
 
     #[test]
     fn get_window_text_length_empty_title() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = window_manager().create_window(test_window_state(""));
-        assert_eq!(get_window_text_length(hwnd), 0);
-        window_manager().destroy_window(hwnd);
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state(""));
+        assert_eq!(get_window_text_length_on(&run, hwnd), 0);
     }
 
     #[test]
     fn get_window_text_length_invalid_hwnd_returns_zero() {
-        assert_eq!(get_window_text_length(HWND::NULL), 0);
+        let run = WindowManager::new();
+        assert_eq!(get_window_text_length_on(&run, HWND::NULL), 0);
     }
 
     #[test]
     fn set_window_text_updates_length() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = window_manager().create_window(test_window_state(""));
-        assert_eq!(get_window_text_length(hwnd), 0);
-        set_window_text(hwnd, "updated".to_owned());
-        assert_eq!(get_window_text_length(hwnd), 7);
-        window_manager().destroy_window(hwnd);
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state(""));
+        assert_eq!(get_window_text_length_on(&run, hwnd), 0);
+        set_window_text_on(&run, hwnd, "updated".to_owned());
+        assert_eq!(get_window_text_length_on(&run, hwnd), 7);
     }
 
     #[test]
     fn get_window_text_a_and_w_match() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = window_manager().create_window(test_window_state("Hello"));
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state("Hello"));
         let mut a_buf = [0u8; 16];
         let mut w_buf = [0u16; 16];
-        let a_len = unsafe { get_window_text_a(hwnd, a_buf.as_mut_ptr(), 16) };
-        let w_len = unsafe { get_window_text_w(hwnd, w_buf.as_mut_ptr(), 16) };
+        let a_len = unsafe { get_window_text_a_on(&run, hwnd, a_buf.as_mut_ptr(), 16) };
+        let w_len = unsafe { get_window_text_w_on(&run, hwnd, w_buf.as_mut_ptr(), 16) };
         assert_eq!(a_len as u32, w_len as u32);
         assert_eq!(a_len, 5);
         for i in 0..a_len as usize {
             assert_eq!(a_buf[i] as u16, w_buf[i]);
         }
-        window_manager().destroy_window(hwnd);
+    }
+
+    #[test]
+    fn two_bundles_answer_their_own_window_titles() {
+        // The story 17 pattern: two managers built directly, no
+        // shared-static guard; a title one bundle gives its window
+        // answers the other bundle as no window at all.
+        let first = WindowManager::new();
+        let second = WindowManager::new();
+        let hwnd = first.create_window(test_window_state("first"));
+        assert_eq!(get_window_text_length_on(&second, hwnd), 0);
+        assert_eq!(get_window_text_length_on(&first, hwnd), 5);
     }
 }

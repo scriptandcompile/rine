@@ -305,12 +305,9 @@ pub unsafe fn is_dialog_message(hdlg: HWND, msg: *const Msg) -> BOOL {
 mod tests {
     use super::*;
 
-    use serial_test::serial;
-    use std::sync::{LazyLock, Mutex};
-
-    use crate::queue_core::THREAD_MESSAGE_QUEUE;
-
-    static TEST_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    // The moved-family lane (story 17 of the per-session spec): the
+    // thread message queue is already thread-local, so each test thread
+    // answers its own queue and the lane needs no shared-static guard.
 
     fn empty_msg() -> Msg {
         Msg {
@@ -323,36 +320,14 @@ mod tests {
         }
     }
 
-    fn drain_message_queue() {
-        THREAD_MESSAGE_QUEUE.with(|queue| {
-            let mut msg = empty_msg();
-            while queue.peek_message(&mut msg, true) {
-                if msg.message == window_message::WM_QUIT {
-                    break;
-                }
-                msg = empty_msg();
-            }
-        });
-    }
-
     #[test]
-    #[serial]
     fn post_message_returns_one() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        drain_message_queue();
-
         let rc = post_message(HWND::from_raw(0x1000), 0x1234, 11, 22);
         assert_eq!(rc, 1);
-
-        drain_message_queue();
     }
 
     #[test]
-    #[serial]
     fn peek_message_pm_noremove_then_remove() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        drain_message_queue();
-
         let hwnd = HWND::from_raw(0x2000);
         let message = 0x4321;
         let w_param = 0xAA;
@@ -381,11 +356,7 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn get_message_returns_one_for_non_quit_message() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        drain_message_queue();
-
         let hwnd = HWND::from_raw(0x3000);
         let message = 0x9876;
         let w_param = 3;
@@ -406,17 +377,13 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn get_message_null_ptr_returns_minus_one() {
-        let _guard = TEST_MUTEX.lock().unwrap();
         let rc = unsafe { get_message(std::ptr::null_mut(), HWND::NULL, 0, 0) };
         assert_eq!(rc, -1);
     }
 
     #[test]
-    #[serial]
     fn peek_message_null_ptr_returns_zero() {
-        let _guard = TEST_MUTEX.lock().unwrap();
         let rc = unsafe { peek_message(std::ptr::null_mut(), HWND::NULL, 0, 0, 0) };
         assert_eq!(rc, 0);
     }

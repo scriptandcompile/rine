@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use goblin::pe::PE;
 use rine_types::handles::{HACCEL, HANDLE, HINSTANCE, HandleEntry, handle_table};
 use rine_types::windows::{
-    Accel, HWND, Msg, window_manager, accel_flags, virtual_key, window_message,
+    Accel, HWND, Msg, WindowManager, accel_flags, virtual_key, window_manager, window_message,
 };
 
 use crate::class_registration::is_internal_default_wnd_proc;
@@ -25,7 +25,7 @@ const ACCEL_TABLE_ENTRY_SIZE: usize = 8;
 // resolves is spelled out in [`rine_types::session_state::state_cell`]
 // (docs/singleton-inventory.md).
 #[derive(Default)]
-struct AcceleratorState {
+pub(crate) struct AcceleratorState {
     cache: Mutex<HashMap<(usize, u16), HACCEL>>,
     shift: AtomicBool,
     control: AtomicBool,
@@ -159,6 +159,25 @@ pub unsafe fn translate_accelerator(
     msg: *const Msg,
     call_wnd_proc: impl Fn(usize, HWND, u32, usize, isize) -> isize,
 ) -> i32 {
+    translate_accelerator_on(window_manager(), accelerator_state(), hwnd, haccel, msg, call_wnd_proc)
+}
+
+/// `TranslateAccelerator` against the window manager and the modifier-key
+/// snapshot it was handed: the entry above takes both from the run's
+/// session state bundle, and this seam lets a moved-family test drive a
+/// locally constructed snapshot beside its own bundle (story 17 of the
+/// per-session spec).
+///
+/// # Safety
+/// Same as `translate_accelerator`.
+pub(crate) unsafe fn translate_accelerator_on(
+    manager: &WindowManager,
+    mods_state: &AcceleratorState,
+    hwnd: HWND,
+    haccel: HACCEL,
+    msg: *const Msg,
+    call_wnd_proc: impl Fn(usize, HWND, u32, usize, isize) -> isize,
+) -> i32 {
     if hwnd.is_null() || haccel.is_null() || msg.is_null() {
         return 0;
     }
@@ -170,7 +189,7 @@ pub unsafe fn translate_accelerator(
         return 0;
     }
 
-    if !is_window_or_descendant(msg.hwnd, hwnd) {
+    if !is_window_or_descendant(manager, msg.hwnd, hwnd) {
         return 0;
     }
 
@@ -182,7 +201,7 @@ pub unsafe fn translate_accelerator(
         return 0;
     };
 
-    let current_mods = current_modifier_bits();
+    let current_mods = current_modifier_bits(mods_state);
     let vk = msg.w_param as u16;
 
     for entry in &table_entries {
@@ -193,7 +212,7 @@ pub unsafe fn translate_accelerator(
         let required_mods =
             entry.f_virt & (accel_flags::FSHIFT | accel_flags::FCONTROL | accel_flags::FALT);
         if entry.key == vk && required_mods == current_mods {
-            let Some(target_state) = window_manager().get_window(hwnd) else {
+            let Some(target_state) = manager.get_window(hwnd) else {
                 return 0;
             };
 
@@ -216,8 +235,7 @@ pub unsafe fn translate_accelerator(
     0
 }
 
-fn current_modifier_bits() -> u8 {
-    let state = accelerator_state();
+fn current_modifier_bits(state: &AcceleratorState) -> u8 {
     let mut bits = 0u8;
     if state.shift.load(Ordering::Relaxed) {
         bits |= accel_flags::FSHIFT;
@@ -231,7 +249,11 @@ fn current_modifier_bits() -> u8 {
     bits
 }
 
-fn is_window_or_descendant(mut candidate: HWND, target: HWND) -> bool {
+fn is_window_or_descendant(
+    manager: &WindowManager,
+    mut candidate: HWND,
+    target: HWND,
+) -> bool {
     if candidate.is_null() || target.is_null() {
         return false;
     }
@@ -242,7 +264,7 @@ fn is_window_or_descendant(mut candidate: HWND, target: HWND) -> bool {
             return true;
         }
 
-        let Some(state) = window_manager().get_window(candidate) else {
+        let Some(state) = manager.get_window(candidate) else {
             return false;
         };
 
@@ -446,9 +468,10 @@ fn read_u32(raw: &[u8], offset: usize) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{LazyLock, Mutex};
 
-    static TEST_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    // The moved-family lane (story 17 of the per-session spec): each test
+    // drives its own window manager and its own modifier-key snapshot
+    // directly, so the lane needs no shared-static guard.
 
     fn test_window_state(parent: HWND, wnd_proc: usize) -> rine_types::windows::WindowState {
         rine_types::windows::WindowState {
@@ -476,11 +499,11 @@ mod tests {
 
     #[test]
     fn translate_accelerator_generates_wm_command_for_matching_entry() {
-        let _guard = TEST_MUTEX.lock().unwrap();
+        let run = WindowManager::new();
+        let mods = AcceleratorState::default();
+        mods.control.store(true, Ordering::Relaxed);
 
-        update_modifier_state(false, true, false);
-
-        let frame = window_manager().create_window(test_window_state(HWND::NULL, 0x1111));
+        let frame = run.create_window(test_window_state(HWND::NULL, 0x1111));
         let haccel = insert_test_accelerator_table(vec![Accel {
             f_virt: accel_flags::FVIRTKEY | accel_flags::FCONTROL,
             key: virtual_key::VK_S,
@@ -498,7 +521,7 @@ mod tests {
 
         let seen = Mutex::new(None);
         let translated = unsafe {
-            translate_accelerator(frame, haccel, &msg, |proc_fn, hwnd, m, wp, lp| {
+            translate_accelerator_on(&run, &mods, frame, haccel, &msg, |proc_fn, hwnd, m, wp, lp| {
                 *seen.lock().unwrap() = Some((proc_fn, hwnd, m, wp, lp));
                 0
             })
@@ -516,18 +539,14 @@ mod tests {
         assert_eq!(w_param & 0xFFFF, 0x00F1);
         assert_eq!((w_param >> 16) & 0xFFFF, 1);
         assert_eq!(l_param, 0);
-
-        window_manager().destroy_window(frame);
-        update_modifier_state(false, false, false);
     }
 
     #[test]
     fn translate_accelerator_returns_zero_when_no_match() {
-        let _guard = TEST_MUTEX.lock().unwrap();
+        let run = WindowManager::new();
+        let mods = AcceleratorState::default();
 
-        update_modifier_state(false, false, false);
-
-        let frame = window_manager().create_window(test_window_state(HWND::NULL, 0x2222));
+        let frame = run.create_window(test_window_state(HWND::NULL, 0x2222));
         let haccel = insert_test_accelerator_table(vec![Accel {
             f_virt: accel_flags::FVIRTKEY | accel_flags::FCONTROL,
             key: virtual_key::VK_O,
@@ -543,23 +562,20 @@ mod tests {
             pt: rine_types::windows::Point::default(),
         };
 
-        let translated = unsafe {
-            translate_accelerator(frame, haccel, &msg, |_proc_fn, _hwnd, _m, _wp, _lp| 0)
-        };
+        let translated =
+            unsafe { translate_accelerator_on(&run, &mods, frame, haccel, &msg, |_p, _h, _m, _w, _l| 0) };
 
         assert_eq!(translated, 0);
-
-        window_manager().destroy_window(frame);
     }
 
     #[test]
     fn translate_accelerator_accepts_child_message_target() {
-        let _guard = TEST_MUTEX.lock().unwrap();
+        let run = WindowManager::new();
+        let mods = AcceleratorState::default();
+        mods.shift.store(true, Ordering::Relaxed);
 
-        update_modifier_state(true, false, false);
-
-        let frame = window_manager().create_window(test_window_state(HWND::NULL, 0x3333));
-        let child = window_manager().create_window(test_window_state(frame, 0x4444));
+        let frame = run.create_window(test_window_state(HWND::NULL, 0x3333));
+        let child = run.create_window(test_window_state(frame, 0x4444));
         let haccel = insert_test_accelerator_table(vec![Accel {
             f_virt: accel_flags::FVIRTKEY | accel_flags::FSHIFT,
             key: virtual_key::VK_F3,
@@ -575,14 +591,45 @@ mod tests {
             pt: rine_types::windows::Point::default(),
         };
 
-        let translated = unsafe {
-            translate_accelerator(frame, haccel, &msg, |_proc_fn, _hwnd, _m, _wp, _lp| 0)
-        };
+        let translated =
+            unsafe { translate_accelerator_on(&run, &mods, frame, haccel, &msg, |_p, _h, _m, _w, _l| 0) };
 
         assert_eq!(translated, 1);
+    }
 
-        window_manager().destroy_window(child);
-        window_manager().destroy_window(frame);
-        update_modifier_state(false, false, false);
+    #[test]
+    fn two_bundles_answer_their_own_accelerator_reads() {
+        // The story 17 pattern: a window one bundle's table translated
+        // against answers the next bundle's frame as no window at all.
+        let first = WindowManager::new();
+        let second = WindowManager::new();
+        let mods = AcceleratorState::default();
+        mods.control.store(true, Ordering::Relaxed);
+
+        let frame = first.create_window(test_window_state(HWND::NULL, 0x1111));
+        let haccel = insert_test_accelerator_table(vec![Accel {
+            f_virt: accel_flags::FVIRTKEY | accel_flags::FCONTROL,
+            key: virtual_key::VK_S,
+            cmd: 0x00F1,
+        }]);
+
+        let msg = Msg {
+            hwnd: frame,
+            message: window_message::WM_KEYDOWN,
+            w_param: virtual_key::VK_S as usize,
+            l_param: 0,
+            time: 0,
+            pt: rine_types::windows::Point::default(),
+        };
+
+        assert_eq!(
+            unsafe { translate_accelerator_on(&second, &mods, frame, haccel, &msg, |_, _, _, _, _| 0) },
+            0,
+            "the next bundle never saw the first bundle's frame row"
+        );
+        assert_eq!(
+            unsafe { translate_accelerator_on(&first, &mods, frame, haccel, &msg, |_, _, _, _, _| 0) },
+            1,
+        );
     }
 }

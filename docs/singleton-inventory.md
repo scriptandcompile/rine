@@ -31,10 +31,13 @@ definition.
 Test-only statics — the `TEST_MUTEX` lane serializations and test counters —
 are not inventoried here: they serialize tests over shared state, not run
 state. The interim global-state rule that asked for them retired with the
-issue #93 contract slice; moved-family serializations that survive do so
-because their tests answer public entry points, and those resolve through
-`session_state_or_local()` to the image's private bundle, one static shared
-by every test thread in the binary. Immutable statics (the
+issue #93 contract slice, and the moved-family lanes retired their
+serializations with it: they construct two state structs directly and drive
+`&State` seams through them, the way the `GdiState` tests do, so no test
+needs a shared-static guard for a moved registry (story 17 of the
+per-session spec). The one `TEST_MUTEX` the workspace keeps —
+`crates/rine-dlls/src/registry.rs` — guards the published-config seams,
+which are legitimately process-wide. Immutable statics (the
 bitness loaders' `LOADER_ABI`, the published accessor function pointers in
 `crates/rine/src/main.rs`, the built-once provider descriptors) hold no
 mutable state and carry no rows. The fixture providers under
@@ -45,7 +48,7 @@ mutable state and carry no rows. The fixture providers under
 | Static | Module | What it records | Disposition |
 |---|---|---|---|
 | `HANDLE_TABLE` | retired with issue #87; the space now lives in the session's bundle (`crates/rine-types/src/session_state.rs`), and `handle_table()` resolves it | The kernel handle space itself: every `HANDLE` → `HandleEntry` row the guest's file, waitable, process, heap, registry-key, window, and accelerator APIs open or create, plus the three pre-registered I/O handles | moved (R10b, issue #87) |
-| `NEXT_THREAD_ID` | `crates/platform/win-common/rine-common-kernel32/src/thread.rs` | The counter that hands out the run's fake thread ids | per-session (R10b) |
+| `NEXT_THREAD_ID` | retired with issue #85; the counter answers from the session's bundle through `thread_id_cell()` (`crates/platform/win-common/rine-common-kernel32/src/thread.rs`) | The counter that hands out the run's fake thread ids | moved (R10b, issue #85) |
 
 ## TLS slots
 

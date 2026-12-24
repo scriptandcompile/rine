@@ -33,10 +33,19 @@ pub struct WindowManager {
 
 impl WindowManager {
     pub fn new() -> Self {
+        Self::new_at(0x10000)
+    }
+
+    /// A manager whose window handles start at `first`: a test-built
+    /// bundle passes its own base so its windows name themselves apart
+    /// from other bundles' inside the process-wide GDI tables keyed by
+    /// the raw window handle (the moved-family test pattern, story 17
+    /// of the per-session spec).
+    pub fn new_at(first: usize) -> Self {
         Self {
             windows: Mutex::new(HashMap::new()),
             control_ids: Mutex::new(HashMap::new()),
-            next_hwnd: Mutex::new(0x10000),
+            next_hwnd: Mutex::new(first),
             focused_hwnd: Mutex::new(HWND::NULL),
             foreground_hwnd: Mutex::new(HWND::NULL),
             last_active_popup: Mutex::new(HashMap::new()),

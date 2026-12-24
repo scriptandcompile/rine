@@ -13,7 +13,7 @@ use rine_common_gdi32::{
     get_logical_font_info, text_on_window_surface, window_surface_pixels,
 };
 use rine_types::windows::window_message;
-use rine_types::windows::{HWND, Rect, window_manager, WindowState};
+use rine_types::windows::{HWND, Rect, WindowManager, WindowState, window_manager};
 
 pub(crate) struct ComposedFrame {
     pub(crate) width: u32,
@@ -26,7 +26,18 @@ pub(crate) struct ComposedFrame {
 /// draws the chrome of the visible child controls on top of it and returns
 /// the surface for the present path.
 pub(crate) fn compose_top_level_frame(hwnd: HWND) -> Option<ComposedFrame> {
-    let top_level = window_manager().get_window(hwnd)?;
+    compose_top_level_frame_on(window_manager(), hwnd)
+}
+
+/// `ComposeTopLevelFrame` against the window manager it was handed: the
+/// entry above reads the run's manager from its session state bundle,
+/// and this seam lets a moved-family test compose its own bundle's
+/// window (story 17 of the per-session spec).
+pub(crate) fn compose_top_level_frame_on(
+    manager: &WindowManager,
+    hwnd: HWND,
+) -> Option<ComposedFrame> {
+    let top_level = manager.get_window(hwnd)?;
     // The surface is the client area the window's device contexts drew into,
     // so it is sized from the client rectangle — as `get_dc` and `begin_paint`
     // size it — never the window rectangle.
@@ -42,7 +53,7 @@ pub(crate) fn compose_top_level_frame(hwnd: HWND) -> Option<ComposedFrame> {
     // at the COLOR_WINDOW background.
     ensure_window_surface(hwnd.as_raw(), width, height);
 
-    for child in window_manager().child_windows(hwnd) {
+    for child in manager.child_windows(hwnd) {
         if !child.visible {
             continue;
         }
@@ -146,10 +157,20 @@ fn control_text_render(hwnd: HWND) -> TextRender {
 mod tests {
     use super::*;
     use rine_types::errors::BOOL;
-    use rine_types::windows::window_style;
-    use std::sync::{LazyLock, Mutex};
+    use rine_types::windows::{window_style, WindowManager};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    static TEST_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    // The moved-family lane (story 17 of the per-session spec): the test
+    // drives its own window manager directly, so it needs no shared-static
+    // guard. The window-handle base comes from a bump counter because the
+    // gdi32 surface store is keyed by the raw window handle process-wide —
+    // two bundles must not hand out the same handle, or their surface
+    // records collide.
+
+    fn test_bundle() -> WindowManager {
+        static NEXT_BASE: AtomicUsize = AtomicUsize::new(0x2000_0000);
+        WindowManager::new_at(NEXT_BASE.fetch_add(0x1_0000, Ordering::Relaxed))
+    }
 
     fn top_level_state() -> WindowState {
         WindowState {
@@ -215,9 +236,9 @@ mod tests {
         // through a child window's DC — the pixels land on the child's own
         // surface, and the present composition shows them inside the
         // top-level frame.
-        let _guard = TEST_MUTEX.lock().unwrap();
-        let top_level = window_manager().create_window(top_level_state());
-        let child = window_manager().create_window(child_state(top_level));
+        let run = test_bundle();
+        let top_level = run.create_window(top_level_state());
+        let child = run.create_window(child_state(top_level));
 
         unsafe {
             // Off-screen buffer: a memory DC with a selected bitmap, inked by
@@ -272,13 +293,15 @@ mod tests {
 
             // The composed top-level frame shows the child's blit inside the
             // child rect and the untouched background outside it.
-            let frame = compose_top_level_frame(top_level).expect("top-level composes");
+            let frame =
+                compose_top_level_frame_on(&run, top_level).expect("top-level composes");
             let inside_child = frame.pixels_argb[(frame.width * 10 + 12) as usize];
             assert_eq!(
                 inside_child, 0xFF00_0000,
                 "the child's blit did not reach the composed frame"
             );
-            let top_level_background = frame.pixels_argb[(frame.width * 1) as usize];
+            // Row 1, column 0 of the frame: the row just under the top.
+            let top_level_background = frame.pixels_argb[frame.width as usize];
             assert_eq!(
                 top_level_background, 0xFFFF_FFFF,
                 "the top-level's own background changed"
@@ -290,8 +313,5 @@ mod tests {
                 "the memory DC deletes"
             );
         }
-
-        window_manager().destroy_window(child);
-        window_manager().destroy_window(top_level);
     }
 }

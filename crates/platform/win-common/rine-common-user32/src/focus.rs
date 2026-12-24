@@ -21,7 +21,15 @@ pub fn get_focus() -> HWND {
 /// Returns the handle of the window that previously had focus, or
 /// HWND::NULL if there was no previously focused window.
 pub fn set_focus(hwnd: HWND) -> HWND {
-    let prev = window_manager().set_focus(hwnd);
+    set_focus_on(window_manager(), hwnd)
+}
+
+/// `SetFocus` against the window manager it was handed: the entry above
+/// reads the run's manager from its session state bundle, and this seam
+/// lets a moved-family test move focus inside its own bundle (story 17
+/// of the per-session spec).
+pub(crate) fn set_focus_on(manager: &WindowManager, hwnd: HWND) -> HWND {
+    let prev = manager.set_focus(hwnd);
 
     THREAD_MESSAGE_QUEUE.with(|queue| {
         if !prev.is_null() {
@@ -69,11 +77,19 @@ pub fn set_focus(hwnd: HWND) -> HWND {
 /// `BOOL::TRUE` if the window was brought to the foreground, `BOOL::FALSE`
 /// if the HWND is NULL or does not refer to a valid window.
 pub fn set_foreground_window(hwnd: HWND) -> BOOL {
-    if hwnd.is_null() || window_manager().get_window(hwnd).is_none() {
+    set_foreground_window_on(window_manager(), hwnd)
+}
+
+/// `SetForegroundWindow` against the window manager it was handed: the
+/// entry above reads the run's manager from its session state bundle,
+/// and this seam lets a moved-family test foreground its own bundle
+/// (story 17 of the per-session spec).
+pub(crate) fn set_foreground_window_on(manager: &WindowManager, hwnd: HWND) -> BOOL {
+    if hwnd.is_null() || manager.get_window(hwnd).is_none() {
         return BOOL::FALSE;
     }
 
-    let prev = window_manager().set_foreground(hwnd);
+    let prev = manager.set_foreground(hwnd);
 
     THREAD_MESSAGE_QUEUE.with(|queue| {
         if !prev.is_null() {
@@ -143,11 +159,19 @@ pub fn set_foreground_window(hwnd: HWND) -> BOOL {
 /// requires hooking `record_popup_activation` into the focus/foreground
 /// paths.
 pub fn get_last_active_popup(hwnd: HWND) -> HWND {
+    get_last_active_popup_on(window_manager(), hwnd)
+}
+
+/// `GetLastActivePopup` against the window manager it was handed: the
+/// entry above reads the run's manager from its session state bundle,
+/// and this seam lets a moved-family test ask about its own bundle's
+/// popups (story 17 of the per-session spec).
+pub(crate) fn get_last_active_popup_on(manager: &WindowManager, hwnd: HWND) -> HWND {
     if hwnd.is_null() {
         return HWND::NULL;
     }
 
-    if let Some(state) = window_manager().get_window(hwnd) {
+    if let Some(state) = manager.get_window(hwnd) {
         if state.style & window_style::WS_POPUP != 0 {
             return hwnd;
         }
@@ -155,7 +179,7 @@ pub fn get_last_active_popup(hwnd: HWND) -> HWND {
         return hwnd;
     }
 
-    let popup = window_manager().get_last_active_popup(hwnd);
+    let popup = manager.get_last_active_popup(hwnd);
     if popup.is_null() {
         return hwnd;
     }
@@ -167,10 +191,10 @@ pub fn get_last_active_popup(hwnd: HWND) -> HWND {
 mod tests {
     use super::*;
 
-    use serial_test::serial;
-    use std::sync::{LazyLock, Mutex};
-
-    static TEST_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    // The moved-family lane (story 17 of the per-session spec): each test
+    // drives its own window manager directly, so the lane needs no
+    // shared-static guard, and no #[serial] pinning, for the focus rows
+    // it answers.
 
     fn test_window_state() -> WindowState {
         WindowState {
@@ -205,88 +229,86 @@ mod tests {
         });
     }
 
-    fn reset_state() {
-        set_focus(HWND::NULL);
-        window_manager().set_foreground(HWND::NULL);
-        drain_message_queue();
+    fn collect_message_queue() -> Vec<Msg> {
+        let mut msgs = Vec::new();
+        THREAD_MESSAGE_QUEUE.with(|queue| {
+            let mut msg = Msg {
+                hwnd: HWND::NULL,
+                message: 0,
+                w_param: 0,
+                l_param: 0,
+                time: 0,
+                pt: Point::default(),
+            };
+            while queue.peek_message(&mut msg, true) {
+                msgs.push(msg);
+                msg = Msg {
+                    hwnd: HWND::NULL,
+                    message: 0,
+                    w_param: 0,
+                    l_param: 0,
+                    time: 0,
+                    pt: Point::default(),
+                };
+            }
+        });
+        msgs
     }
 
     #[test]
-    #[serial]
     fn get_focus_returns_null_initially() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        assert_eq!(get_focus(), HWND::NULL);
+        let run = WindowManager::new();
+        assert_eq!(run.get_focus(), HWND::NULL);
     }
 
     #[test]
-    #[serial]
     fn set_focus_returns_null_when_no_previous_focus() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        let hwnd = window_manager().create_window(test_window_state());
-        assert_eq!(set_focus(hwnd), HWND::NULL);
-        reset_state();
-        window_manager().destroy_window(hwnd);
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state());
+        assert_eq!(set_focus_on(&run, hwnd), HWND::NULL);
     }
 
     #[test]
-    #[serial]
     fn set_focus_and_get_focus_roundtrip() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        let hwnd = window_manager().create_window(test_window_state());
-        set_focus(hwnd);
-        assert_eq!(get_focus(), hwnd);
-        reset_state();
-        window_manager().destroy_window(hwnd);
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state());
+        set_focus_on(&run, hwnd);
+        assert_eq!(run.get_focus(), hwnd);
     }
 
     #[test]
-    #[serial]
     fn set_focus_returns_previous_focus() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        let a = window_manager().create_window(test_window_state());
-        let b = window_manager().create_window(test_window_state());
-        set_focus(a);
-        let prev = set_focus(b);
+        let run = WindowManager::new();
+        let a = run.create_window(test_window_state());
+        let b = run.create_window(test_window_state());
+        set_focus_on(&run, a);
+        let prev = set_focus_on(&run, b);
         assert_eq!(prev, a);
-        reset_state();
-        window_manager().destroy_window(a);
-        window_manager().destroy_window(b);
     }
 
     #[test]
-    #[serial]
     fn set_focus_null_clears_focus() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        let hwnd = window_manager().create_window(test_window_state());
-        set_focus(hwnd);
-        assert_eq!(get_focus(), hwnd);
-        let prev = set_focus(HWND::NULL);
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state());
+        set_focus_on(&run, hwnd);
+        assert_eq!(run.get_focus(), hwnd);
+        let prev = set_focus_on(&run, HWND::NULL);
         assert_eq!(prev, hwnd);
-        assert_eq!(get_focus(), HWND::NULL);
-        window_manager().destroy_window(hwnd);
+        assert_eq!(run.get_focus(), HWND::NULL);
     }
 
     #[test]
-    #[serial]
     fn set_focus_null_when_already_null_returns_null() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        assert_eq!(set_focus(HWND::NULL), HWND::NULL);
-        assert_eq!(get_focus(), HWND::NULL);
+        let run = WindowManager::new();
+        assert_eq!(set_focus_on(&run, HWND::NULL), HWND::NULL);
+        assert_eq!(run.get_focus(), HWND::NULL);
     }
 
     #[test]
-    #[serial]
     fn set_focus_posts_wm_setfocus_to_new_window() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        let hwnd = window_manager().create_window(test_window_state());
-        set_focus(hwnd);
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state());
+        set_focus_on(&run, hwnd);
         let mut msg = Msg {
             hwnd: HWND::NULL,
             message: 0,
@@ -299,49 +321,21 @@ mod tests {
         assert!(found);
         assert_eq!(msg.hwnd, hwnd);
         assert_eq!(msg.message, window_message::WM_SETFOCUS);
-        reset_state();
-        window_manager().destroy_window(hwnd);
     }
 
     #[test]
-    #[serial]
     fn set_focus_posts_wm_killfocus_to_previous_window() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        let a = window_manager().create_window(test_window_state());
-        let b = window_manager().create_window(test_window_state());
-        set_focus(a);
-        set_focus(b);
-        let mut msgs: Vec<Msg> = Vec::new();
-        THREAD_MESSAGE_QUEUE.with(|queue| {
-            let mut msg = Msg {
-                hwnd: HWND::NULL,
-                message: 0,
-                w_param: 0,
-                l_param: 0,
-                time: 0,
-                pt: Point::default(),
-            };
-            while queue.peek_message(&mut msg, true) {
-                msgs.push(msg);
-                msg = Msg {
-                    hwnd: HWND::NULL,
-                    message: 0,
-                    w_param: 0,
-                    l_param: 0,
-                    time: 0,
-                    pt: Point::default(),
-                };
-            }
-        });
+        let run = WindowManager::new();
+        let a = run.create_window(test_window_state());
+        let b = run.create_window(test_window_state());
+        set_focus_on(&run, a);
+        set_focus_on(&run, b);
+        let msgs = collect_message_queue();
         let killfocus = msgs
             .iter()
             .find(|m| m.message == window_message::WM_KILLFOCUS);
         assert!(killfocus.is_some());
         assert_eq!(killfocus.unwrap().hwnd, a);
-        reset_state();
-        window_manager().destroy_window(a);
-        window_manager().destroy_window(b);
     }
 
     // -----------------------------------------------------------------------
@@ -349,84 +343,49 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn set_foreground_window_invalid_hwnd_returns_false() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
+        let run = WindowManager::new();
         let invalid = HWND::from_raw(0xDEAD);
-        assert_eq!(set_foreground_window(invalid), BOOL::FALSE);
+        assert_eq!(set_foreground_window_on(&run, invalid), BOOL::FALSE);
     }
 
     #[test]
-    #[serial]
     fn set_foreground_window_null_returns_false() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        assert_eq!(set_foreground_window(HWND::NULL), BOOL::FALSE);
+        let run = WindowManager::new();
+        assert_eq!(set_foreground_window_on(&run, HWND::NULL), BOOL::FALSE);
     }
 
     #[test]
-    #[serial]
     fn set_foreground_window_valid_hwnd_returns_true() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        let hwnd = window_manager().create_window(test_window_state());
-        assert_eq!(set_foreground_window(hwnd), BOOL::TRUE);
-        reset_state();
-        window_manager().destroy_window(hwnd);
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state());
+        assert_eq!(set_foreground_window_on(&run, hwnd), BOOL::TRUE);
     }
 
     #[test]
-    #[serial]
     fn set_foreground_window_updates_foreground_state() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        let hwnd = window_manager().create_window(test_window_state());
-        assert_eq!(window_manager().get_foreground(), HWND::NULL);
-        set_foreground_window(hwnd);
-        assert_eq!(window_manager().get_foreground(), hwnd);
-        reset_state();
-        window_manager().destroy_window(hwnd);
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state());
+        assert_eq!(run.get_foreground(), HWND::NULL);
+        set_foreground_window_on(&run, hwnd);
+        assert_eq!(run.get_foreground(), hwnd);
     }
 
     #[test]
-    #[serial]
     fn set_foreground_window_posts_messages_for_new_and_prev() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        let a = window_manager().create_window(test_window_state());
-        let b = window_manager().create_window(test_window_state());
+        let run = WindowManager::new();
+        let a = run.create_window(test_window_state());
+        let b = run.create_window(test_window_state());
 
         // Set a as foreground, drain its activation messages
-        set_foreground_window(a);
+        set_foreground_window_on(&run, a);
         drain_message_queue();
 
         // Set b as foreground
-        set_foreground_window(b);
+        set_foreground_window_on(&run, b);
 
         // Drain and collect messages
-        let mut msgs: Vec<Msg> = Vec::new();
-        THREAD_MESSAGE_QUEUE.with(|queue| {
-            let mut msg = Msg {
-                hwnd: HWND::NULL,
-                message: 0,
-                w_param: 0,
-                l_param: 0,
-                time: 0,
-                pt: Point::default(),
-            };
-            while queue.peek_message(&mut msg, true) {
-                msgs.push(msg);
-                msg = Msg {
-                    hwnd: HWND::NULL,
-                    message: 0,
-                    w_param: 0,
-                    l_param: 0,
-                    time: 0,
-                    pt: Point::default(),
-                };
-            }
-        });
+        let msgs = collect_message_queue();
 
         // Should have posted WA_INACTIVE + WM_KILLFOCUS to previous (a)
         // and WA_ACTIVE + WM_SETFOCUS to new (b) — order is implementation-defined
@@ -457,10 +416,6 @@ mod tests {
             .iter()
             .find(|m| m.hwnd == b && m.message == window_message::WM_SETFOCUS);
         assert!(setfocus.is_some());
-
-        reset_state();
-        window_manager().destroy_window(a);
-        window_manager().destroy_window(b);
     }
 
     // -----------------------------------------------------------------------
@@ -468,133 +423,86 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    #[serial]
     fn get_last_active_popup_null_returns_null() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        assert_eq!(get_last_active_popup(HWND::NULL), HWND::NULL);
+        let run = WindowManager::new();
+        assert_eq!(get_last_active_popup_on(&run, HWND::NULL), HWND::NULL);
     }
 
     #[test]
-    #[serial]
     fn get_last_active_popup_invalid_returns_self() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
+        let run = WindowManager::new();
         let invalid = HWND::from_raw(0xDEAD);
-        assert_eq!(get_last_active_popup(invalid), invalid);
+        assert_eq!(get_last_active_popup_on(&run, invalid), invalid);
     }
 
     #[test]
-    #[serial]
     fn get_last_active_popup_popup_window_returns_self() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
+        let run = WindowManager::new();
         let mut state = test_window_state();
         state.style = window_style::WS_POPUP;
-        let hwnd = window_manager().create_window(state);
-        assert_eq!(get_last_active_popup(hwnd), hwnd);
-        window_manager().destroy_window(hwnd);
+        let hwnd = run.create_window(state);
+        assert_eq!(get_last_active_popup_on(&run, hwnd), hwnd);
     }
 
     #[test]
-    #[serial]
     fn get_last_active_popup_no_popup_returns_self() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        let hwnd = window_manager().create_window(test_window_state());
-        assert_eq!(get_last_active_popup(hwnd), hwnd);
-        window_manager().destroy_window(hwnd);
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state());
+        assert_eq!(get_last_active_popup_on(&run, hwnd), hwnd);
     }
 
     #[test]
-    #[serial]
     fn get_last_active_popup_returns_recorded_popup() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        let owner = window_manager().create_window(test_window_state());
+        let run = WindowManager::new();
+        let owner = run.create_window(test_window_state());
         let mut popup_state = test_window_state();
         popup_state.parent = owner;
-        let popup = window_manager().create_window(popup_state);
-        window_manager().record_popup_activation(popup);
-        assert_eq!(get_last_active_popup(owner), popup);
-        reset_state();
-        window_manager().destroy_window(owner);
-        window_manager().destroy_window(popup);
+        let popup = run.create_window(popup_state);
+        run.record_popup_activation(popup);
+        assert_eq!(get_last_active_popup_on(&run, owner), popup);
     }
 
     #[test]
-    #[serial]
     fn get_last_active_popup_returns_most_recent_popup() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        let owner = window_manager().create_window(test_window_state());
+        let run = WindowManager::new();
+        let owner = run.create_window(test_window_state());
         let mut state_a = test_window_state();
         state_a.parent = owner;
-        let popup_a = window_manager().create_window(state_a);
+        let popup_a = run.create_window(state_a);
         let mut state_b = test_window_state();
         state_b.parent = owner;
-        let popup_b = window_manager().create_window(state_b);
-        window_manager().record_popup_activation(popup_a);
-        window_manager().record_popup_activation(popup_b);
-        assert_eq!(get_last_active_popup(owner), popup_b);
-        reset_state();
-        window_manager().destroy_window(owner);
-        window_manager().destroy_window(popup_a);
-        window_manager().destroy_window(popup_b);
+        let popup_b = run.create_window(state_b);
+        run.record_popup_activation(popup_a);
+        run.record_popup_activation(popup_b);
+        assert_eq!(get_last_active_popup_on(&run, owner), popup_b);
     }
 
     #[test]
-    #[serial]
     fn get_last_active_popup_owner_without_popup_records_not_affected() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        let owner = window_manager().create_window(test_window_state());
+        let run = WindowManager::new();
+        let owner = run.create_window(test_window_state());
         let popup_state = test_window_state();
         // Not setting parent — this popup is not owned by `owner`
-        let _popup = window_manager().create_window(popup_state);
-        assert_eq!(get_last_active_popup(owner), owner);
-        window_manager().destroy_window(owner);
-        window_manager().destroy_window(_popup);
+        let _popup = run.create_window(popup_state);
+        assert_eq!(get_last_active_popup_on(&run, owner), owner);
     }
 
     #[test]
-    #[serial]
     fn set_foreground_window_sets_foreground_and_posts_to_one_window() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        reset_state();
-        let hwnd = window_manager().create_window(test_window_state());
-        assert_eq!(set_foreground_window(hwnd), BOOL::TRUE);
-        assert_eq!(window_manager().get_foreground(), hwnd);
+        let run = WindowManager::new();
+        let hwnd = run.create_window(test_window_state());
+        assert_eq!(set_foreground_window_on(&run, hwnd), BOOL::TRUE);
+        assert_eq!(run.get_foreground(), hwnd);
 
         // Drain and collect messages — should include activation for hwnd
-        let mut has_activate = false;
-        let mut has_setfocus = false;
-        THREAD_MESSAGE_QUEUE.with(|queue| {
-            let mut msg = Msg {
-                hwnd: HWND::NULL,
-                message: 0,
-                w_param: 0,
-                l_param: 0,
-                time: 0,
-                pt: Point::default(),
-            };
-            while queue.peek_message(&mut msg, true) {
-                if msg.hwnd == hwnd && msg.message == window_message::WM_ACTIVATE {
-                    has_activate = true;
-                }
-                if msg.hwnd == hwnd && msg.message == window_message::WM_SETFOCUS {
-                    has_setfocus = true;
-                }
-                msg = Msg {
-                    hwnd: HWND::NULL,
-                    message: 0,
-                    w_param: 0,
-                    l_param: 0,
-                    time: 0,
-                    pt: Point::default(),
-                };
-            }
-        });
+        let msgs = collect_message_queue();
+        let has_activate = msgs
+            .iter()
+            .any(|m| m.hwnd == hwnd && m.message == window_message::WM_ACTIVATE);
+        let has_setfocus = msgs
+            .iter()
+            .any(|m| m.hwnd == hwnd && m.message == window_message::WM_SETFOCUS);
+
         assert!(
             has_activate,
             "expected WM_ACTIVATE for the new foreground window"
@@ -603,8 +511,5 @@ mod tests {
             has_setfocus,
             "expected WM_SETFOCUS for the new foreground window"
         );
-
-        reset_state();
-        window_manager().destroy_window(hwnd);
     }
 }
