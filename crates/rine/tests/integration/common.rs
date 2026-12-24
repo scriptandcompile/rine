@@ -224,11 +224,17 @@ pub fn run_rine_with_env(
 }
 
 pub fn unique_temp_dir(prefix: &str) -> PathBuf {
+    // A clock counter alone is not unique: the suite runs a dozen lanes in
+    // parallel and two nanosecond reads can land on the same value, and
+    // lanes that then share one directory or dev socket race (issue #94).
+    // The process id pins the run, and a per-call counter pins the call.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("{prefix}-{ts}"));
+    let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{ts}-{serial:03}"));
     std::fs::create_dir_all(&dir).expect("failed to create temp dir");
     dir
 }
@@ -318,30 +324,65 @@ pub fn run_captured_with_env(
 pub fn run_captured_path(binary: &Path, extra_args: &[&str], envs: &[(&str, &str)]) -> Capture {
     let socket_dir = unique_temp_dir("api-call-socket");
     let socket = socket_dir.join("dev.sock");
+    let listener = rine_channel::DevReceiver::listen(&socket)
+        .expect("the lane listens on its dev socket first");
     let receiver = std::thread::spawn({
         let socket = socket.clone();
         move || {
-            let receiver = rine_channel::DevReceiver::bind(&socket).expect("dev socket connection");
-            receiver
-                .into_stream()
-                .filter_map(|event| event.ok())
-                .collect::<Vec<_>>()
+            // A bind failure ends the reader with no events, not a panic:
+            // the run's assertions below answer with the run's own output,
+            // which says whether the child even reached its dev channel
+            // (issue #94).
+            match rine_channel::DevReceiver::from_listener(listener, &socket) {
+                Ok(receiver) => receiver
+                    .into_stream()
+                    .filter_map(|event| event.ok())
+                    .collect::<Vec<_>>(),
+                Err(_) => Vec::new(),
+            }
         }
     });
-    while !socket.exists() {
-        std::thread::sleep(Duration::from_millis(10));
-    }
     let mut all_envs: Vec<(&str, &str)> = envs.to_vec();
     let socket_path = socket.to_str().expect("a temp path that is plain UTF-8");
     all_envs.push(("RINE_DEV_SOCKET", socket_path));
     let output = run_rine_with_env(binary, extra_args, &all_envs);
+    // The run is over: its reader ends on the connection's EOF, but a run
+    // that never reached its dev channel leaves the reader parked in its
+    // first `accept`. This connect streams zero frames and closes, waking
+    // the reader to finish and hand back what little the run streamed —
+    // the lane then answers for its run with its own assertions instead of
+    // stalling the suite (issue #94).
+    wake_the_dev_socket_reader(&socket);
     let events = receiver.join().expect("the dev socket reader");
-    Capture {
+    let capture = Capture {
         exit_code: output.status.code(),
         stdout_text: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr_text: String::from_utf8_lossy(&output.stderr).into_owned(),
         events,
+    };
+    // A run the harness had to kill streamed no events at all: say so with
+    // the run's own stderr, naming the wedged guest beside the beat that
+    // killed it (issue #94). A guest wedged inside its budget answers with
+    // its launcher's failure exit instead, so a `None` exit here is always
+    // the outer group kill.
+    if capture.exit_code.is_none() && capture.events.is_empty() {
+        panic!(
+            "the run hit the harness's 60s beat before reaching its dev \
+             channel; stderr:\n{}",
+            capture.stderr_text
+        );
     }
+    capture
+}
+
+/// Wakes a dev-socket reader parked in its first `accept` once the run it
+/// belongs to is over: the connect streams zero frames and closes, so the
+/// reader collects what the run streamed — nothing, if it never connected
+/// — and ends. No lane waits on a dead run forever (issue #94);
+/// `DevReceiver::bind`'s own beat is the safety net beside the readers
+/// that a lane never re-wakes.
+pub fn wake_the_dev_socket_reader(socket: &Path) {
+    let _ = std::os::unix::net::UnixStream::connect(socket);
 }
 
 /// The `ApiCall` events for one DLL export, in the order the run streamed.

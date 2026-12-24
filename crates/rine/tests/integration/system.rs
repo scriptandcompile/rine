@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use super::common::{
     assert_run, fixture, fixture_arch, run_rine, run_rine_with_env, unique_temp_dir,
+    wake_the_dev_socket_reader,
 };
 
 #[test]
@@ -115,11 +116,13 @@ fn region_map_query_answers_over_the_dev_socket() {
     let lane = unique_temp_dir("region-socket-lane");
     let socket = lane.join("dev.sock");
     let socket_path = socket.to_str().expect("a plain socket path").to_owned();
+    let listener = rine_channel::DevReceiver::listen(&socket)
+        .expect("the lane listens on its dev socket first");
     let reader = std::thread::spawn({
         let socket = socket.clone();
         move || {
-            let mut receiver =
-                rine_channel::DevReceiver::bind(&socket).expect("a bound dev socket");
+            let mut receiver = rine_channel::DevReceiver::from_listener(listener, &socket)
+                .expect("a bound dev socket");
             // Frame slots recorded as they arrive: the interleaving pin.
             let mut order: Vec<&'static str> = Vec::new();
             let mut answers: Vec<rine_channel::QueryAnswer> = Vec::new();
@@ -194,6 +197,7 @@ fn region_map_query_answers_over_the_dev_socket() {
         Some(0),
         "the region-query run over the socket keeps its exit code, stderr:\n{stderr}"
     );
+    wake_the_dev_socket_reader(&socket);
     let (order, answers) = reader
         .join()
         .expect("the dev socket reader stayed live to the exit");
@@ -345,11 +349,13 @@ fn handle_table_query_answers_over_the_dev_socket() {
     let lane = unique_temp_dir("handle-socket-lane");
     let socket = lane.join("dev.sock");
     let socket_path = socket.to_str().expect("a plain socket path").to_owned();
+    let listener = rine_channel::DevReceiver::listen(&socket)
+        .expect("the lane listens on its dev socket first");
     let reader = std::thread::spawn({
         let socket = socket.clone();
         move || {
-            let mut receiver =
-                rine_channel::DevReceiver::bind(&socket).expect("a bound dev socket");
+            let mut receiver = rine_channel::DevReceiver::from_listener(listener, &socket)
+                .expect("a bound dev socket");
             let mut asked_while_live = false;
             let mut asked_at_the_close = false;
             let mut answers: Vec<rine_channel::QueryAnswer> = Vec::new();
@@ -411,6 +417,7 @@ fn handle_table_query_answers_over_the_dev_socket() {
         Some(0),
         "the handle-query run over the socket keeps its exit code, stderr:\n{stderr}"
     );
+    wake_the_dev_socket_reader(&socket);
     let answers = reader
         .join()
         .expect("the dev socket reader stayed live to the exit");
@@ -488,11 +495,13 @@ fn threads_and_children_answer_over_the_dev_socket() {
         ),
     )
     .expect("a config that injects the child path");
+    let listener = rine_channel::DevReceiver::listen(&socket)
+        .expect("the lane listens on its dev socket first");
     let reader = std::thread::spawn({
         let socket = socket.clone();
         move || {
-            let mut receiver =
-                rine_channel::DevReceiver::bind(&socket).expect("a bound dev socket");
+            let mut receiver = rine_channel::DevReceiver::from_listener(listener, &socket)
+                .expect("a bound dev socket");
             let mut asked_at_create = false;
             let mut asked_at_child_exit = false;
             let mut asked_at_thread_exit = false;
@@ -643,6 +652,7 @@ fn threads_and_children_answer_over_the_dev_socket() {
             "the state-query run printed {line} on stdout, stdout:\n{stdout}"
         );
     }
+    wake_the_dev_socket_reader(&socket);
     let (answers, events, worker, child_handles) = reader
         .join()
         .expect("the dev socket reader stayed live to the exit");
@@ -787,11 +797,13 @@ fn tls_slots_and_fake_blocks_answer_over_the_dev_socket() {
     let lane = unique_temp_dir("tls-socket-lane");
     let socket = lane.join("dev.sock");
     let socket_path = socket.to_str().expect("a plain socket path").to_owned();
+    let listener = rine_channel::DevReceiver::listen(&socket)
+        .expect("the lane listens on its dev socket first");
     let reader = std::thread::spawn({
         let socket = socket.clone();
         move || {
-            let mut receiver =
-                rine_channel::DevReceiver::bind(&socket).expect("a bound dev socket");
+            let mut receiver = rine_channel::DevReceiver::from_listener(listener, &socket)
+                .expect("a bound dev socket");
             let mut answers: Vec<rine_channel::QueryAnswer> = Vec::new();
             let mut events: Vec<rine_channel::DevEvent> = Vec::new();
             // The run's own TLS traffic, in arrival order: the answers must
@@ -880,6 +892,7 @@ fn tls_slots_and_fake_blocks_answer_over_the_dev_socket() {
             "the tls-query run printed {line} on stdout, stdout:\n{stdout}"
         );
     }
+    wake_the_dev_socket_reader(&socket);
     let (answers, events, allocated, freed) = reader
         .join()
         .expect("the dev socket reader stayed live to the exit");
@@ -1040,11 +1053,13 @@ fn windows_and_gdi_objects_answer_over_the_dev_socket() {
     let lane = unique_temp_dir("window-gdi-socket-lane");
     let socket = lane.join("dev.sock");
     let socket_path = socket.to_str().expect("a plain socket path").to_owned();
+    let listener = rine_channel::DevReceiver::listen(&socket)
+        .expect("the lane listens on its dev socket first");
     let reader = std::thread::spawn({
         let socket = socket.clone();
         move || {
-            let mut receiver =
-                rine_channel::DevReceiver::bind(&socket).expect("a bound dev socket");
+            let mut receiver = rine_channel::DevReceiver::from_listener(listener, &socket)
+                .expect("a bound dev socket");
             let mut asked_while_live = false;
             let mut asked_at_the_destroy = false;
             let mut answers: Vec<rine_channel::QueryAnswer> = Vec::new();
@@ -1137,6 +1152,7 @@ fn windows_and_gdi_objects_answer_over_the_dev_socket() {
             "the window/GDI-query run printed {line} on stdout, stdout:\n{stdout}"
         );
     }
+    wake_the_dev_socket_reader(&socket);
     let (answers, run_windows) = reader
         .join()
         .expect("the dev socket reader stayed live to the exit");

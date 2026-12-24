@@ -6,6 +6,13 @@ use std::time::Duration;
 use crate::frame;
 use crate::{DevEvent, QueryAnswer, QueryFrame, StateQuery};
 
+/// How long a dev socket's first connection may take: the lane harness
+/// wakes its own reader once the run it belongs to is over, and that wake
+/// lands after the harness's 60s beat plus its 5s pipe drains, so this
+/// beat must outlast them: it only answers for readers whose runs never
+/// end, like a session relay beside a helper that died.
+const FIRST_CONNECT_BEAT: Duration = Duration::from_secs(90);
+
 /// One frame on the dev connection: an event row, or a query's answer
 /// beside them (issue #73, roadmap R8b). Answer frames are additive: every
 /// event frame keeps its shape.
@@ -24,18 +31,75 @@ pub struct DevReceiver {
 
 impl DevReceiver {
     /// Bind a listening socket and wait for the rine process to connect.
+    ///
+    /// The wait answers within [`FIRST_CONNECT_BEAT`]: every caller binds
+    /// beside the run whose sender retries its connect (the lane harness,
+    /// the session relay, the dashboard), so a connection that never
+    /// arrives means the run ended or died before reaching the dev
+    /// channel. Waiting through that forever once stalled a whole test
+    /// suite: a lane parked in `accept` behind a run that never connected
+    /// could never fail its own assertion (issue #94).
     pub fn bind(socket_path: &Path) -> io::Result<Self> {
+        let listener = Self::listen(socket_path)?;
+        Self::from_listener(listener, socket_path)
+    }
+
+    /// Bind a listening dev socket without accepting yet: a caller that
+    /// starts the run it pairs with the socket answers its connect the
+    /// moment the run reaches its dev channel, even when a busy host
+    /// delays the thread that would take `bind`'s first `accept`. The
+    /// lane harnesses take this seam beside their spawned reader (issue #94).
+    pub fn listen(socket_path: &Path) -> io::Result<UnixListener> {
         // Remove stale socket if it exists.
         let _ = std::fs::remove_file(socket_path);
+        UnixListener::bind(socket_path)
+    }
 
-        let listener = UnixListener::bind(socket_path)?;
-        let (stream, _addr) = listener.accept()?;
+    /// Take the first connection on a socket already listening.
+    pub fn from_listener(listener: UnixListener, socket_path: &Path) -> io::Result<Self> {
+        let stream = Self::accept_first_connect(&listener)?;
 
         Ok(Self {
             stream,
             _listener: listener,
             _socket_path: socket_path.to_path_buf(),
         })
+    }
+
+    /// Wait for the run's first connection: `accept` in a short poll, so
+    /// the beat expiring answers as an error naming the dead connection
+    /// instead of parking the caller in `accept` forever.
+    fn accept_first_connect(listener: &UnixListener) -> io::Result<UnixStream> {
+        // Polling `accept` needs nonblocking mode; an accepted stream can
+        // inherit the flag, which would turn its frame reads into
+        // `WouldBlock` errors, so restore blocking mode before handing it
+        // over.
+        listener.set_nonblocking(true)?;
+        let accepted = Self::wait_for_first_connect(listener);
+        listener.set_nonblocking(false)?;
+        let (stream, _addr) = accepted?;
+        Ok(stream)
+    }
+
+    fn wait_for_first_connect(
+        listener: &UnixListener,
+    ) -> io::Result<(UnixStream, std::os::unix::net::SocketAddr)> {
+        let start = std::time::Instant::now();
+        loop {
+            match listener.accept() {
+                Ok((stream, addr)) => return Ok((stream, addr)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if start.elapsed() >= FIRST_CONNECT_BEAT {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "the run never connected to the dev socket",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Read a single event (length-prefixed JSON).

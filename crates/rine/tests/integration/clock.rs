@@ -11,7 +11,10 @@ use std::time::Duration;
 
 use rine_channel::DevEvent;
 
-use crate::common::{fixture, fixture_arch, run_rine_with_env, unique_temp_dir, x86_helper};
+use crate::common::{
+    fixture, fixture_arch, run_rine_with_env, unique_temp_dir, wake_the_dev_socket_reader,
+    x86_helper,
+};
 
 /// 2000-01-01T00:00:00Z in Unix epoch seconds: the `[determinism]` clock
 /// epoch the lane spells, spelled the way the section names it.
@@ -162,10 +165,13 @@ struct Capture {
 fn run_captured() -> Capture {
     let socket_dir = unique_temp_dir("clock-api-socket");
     let socket = socket_dir.join("dev.sock");
+    let listener = rine_channel::DevReceiver::listen(&socket)
+        .expect("the lane listens on its dev socket first");
     let receiver = std::thread::spawn({
         let socket = socket.clone();
         move || {
-            let receiver = rine_channel::DevReceiver::bind(&socket).expect("dev socket connection");
+            let receiver = rine_channel::DevReceiver::from_listener(listener, &socket)
+                .expect("dev socket connection");
             receiver
                 .into_stream()
                 .filter_map(|event| event.ok())
@@ -205,6 +211,7 @@ fn run_captured() -> Capture {
             ),
         ],
     );
+    wake_the_dev_socket_reader(&socket);
     let events = receiver.join().expect("the dev socket reader");
     Capture {
         exit_code: output.status.code(),

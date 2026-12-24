@@ -1017,38 +1017,40 @@ impl GuestSession {
                         .unwrap_or_default(),
                 ));
                 // `DevReceiver::bind` blocks in its accept, so the receiver
-                // lives on its thread beside the child: it forwards every row
-                // the helper streams until the connection closes, then ends.
-                // The channel answers the dispatch side, which would join a
-                // relay parked in its accept beside a socket the helper never
-                // connects to.
+                // lives on its thread beside the child: it forwards every
+                // row the helper streams until the connection closes, then
+                // ends. The channel answers the dispatch side, which would
+                // join a relay parked in its accept beside a socket the
+                // helper never connects to. The listener binds here, before
+                // the thread and before the helper is handed the socket: a
+                // busy host that delayed the listener past the helper's
+                // connect budget left the helper streaming no events and
+                // the relay parked forever (issue #94).
+                let listener = rine_channel::DevReceiver::listen(&socket_path).ok();
                 let (done_tx, done_rx) = std::sync::mpsc::channel();
                 let relay_path = socket_path.clone();
                 let relay = std::thread::spawn(move || {
                     // A bind failure keeps the run, as always telemetry never
                     // sinks a run: the helper's sender retries its connect
                     // beside the socket, gives up, and the run streams no
-                    // events beyond the launcher's in-process ones.
-                    if let Ok(mut receiver) = rine_channel::DevReceiver::bind(&relay_path) {
-                        while let Ok(event) = receiver.recv() {
-                            // Rows the helper streams fold into the
-                            // session's state provider beside the sinks:
-                            // the driver's region-map queries keep their
-                            // live rows through the relay (issue #72).
-                            crate::state::fold_relayed_event(&event);
-                            bridge.send(&event);
+                    // events beyond the launcher's in-process ones. The
+                    // accept beat ends that give-up in a minute, not forever.
+                    if let Some(listener) = listener {
+                        if let Ok(mut receiver) =
+                            rine_channel::DevReceiver::from_listener(listener, &relay_path)
+                        {
+                            while let Ok(event) = receiver.recv() {
+                                // Rows the helper streams fold into the
+                                // session's state provider beside the sinks:
+                                // the driver's region-map queries keep their
+                                // live rows through the relay (issue #72).
+                                crate::state::fold_relayed_event(&event);
+                                bridge.send(&event);
+                            }
                         }
                     }
                     let _ = done_tx.send(());
                 });
-                // The helper's sender retries beside its connect, but the
-                // listener should answer before the child starts.
-                for _ in 0..250 {
-                    if socket_path.exists() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
                 Some((socket_path, relay, done_rx))
             }
             _ => None,

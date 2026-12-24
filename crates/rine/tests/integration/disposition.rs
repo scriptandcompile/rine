@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use rine_channel::DevEvent;
 
-use super::common::{fixture, run_rine, run_rine_with_env, unique_temp_dir};
+use super::common::{
+    fixture, run_rine, run_rine_with_env, unique_temp_dir, wake_the_dev_socket_reader,
+};
 
 /// The code a run leaves with when a fallback stub ends it: `128 +
 /// SIGABRT`, whether the abort itself raises the signal (`terminate`) or
@@ -61,10 +63,13 @@ pub(crate) struct Capture {
 pub(crate) fn run_captured(fixture_name: &str, args: &[&str], envs: &[(&str, &str)]) -> Capture {
     let socket_dir = unique_temp_dir("stub-disposition-socket");
     let socket = socket_dir.join("dev.sock");
+    let listener = rine_channel::DevReceiver::listen(&socket)
+        .expect("the lane listens on its dev socket first");
     let receiver = std::thread::spawn({
         let socket = socket.clone();
         move || {
-            let receiver = rine_channel::DevReceiver::bind(&socket).expect("dev socket connection");
+            let receiver = rine_channel::DevReceiver::from_listener(listener, &socket)
+                .expect("dev socket connection");
             receiver
                 .into_stream()
                 .filter_map(|event| event.ok())
@@ -81,6 +86,7 @@ pub(crate) fn run_captured(fixture_name: &str, args: &[&str], envs: &[(&str, &st
     // the CRT's exit, so the fixture flushes before calling through the
     // fallback slot; this harness reads what survives.
     let output = run_rine_with_env(&fixture(fixture_name), args, &all_envs);
+    wake_the_dev_socket_reader(&socket);
     let events = receiver.join().expect("the dev socket reader");
     Capture {
         exit_code: output.status.code(),

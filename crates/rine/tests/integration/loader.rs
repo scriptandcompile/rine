@@ -1,4 +1,6 @@
-use super::common::{assert_run, fixture, run_rine, run_rine_with_env, unique_temp_dir};
+use super::common::{
+    assert_run, fixture, run_rine, run_rine_with_env, unique_temp_dir, wake_the_dev_socket_reader,
+};
 
 #[test]
 fn delay_imports() {
@@ -67,10 +69,13 @@ fn delay_dlls_answer_their_pass_in_the_dev_event() {
     // `delay_load` set, and the ordinary kernel32.dll summary without it.
     let socket_dir = unique_temp_dir("delay-dev-event");
     let socket = socket_dir.join("dev.sock");
+    let listener = rine_channel::DevReceiver::listen(&socket)
+        .expect("the lane listens on its dev socket first");
     let receiver = std::thread::spawn({
         let socket = socket.clone();
         move || {
-            let receiver = rine_channel::DevReceiver::bind(&socket).expect("dev socket connection");
+            let receiver = rine_channel::DevReceiver::from_listener(listener, &socket)
+                .expect("dev socket connection");
             receiver
                 .into_stream()
                 .filter_map(|event| event.ok())
@@ -90,6 +95,7 @@ fn delay_dlls_answer_their_pass_in_the_dev_event() {
         Some(0),
         "the guest still runs beside the dashboard capture"
     );
+    wake_the_dev_socket_reader(&socket);
     let events = receiver.join().expect("the dev socket reader");
     let summaries = events
         .iter()
@@ -155,10 +161,13 @@ fn guest_exits_answer_in_the_dev_exit_events() {
     // placeholder for a connection that died mid-run.
     let socket_dir = unique_temp_dir("exit-dev-events");
     let socket = socket_dir.join("dev.sock");
+    let listener = rine_channel::DevReceiver::listen(&socket)
+        .expect("the lane listens on its dev socket first");
     let receiver = std::thread::spawn({
         let socket = socket.clone();
         move || {
-            let receiver = rine_channel::DevReceiver::bind(&socket).expect("dev socket connection");
+            let receiver = rine_channel::DevReceiver::from_listener(listener, &socket)
+                .expect("dev socket connection");
             receiver
                 .into_stream()
                 .filter_map(|event| event.ok())
@@ -178,6 +187,7 @@ fn guest_exits_answer_in_the_dev_exit_events() {
         Some(3),
         "the guest still exits with its own code"
     );
+    wake_the_dev_socket_reader(&socket);
     let events = receiver.join().expect("the dev socket reader");
 
     let main_thread = events

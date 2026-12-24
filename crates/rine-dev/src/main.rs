@@ -108,6 +108,10 @@ fn main() {
         .setup(move |app| {
             let socket = PathBuf::from(&socket_path);
             let handle = app.handle().clone();
+            // The socket listens before any run is handed its path: a busy
+            // host that delayed the listener past a child's connect budget
+            // streamed no events and parked the receiver forever (issue #94).
+            let listener = DevReceiver::listen(&socket).ok();
 
             let load_executable_item =
                 MenuItemBuilder::with_id("load-executable", "Load Executable...")
@@ -234,13 +238,18 @@ fn main() {
             // socket, beside the region-map answers the dashboard queries
             // the run for (issue #76, roadmap R8e).
             std::thread::spawn(move || {
-                let mut receiver = match DevReceiver::bind(&socket) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        eprintln!("rine-dev: failed to bind socket: {e}");
-                        return;
-                    }
-                };
+                let mut receiver =
+                    match listener.map(|listener| DevReceiver::from_listener(listener, &socket)) {
+                        Some(Ok(r)) => r,
+                        Some(Err(e)) => {
+                            eprintln!("rine-dev: failed to bind socket: {e}");
+                            return;
+                        }
+                        None => {
+                            eprintln!("rine-dev: failed to bind socket: listen failed");
+                            return;
+                        }
+                    };
 
                 let mut memory_lane = MemoryQueryLane::default();
                 loop {
