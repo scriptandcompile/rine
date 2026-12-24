@@ -15,7 +15,7 @@ fn top_level_host_hwnd(hwnd: HWND) -> Option<HWND> {
     let mut current = hwnd;
 
     loop {
-        let state = WINDOW_MANAGER.get_window(current)?;
+        let state = window_manager().get_window(current)?;
         if (state.style & window_style::WS_CHILD) == 0 || state.parent.is_null() {
             return Some(current);
         }
@@ -46,7 +46,7 @@ pub fn create_window(
     let escaped_class_name = json_escape(&class_name);
     let escaped_title = json_escape(&title);
 
-    let class = match WINDOW_CLASS_REGISTRY.get(&class_name) {
+    let class = match window_class_registry().get(&class_name) {
         Some(c) => c,
         None => return HWND::NULL,
     };
@@ -73,9 +73,9 @@ pub fn create_window(
         system_menu: None,
     };
 
-    let hwnd = WINDOW_MANAGER.create_window(state);
+    let hwnd = window_manager().create_window(state);
 
-    if let Some(state) = WINDOW_MANAGER.get_window(hwnd)
+    if let Some(state) = window_manager().get_window(hwnd)
         && (state.style & window_style::WS_CHILD) == 0
     {
         create_native_window(hwnd, &state);
@@ -101,7 +101,7 @@ pub fn create_window(
 /// This mirrors Win32 behavior where the `hMenu` argument to `CreateWindowEx`
 /// is interpreted as a child identifier when `WS_CHILD` is set.
 pub fn set_window_control_id(hwnd: HWND, control_id: i32) -> BOOL {
-    if WINDOW_MANAGER.set_control_id(hwnd, control_id) {
+    if window_manager().set_control_id(hwnd, control_id) {
         BOOL::TRUE
     } else {
         BOOL::FALSE
@@ -125,7 +125,7 @@ pub unsafe fn destroy_window(
     hwnd: HWND,
     call_wnd_proc: impl Fn(usize, HWND, u32, usize, isize) -> isize,
 ) -> BOOL {
-    let Some(state) = WINDOW_MANAGER.get_window(hwnd) else {
+    let Some(state) = window_manager().get_window(hwnd) else {
         return BOOL::FALSE;
     };
 
@@ -139,7 +139,7 @@ pub unsafe fn destroy_window(
 
     destroy_native_window(hwnd);
 
-    if WINDOW_MANAGER.destroy_window(hwnd) {
+    if window_manager().destroy_window(hwnd) {
         // The window's device contexts and surface belong to the window: they
         // go with it, so a recycled HWND never inherits their records.
         rine_common_gdi32::release_window_device_contexts(hwnd.as_raw());
@@ -163,12 +163,12 @@ pub fn show_window(hwnd: HWND, cmd_show: i32) -> BOOL {
         );
     }
 
-    let was_visible = WINDOW_MANAGER
+    let was_visible = window_manager()
         .get_window(hwnd)
         .map(|state| state.visible)
         .unwrap_or(false);
 
-    WINDOW_MANAGER.update_window(hwnd, |state| match cmd_show {
+    window_manager().update_window(hwnd, |state| match cmd_show {
         show_window::SW_HIDE => state.visible = false,
         show_window::SW_SHOWNORMAL | show_window::SW_SHOW | show_window::SW_SHOWDEFAULT => {
             state.visible = true;
@@ -191,7 +191,7 @@ pub fn show_window(hwnd: HWND, cmd_show: i32) -> BOOL {
         _ => {}
     });
 
-    if let Some(state) = WINDOW_MANAGER.get_window(hwnd) {
+    if let Some(state) = window_manager().get_window(hwnd) {
         if (state.style & window_style::WS_CHILD) == 0 {
             set_native_visibility(hwnd, state.visible);
         }
@@ -216,7 +216,7 @@ pub fn show_window(hwnd: HWND, cmd_show: i32) -> BOOL {
 ///
 /// Returns `BOOL::TRUE` if the window has the `WS_MINIMIZE` style, `BOOL::FALSE` otherwise.
 pub fn is_iconic(hwnd: HWND) -> BOOL {
-    match WINDOW_MANAGER.get_window(hwnd) {
+    match window_manager().get_window(hwnd) {
         Some(state) if state.style & window_style::WS_MINIMIZE != 0 => BOOL::TRUE,
         _ => BOOL::FALSE,
     }
@@ -272,7 +272,7 @@ pub fn update_window(hwnd: HWND) -> BOOL {
 /// implementation always invalidates the entire window and posts `WM_PAINT`.
 /// Returns `BOOL::TRUE` on success, `BOOL::FALSE` if the HWND is not found.
 pub fn invalidate_rect(hwnd: HWND, _rect: Option<&Rect>, erase: BOOL) -> BOOL {
-    if WINDOW_MANAGER.get_window(hwnd).is_none() {
+    if window_manager().get_window(hwnd).is_none() {
         return BOOL::FALSE;
     }
 
@@ -308,12 +308,12 @@ pub fn invalidate_rect(hwnd: HWND, _rect: Option<&Rect>, erase: BOOL) -> BOOL {
 /// Returns `BOOL::TRUE` if the window was previously enabled, `BOOL::FALSE` otherwise.
 /// Posts a `WM_ENABLE` message to the window.
 pub fn enable_window(hwnd: HWND, enable: BOOL) -> BOOL {
-    let was_enabled = WINDOW_MANAGER
+    let was_enabled = window_manager()
         .get_window(hwnd)
         .map(|state| state.enabled)
         .unwrap_or(false);
 
-    WINDOW_MANAGER.update_window(hwnd, |state| {
+    window_manager().update_window(hwnd, |state| {
         state.enabled = enable.is_true();
     });
 
@@ -351,7 +351,7 @@ pub fn enable_window(hwnd: HWND, enable: BOOL) -> BOOL {
 /// - `WM_NCCALCSIZE` handling — applications that customise their non-client
 ///   area will see stale values.
 pub fn get_client_rect(hwnd: HWND, rect: &mut Rect) -> BOOL {
-    match WINDOW_MANAGER.get_window(hwnd) {
+    match window_manager().get_window(hwnd) {
         Some(state) => {
             *rect = state.client_rect;
             BOOL::TRUE
@@ -388,7 +388,7 @@ pub fn get_client_rect(hwnd: HWND, rect: &mut Rect) -> BOOL {
 ///   this conversion is not yet implemented.
 /// - `GetLastError` is not set on failure.
 pub fn screen_to_client(hwnd: HWND, point: &mut Point) -> BOOL {
-    match WINDOW_MANAGER.get_window(hwnd) {
+    match window_manager().get_window(hwnd) {
         Some(state) => {
             point.x -= state.rect.left;
             point.y -= state.rect.top;
@@ -405,7 +405,7 @@ pub fn screen_to_client(hwnd: HWND, point: &mut Point) -> BOOL {
 ///
 /// Returns `BOOL::TRUE` on success, `BOOL::FALSE` if the HWND is not found.
 pub fn move_window(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, repaint: BOOL) -> BOOL {
-    let found = WINDOW_MANAGER.update_window(hwnd, |state| {
+    let found = window_manager().update_window(hwnd, |state| {
         state.rect = Rect {
             left: x,
             top: y,
@@ -424,7 +424,7 @@ pub fn move_window(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, repaint:
         return BOOL::FALSE;
     }
 
-    if let Some(state) = WINDOW_MANAGER.get_window(hwnd)
+    if let Some(state) = window_manager().get_window(hwnd)
         && (state.style & window_style::WS_CHILD) == 0
     {
         set_native_window_rect(hwnd, x, y, width, height);
@@ -490,7 +490,7 @@ pub fn move_window(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, repaint:
 ///   parent's client area are still candidates.
 /// - `GetLastError` is not set on failure.
 pub fn child_window_from_point(parent: HWND, pt: Point) -> HWND {
-    WINDOW_MANAGER.child_window_from_point(parent, pt)
+    window_manager().child_window_from_point(parent, pt)
 }
 
 #[cfg(test)]
@@ -522,9 +522,9 @@ mod tests {
     #[test]
     fn is_iconic_returns_false_for_normal_window() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         assert_eq!(is_iconic(hwnd), BOOL::FALSE);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -534,9 +534,9 @@ mod tests {
             style: window_style::WS_MINIMIZE,
             ..test_window_state()
         };
-        let hwnd = WINDOW_MANAGER.create_window(state);
+        let hwnd = window_manager().create_window(state);
         assert_eq!(is_iconic(hwnd), BOOL::TRUE);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -546,9 +546,9 @@ mod tests {
             style: window_style::WS_MAXIMIZE,
             ..test_window_state()
         };
-        let hwnd = WINDOW_MANAGER.create_window(state);
+        let hwnd = window_manager().create_window(state);
         assert_eq!(is_iconic(hwnd), BOOL::FALSE);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -559,21 +559,21 @@ mod tests {
     #[test]
     fn is_iconic_returns_true_after_show_window_minimized() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         show_window(hwnd, show_window::SW_SHOWMINIMIZED);
         assert_eq!(is_iconic(hwnd), BOOL::TRUE);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn is_iconic_returns_false_after_restore_from_minimized() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         show_window(hwnd, show_window::SW_SHOWMINIMIZED);
         assert_eq!(is_iconic(hwnd), BOOL::TRUE);
         show_window(hwnd, show_window::SW_RESTORE);
         assert_eq!(is_iconic(hwnd), BOOL::FALSE);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -594,14 +594,14 @@ mod tests {
             },
             ..test_window_state()
         };
-        let hwnd = WINDOW_MANAGER.create_window(state);
+        let hwnd = window_manager().create_window(state);
         let mut rect = Rect::default();
         assert_eq!(get_client_rect(hwnd, &mut rect), BOOL::TRUE);
         assert_eq!(rect.left, 0);
         assert_eq!(rect.top, 0);
         assert_eq!(rect.right, 100);
         assert_eq!(rect.bottom, 50);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -613,7 +613,7 @@ mod tests {
     #[test]
     fn get_client_rect_reflects_move_window() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         move_window(hwnd, 5, 10, 200, 150, BOOL::FALSE);
         let mut rect = Rect::default();
         assert_eq!(get_client_rect(hwnd, &mut rect), BOOL::TRUE);
@@ -621,7 +621,7 @@ mod tests {
         assert_eq!(rect.top, 0);
         assert_eq!(rect.right, 200);
         assert_eq!(rect.bottom, 150);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -655,12 +655,12 @@ mod tests {
             },
             ..test_window_state()
         };
-        let hwnd = WINDOW_MANAGER.create_window(state);
+        let hwnd = window_manager().create_window(state);
         let mut pt = Point { x: 150, y: 250 };
         assert_eq!(screen_to_client(hwnd, &mut pt), BOOL::TRUE);
         assert_eq!(pt.x, 50);
         assert_eq!(pt.y, 50);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -675,12 +675,12 @@ mod tests {
             },
             ..test_window_state()
         };
-        let hwnd = WINDOW_MANAGER.create_window(state);
+        let hwnd = window_manager().create_window(state);
         let mut pt = Point { x: 50, y: 50 };
         assert_eq!(screen_to_client(hwnd, &mut pt), BOOL::TRUE);
         assert_eq!(pt.x, -50);
         assert_eq!(pt.y, -150);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -701,13 +701,13 @@ mod tests {
     #[test]
     fn screen_to_client_reflects_move_window() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         move_window(hwnd, 50, 60, 200, 150, BOOL::FALSE);
         let mut pt = Point { x: 100, y: 110 };
         assert_eq!(screen_to_client(hwnd, &mut pt), BOOL::TRUE);
         assert_eq!(pt.x, 50);
         assert_eq!(pt.y, 50);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     // -----------------------------------------------------------------------
@@ -726,17 +726,17 @@ mod tests {
     #[test]
     fn child_window_from_point_no_children_returns_parent() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let parent = WINDOW_MANAGER.create_window(test_window_state());
+        let parent = window_manager().create_window(test_window_state());
         let result = child_window_from_point(parent, Point { x: 0, y: 0 });
         assert_eq!(result, parent);
-        WINDOW_MANAGER.destroy_window(parent);
+        window_manager().destroy_window(parent);
     }
 
     #[test]
     fn child_window_from_point_finds_child_containing_point() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let parent = WINDOW_MANAGER.create_window(test_window_state());
-        let child = WINDOW_MANAGER.create_window(WindowState {
+        let parent = window_manager().create_window(test_window_state());
+        let child = window_manager().create_window(WindowState {
             rect: Rect {
                 left: 10,
                 top: 10,
@@ -751,15 +751,15 @@ mod tests {
         // Point (50, 50) is inside the child rect (10,10)-(110,110)
         let result = child_window_from_point(parent, Point { x: 50, y: 50 });
         assert_eq!(result, child);
-        WINDOW_MANAGER.destroy_window(child);
-        WINDOW_MANAGER.destroy_window(parent);
+        window_manager().destroy_window(child);
+        window_manager().destroy_window(parent);
     }
 
     #[test]
     fn child_window_from_point_skips_invisible_child() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let parent = WINDOW_MANAGER.create_window(test_window_state());
-        let _invisible = WINDOW_MANAGER.create_window(WindowState {
+        let parent = window_manager().create_window(test_window_state());
+        let _invisible = window_manager().create_window(WindowState {
             rect: Rect {
                 left: 0,
                 top: 0,
@@ -774,15 +774,15 @@ mod tests {
         // Point is inside the invisible child, but it should be skipped
         let result = child_window_from_point(parent, Point { x: 50, y: 50 });
         assert_eq!(result, parent);
-        WINDOW_MANAGER.destroy_window(_invisible);
-        WINDOW_MANAGER.destroy_window(parent);
+        window_manager().destroy_window(_invisible);
+        window_manager().destroy_window(parent);
     }
 
     #[test]
     fn child_window_from_point_skips_disabled_child() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let parent = WINDOW_MANAGER.create_window(test_window_state());
-        let _disabled = WINDOW_MANAGER.create_window(WindowState {
+        let parent = window_manager().create_window(test_window_state());
+        let _disabled = window_manager().create_window(WindowState {
             rect: Rect {
                 left: 0,
                 top: 0,
@@ -796,15 +796,15 @@ mod tests {
         });
         let result = child_window_from_point(parent, Point { x: 50, y: 50 });
         assert_eq!(result, parent);
-        WINDOW_MANAGER.destroy_window(_disabled);
-        WINDOW_MANAGER.destroy_window(parent);
+        window_manager().destroy_window(_disabled);
+        window_manager().destroy_window(parent);
     }
 
     #[test]
     fn child_window_from_point_returns_topmost_when_overlapping() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let parent = WINDOW_MANAGER.create_window(test_window_state());
-        let bottom = WINDOW_MANAGER.create_window(WindowState {
+        let parent = window_manager().create_window(test_window_state());
+        let bottom = window_manager().create_window(WindowState {
             rect: Rect {
                 left: 0,
                 top: 0,
@@ -816,7 +816,7 @@ mod tests {
             enabled: true,
             ..test_window_state()
         });
-        let top = WINDOW_MANAGER.create_window(WindowState {
+        let top = window_manager().create_window(WindowState {
             rect: Rect {
                 left: 0,
                 top: 0,
@@ -831,16 +831,16 @@ mod tests {
         // Both contain (50, 50); topmost (highest HWND) should win
         let result = child_window_from_point(parent, Point { x: 50, y: 50 });
         assert_eq!(result, top);
-        WINDOW_MANAGER.destroy_window(bottom);
-        WINDOW_MANAGER.destroy_window(top);
-        WINDOW_MANAGER.destroy_window(parent);
+        window_manager().destroy_window(bottom);
+        window_manager().destroy_window(top);
+        window_manager().destroy_window(parent);
     }
 
     #[test]
     fn child_window_from_point_point_outside_child_but_inside_parent() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let parent = WINDOW_MANAGER.create_window(test_window_state());
-        let child = WINDOW_MANAGER.create_window(WindowState {
+        let parent = window_manager().create_window(test_window_state());
+        let child = window_manager().create_window(WindowState {
             rect: Rect {
                 left: 100,
                 top: 100,
@@ -855,15 +855,15 @@ mod tests {
         // Point (50, 50) is inside parent but outside child
         let result = child_window_from_point(parent, Point { x: 50, y: 50 });
         assert_eq!(result, parent);
-        WINDOW_MANAGER.destroy_window(child);
-        WINDOW_MANAGER.destroy_window(parent);
+        window_manager().destroy_window(child);
+        window_manager().destroy_window(parent);
     }
 
     #[test]
     fn child_window_from_point_skips_non_immediate_children() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let parent = WINDOW_MANAGER.create_window(test_window_state());
-        let child = WINDOW_MANAGER.create_window(WindowState {
+        let parent = window_manager().create_window(test_window_state());
+        let child = window_manager().create_window(WindowState {
             rect: Rect {
                 left: 0,
                 top: 0,
@@ -876,7 +876,7 @@ mod tests {
             ..test_window_state()
         });
         // Grandchild of parent, child of `child`
-        let _grandchild = WINDOW_MANAGER.create_window(WindowState {
+        let _grandchild = window_manager().create_window(WindowState {
             rect: Rect {
                 left: 10,
                 top: 10,
@@ -891,8 +891,8 @@ mod tests {
         // (25, 25) is inside grandchild, but grandchild is not a direct child of parent
         let result = child_window_from_point(parent, Point { x: 25, y: 25 });
         assert_eq!(result, child);
-        WINDOW_MANAGER.destroy_window(_grandchild);
-        WINDOW_MANAGER.destroy_window(child);
-        WINDOW_MANAGER.destroy_window(parent);
+        window_manager().destroy_window(_grandchild);
+        window_manager().destroy_window(child);
+        window_manager().destroy_window(parent);
     }
 }

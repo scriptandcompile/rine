@@ -335,7 +335,7 @@ impl ApplicationHandler for WinitPumpApp<'_> {
 
                 let width = i32::try_from(size.width).unwrap_or(i32::MAX);
                 let height = i32::try_from(size.height).unwrap_or(i32::MAX);
-                let _ = WINDOW_MANAGER.update_window(hwnd, |state| {
+                let _ = window_manager().update_window(hwnd, |state| {
                     state.rect.right = state.rect.left.saturating_add(width);
                     state.rect.bottom = state.rect.top.saturating_add(height);
                     state.client_rect.right = width;
@@ -359,7 +359,7 @@ impl ApplicationHandler for WinitPumpApp<'_> {
                 }
                 self.state.last_reported_pos.insert(hwnd, coords);
 
-                let _ = WINDOW_MANAGER.update_window(hwnd, |state| {
+                let _ = window_manager().update_window(hwnd, |state| {
                     let width = state.rect.right.saturating_sub(state.rect.left);
                     let height = state.rect.bottom.saturating_sub(state.rect.top);
                     state.rect.left = pos.x;
@@ -546,7 +546,7 @@ impl ApplicationHandler for WinitPumpApp<'_> {
 const BN_CLICKED: u16 = 0;
 
 fn logical_child_at_point(parent: HWND, pt: Point) -> Option<HWND> {
-    let hit = WINDOW_MANAGER.child_window_from_point(parent, pt);
+    let hit = window_manager().child_window_from_point(parent, pt);
     if hit.is_null() || hit == parent {
         None
     } else {
@@ -555,7 +555,7 @@ fn logical_child_at_point(parent: HWND, pt: Point) -> Option<HWND> {
 }
 
 fn child_relative_point(child: HWND, point_in_parent: Point) -> Option<Point> {
-    let state = WINDOW_MANAGER.get_window(child)?;
+    let state = window_manager().get_window(child)?;
     Some(Point {
         x: point_in_parent.x.saturating_sub(state.rect.left),
         y: point_in_parent.y.saturating_sub(state.rect.top),
@@ -576,14 +576,14 @@ fn queue_mouse_message_for_child(out: &mut Vec<Msg>, child: HWND, msg: u32, curs
 }
 
 fn is_button_control(hwnd: HWND) -> bool {
-    WINDOW_MANAGER
+    window_manager()
         .get_window(hwnd)
         .map(|state| state.class_name.eq_ignore_ascii_case("BUTTON"))
         .unwrap_or(false)
 }
 
 fn queue_button_clicked_command(out: &mut Vec<Msg>, child: HWND, cursor_pt: Point) {
-    let Some(state) = WINDOW_MANAGER.get_window(child) else {
+    let Some(state) = window_manager().get_window(child) else {
         return;
     };
 
@@ -592,7 +592,7 @@ fn queue_button_clicked_command(out: &mut Vec<Msg>, child: HWND, cursor_pt: Poin
         return;
     }
 
-    let control_id = WINDOW_MANAGER.get_control_id(child).unwrap_or(0);
+    let control_id = window_manager().get_control_id(child).unwrap_or(0);
     out.push(Msg {
         hwnd: parent,
         message: window_message::WM_COMMAND,
@@ -692,7 +692,7 @@ fn key_code_to_virtual_key(code: KeyCode) -> Option<u16> {
 }
 
 fn class_background_for_name(class_name: &str) -> Option<ClassBackground> {
-    let class = WINDOW_CLASS_REGISTRY.get(class_name)?;
+    let class = window_class_registry().get(class_name)?;
     let sys_color_index = class.background.checked_sub(1)?;
 
     match sys_color_index {

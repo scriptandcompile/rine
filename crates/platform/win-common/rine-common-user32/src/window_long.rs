@@ -1,6 +1,6 @@
 //! Window long operations — shared logic for SetWindowLongA/SetWindowLongPtrA.
 
-use rine_types::windows::{HWND, WINDOW_MANAGER, window_long_index};
+use rine_types::windows::{HWND, window_manager, window_long_index};
 
 /// SetWindowLongA — change an attribute of the specified window.
 ///
@@ -33,7 +33,7 @@ use rine_types::windows::{HWND, WINDOW_MANAGER, window_long_index};
 ///   `GWL_STYLE` or `GWL_EXSTYLE` is changed.
 /// - No subclassing bookkeeping is performed for `GWLP_WNDPROC`.
 pub fn set_window_long_a(hwnd: HWND, n_index: i32, dw_new_long: i32) -> i32 {
-    let state = WINDOW_MANAGER.get_window(hwnd);
+    let state = window_manager().get_window(hwnd);
     let Some(state) = state else {
         return 0;
     };
@@ -41,37 +41,37 @@ pub fn set_window_long_a(hwnd: HWND, n_index: i32, dw_new_long: i32) -> i32 {
     match n_index {
         window_long_index::GWL_STYLE => {
             let old = state.style as i32;
-            WINDOW_MANAGER.update_window(hwnd, |s| s.style = dw_new_long as u32);
+            window_manager().update_window(hwnd, |s| s.style = dw_new_long as u32);
 
             old
         }
         window_long_index::GWL_EXSTYLE => {
             let old = state.ex_style as i32;
-            WINDOW_MANAGER.update_window(hwnd, |s| s.ex_style = dw_new_long as u32);
+            window_manager().update_window(hwnd, |s| s.ex_style = dw_new_long as u32);
 
             old
         }
         window_long_index::GWLP_WNDPROC => {
             let old = state.wnd_proc as i32;
-            WINDOW_MANAGER.update_window(hwnd, |s| s.wnd_proc = dw_new_long as usize);
+            window_manager().update_window(hwnd, |s| s.wnd_proc = dw_new_long as usize);
 
             old
         }
         window_long_index::GWLP_HWNDPARENT => {
             let old = state.parent.as_raw() as i32;
-            WINDOW_MANAGER.update_window(hwnd, |s| s.parent = HWND::from_raw(dw_new_long as usize));
+            window_manager().update_window(hwnd, |s| s.parent = HWND::from_raw(dw_new_long as usize));
 
             old
         }
         window_long_index::GWLP_USERDATA => {
             let old = state.user_data as i32;
-            WINDOW_MANAGER.update_window(hwnd, |s| s.user_data = dw_new_long as usize);
+            window_manager().update_window(hwnd, |s| s.user_data = dw_new_long as usize);
 
             old
         }
         window_long_index::GWL_ID => {
-            let old = WINDOW_MANAGER.get_control_id(hwnd).unwrap_or(0);
-            let _ = WINDOW_MANAGER.set_control_id(hwnd, dw_new_long);
+            let old = window_manager().get_control_id(hwnd).unwrap_or(0);
+            let _ = window_manager().set_control_id(hwnd, dw_new_long);
             old
         }
         // Unimplemented indices — stub returns 0 without modifying state.
@@ -115,79 +115,79 @@ mod tests {
     #[test]
     fn set_gwl_style() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         let prev = set_window_long_a(hwnd, GWL_STYLE, window_style::WS_POPUP as i32);
         assert_eq!(prev, window_style::WS_OVERLAPPEDWINDOW as i32);
-        let state = WINDOW_MANAGER.get_window(hwnd).unwrap();
+        let state = window_manager().get_window(hwnd).unwrap();
         assert_eq!(state.style, window_style::WS_POPUP);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn set_gwl_ex_style() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         let prev = set_window_long_a(hwnd, GWL_EXSTYLE, 0x123);
         assert_eq!(prev, 0);
-        let state = WINDOW_MANAGER.get_window(hwnd).unwrap();
+        let state = window_manager().get_window(hwnd).unwrap();
         assert_eq!(state.ex_style, 0x123);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn set_gwlp_wndproc() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         let prev = set_window_long_a(hwnd, GWLP_WNDPROC, 0x42);
         assert_eq!(prev, 0x1234_5678i32);
-        let state = WINDOW_MANAGER.get_window(hwnd).unwrap();
+        let state = window_manager().get_window(hwnd).unwrap();
         assert_eq!(state.wnd_proc, 0x42);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn set_gwlp_userdata() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         let prev = set_window_long_a(hwnd, GWLP_USERDATA, 0x42);
         assert_eq!(prev, 0xDEAD_BEEFu32 as i32);
-        let state = WINDOW_MANAGER.get_window(hwnd).unwrap();
+        let state = window_manager().get_window(hwnd).unwrap();
         assert_eq!(state.user_data, 0x42);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn set_gwlp_hwndparent() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         let parent = HWND::from_raw(0xCAFE);
         let prev = set_window_long_a(hwnd, GWLP_HWNDPARENT, parent.as_raw() as i32);
         assert_eq!(prev, 0);
-        let state = WINDOW_MANAGER.get_window(hwnd).unwrap();
+        let state = window_manager().get_window(hwnd).unwrap();
         assert_eq!(state.parent, parent);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn set_gwl_id_tracks_control_id() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         let prev = set_window_long_a(hwnd, GWL_ID, 999);
         assert_eq!(prev, 0);
         let prev = set_window_long_a(hwnd, GWL_ID, 1000);
         assert_eq!(prev, 999);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn set_unimplemented_index_returns_zero() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         let prev = set_window_long_a(hwnd, DWLP_USER, 999);
         assert_eq!(prev, 0);
         let prev = set_window_long_a(hwnd, DWLP_MSGRESULT, 999);
         assert_eq!(prev, 0);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]

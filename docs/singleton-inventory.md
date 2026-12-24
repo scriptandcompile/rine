@@ -85,18 +85,18 @@ The process-wide keeps in this family — `MAIN_IMAGE`/`MAIN_IMAGE_SIZE`,
 
 | Static | Module | What it records | Disposition |
 |---|---|---|---|
-| `WINDOW_MANAGER` | `crates/rine-types/src/windows/user32.rs` | The window handle space: `HWND` → window state, control ids, the next-hwnd counter, focus and foreground rows | per-session (R10d) |
-| `WINDOW_CLASS_REGISTRY` | same file | The registered window classes keyed by name | per-session (R10d) |
-| `PAINT_SESSIONS` | `crates/platform/win-common/rine-common-user32/src/device_context.rs` | Live paint sessions: `HDC` → window begun for | per-session (R10d) |
-| `ACCELERATOR_CACHE` | `crates/platform/win-common/rine-common-user32/src/accelerator.rs` | Loaded accelerator tables, keyed by owning image + ordinal base | per-session (R10d) |
-| `SHIFT_DOWN` / `CONTROL_DOWN` / `ALT_DOWN` | same file | The modifier-key snapshot accelerator matching reads | per-session (R10d) |
-| `REGISTERED_MESSAGES` | `crates/platform/win-common/rine-common-user32/src/message_registration.rs` | `RegisterWindowMessage` names → assigned message ids | per-session (R10d) |
-| `STORE` (edit, static: fonts; button: font + pressed) | `crates/platform/win-common/rine-common-user32/src/controls/{edit_control,static_control,button_control}.rs` | Control state keyed by `HWND` | per-session (R10d) |
-| `INIT` | `crates/platform/win-common/rine-common-user32/src/class_registration.rs` | Once-guard registering the built-in classes into the class registry | per-session (R10d; guard travels with the registry) |
-| `LOCAL_GDI_STATE` | `crates/platform/win-common/rine-common-gdi32/src/state.rs` | The single GDI/device-context handle space: the DC table, the object handle allocator, selected objects, window surfaces | per-session (R10d) |
-| `SHARED` | same file (fn-local) | This image's resolved pointer to the host's GdiState cell | already threaded (accessor seam over `LOCAL_GDI_STATE`) |
+| `WINDOW_MANAGER` | retired with issue #91; the bundle's window cell answers through `window_manager()` (`crates/rine-types/src/windows/user32.rs`) | The window handle space: `HWND` → window state, control ids, the next-hwnd counter, focus and foreground rows | moved (R10d, issue #91) |
+| `WINDOW_CLASS_REGISTRY` | retired with issue #91; the bundle's class cell answers through `window_class_registry()` | The registered window classes keyed by name | moved (R10d, issue #91) |
+| `PAINT_SESSIONS` | retired with issue #91; the bundle's `PaintSessions` cell answers its run's paint rows (`crates/platform/win-common/rine-common-user32/src/device_context.rs`) | Live paint sessions: `HDC` → window begun for | moved (R10d, issue #91) |
+| `ACCELERATOR_CACHE` | retired with issue #91; the bundle's `AcceleratorState` cell caches its run's loaded tables (`crates/platform/win-common/rine-common-user32/src/accelerator.rs`) | Loaded accelerator tables, keyed by owning image + ordinal base | moved (R10d, issue #91) |
+| `SHIFT_DOWN` / `CONTROL_DOWN` / `ALT_DOWN` | retired with issue #91; the modifier snapshot rides the same `AcceleratorState` cell | The modifier-key snapshot accelerator matching reads | moved (R10d, issue #91) |
+| `REGISTERED_MESSAGES` | retired with issue #91; the bundle's `RegisteredMessages` cell owns its run's id space (`crates/platform/win-common/rine-common-user32/src/message_registration.rs`) | `RegisterWindowMessage` names → assigned message ids | moved (R10d, issue #91) |
+| `STORE` (edit, static: fonts; button: font + pressed) | retired with issue #91; each control module's store rides its own bundle cell (`EditFontStore`, `StaticFontStore`, `ButtonStateStore`) | Control state keyed by `HWND` | moved (R10d, issue #91) |
+| `INIT` | retired with issue #91; the bundle's `ClassRegistrationGuard` cell guards its own class registry (`crates/platform/win-common/rine-common-user32/src/class_registration.rs`) | Once-guard registering the built-in classes into the class registry | moved (R10d, issue #91; guard travels with the registry) |
+| `LOCAL_GDI_STATE` | retired with issue #91; the bundle's `Mutex<GdiState>` cell answers through `host_gdi_state_cell()` and the `rine_gdi_state_acquire` accessor (`crates/platform/win-common/rine-common-gdi32/src/state.rs`) | The single GDI/device-context handle space: the DC table, the object handle allocator, selected objects, window surfaces | moved (R10d, issue #91) |
+| `SHARED` → `LOCATED` | retired with issue #91; the fn-local resolves the host's accessor once and re-calls it on each use | This image's resolved pointer to the host's `rine_gdi_state_acquire` accessor | already threaded (accessor seam over the bundle's GDI cell) |
 | `CACHE` (font faces) | `crates/platform/win-common/rine-common-gdi32/src/fonts.rs` | Host font faces by family/weight/italic | process-wide — a pure cache of host font faces; no GDI handle-space rows live here |
-| `LAST_ERROR` (dialogs) | `crates/platform/win-common/rine-common-comdlg32/src/error.rs` | `CommDlgExtendedError` cell | per-session (R10d) |
+| `LAST_ERROR` (dialogs) | retired with issue #91; the bundle's `DialogLastError` cell answers the run's `CommDlgExtendedError` cell (`crates/platform/win-common/rine-common-comdlg32/src/error.rs`) | `CommDlgExtendedError` cell | moved (R10d, issue #91) |
 | `ANSI_CODE_PAGE` | `crates/platform/win-common/rine-common-user32/src/char_navigation.rs` | The ACP cached from the hermetic registry's `Nls\CodePage` key | per-session (R10e; read from the per-session registry) |
 | `THREAD_MESSAGE_QUEUE` | `crates/platform/win-common/rine-common-user32/src/queue_core.rs` (thread_local) | Each thread's message queue | thread-local (Win32 contract) |
 | `WINIT_BACKEND` | `crates/platform/win-common/rine-common-user32/src/backend/runtime.rs` (thread_local) | Each thread's window-backend state | thread-local |

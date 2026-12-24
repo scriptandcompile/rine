@@ -16,17 +16,25 @@ pub(crate) fn is_internal_default_wnd_proc(proc_fn: usize) -> bool {
     proc_fn == INTERNAL_DEFAULT_WND_PROC
 }
 
+// Owner: the window class registry's built-in classes, registered into
+// it once. The guard addresses no handle space itself; it travels with
+// the registry, and the run's session state bundle owns it — a fresh
+// bundle re-registers its own built-in classes (issue #91, roadmap R10d;
+// docs/singleton-inventory.md).
+#[derive(Default)]
+struct ClassRegistrationGuard(Once);
+
+fn class_registration_guard() -> &'static ClassRegistrationGuard {
+    rine_types::session_state::state_cell(ClassRegistrationGuard::default)
+}
+
 pub(crate) fn ensure_builtin_classes_registered() {
-    // Owner: the window class registry's built-in classes, registered into
-    // it once. The guard addresses no handle space itself; it travels with
-    // the registry (per-session per roadmap R10d).
-    static INIT: Once = Once::new();
-    INIT.call_once(register_builtin_control_classes);
+    class_registration_guard().0.call_once(register_builtin_control_classes);
 }
 
 fn register_builtin_control_classes() {
     for &alias in BUILTIN_CONTROL_CLASS_ALIASES {
-        WINDOW_CLASS_REGISTRY.register(
+        window_class_registry().register(
             alias.to_string(),
             WindowClass {
                 name: alias.to_string(),
@@ -236,7 +244,7 @@ fn register_class(name: String, class: WindowClass) -> ATOM {
     if name.is_empty() {
         return 0;
     }
-    WINDOW_CLASS_REGISTRY.register(name, class);
+    window_class_registry().register(name, class);
     1
 }
 
@@ -248,7 +256,7 @@ fn register_class(name: String, class: WindowClass) -> ATOM {
 /// # Returns
 /// * `BOOL::TRUE` if the class was successfully unregistered, `BOOL::FALSE` if the class was not found.
 pub fn unregister_class(name: &str) -> BOOL {
-    if WINDOW_CLASS_REGISTRY.unregister(name) {
+    if window_class_registry().unregister(name) {
         BOOL::TRUE
     } else {
         BOOL::FALSE
@@ -263,11 +271,11 @@ mod tests {
     fn builtin_control_classes_are_registered() {
         ensure_builtin_classes_registered();
 
-        assert!(WINDOW_CLASS_REGISTRY.get("STATIC").is_some());
-        assert!(WINDOW_CLASS_REGISTRY.get("BUTTON").is_some());
-        assert!(WINDOW_CLASS_REGISTRY.get("EDIT").is_some());
+        assert!(window_class_registry().get("STATIC").is_some());
+        assert!(window_class_registry().get("BUTTON").is_some());
+        assert!(window_class_registry().get("EDIT").is_some());
 
-        let static_class = WINDOW_CLASS_REGISTRY
+        let static_class = window_class_registry()
             .get("STATIC")
             .expect("STATIC class should exist");
         assert!(is_internal_default_wnd_proc(static_class.wnd_proc));

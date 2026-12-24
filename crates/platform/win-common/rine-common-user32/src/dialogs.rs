@@ -1,7 +1,7 @@
 use rine_types::errors::BOOL;
 use rine_types::handles::HINSTANCE;
 use rine_types::strings::{LPCSTR, LPCWSTR};
-use rine_types::windows::{HWND, LPARAM, LRESULT, WINDOW_MANAGER, WPARAM, window_message};
+use rine_types::windows::{HWND, LPARAM, LRESULT, window_manager, WPARAM, window_message};
 use text::{write_ansi_truncating_nul, write_wide_truncating_nul};
 
 use tracing::warn;
@@ -11,15 +11,15 @@ fn find_dialog_item(hdlg: HWND, dlg_item_id: i32) -> HWND {
         return HWND::NULL;
     }
 
-    WINDOW_MANAGER.find_child_by_control_id(hdlg, dlg_item_id)
+    window_manager().find_child_by_control_id(hdlg, dlg_item_id)
 }
 
 fn get_window_title(hwnd: HWND) -> Option<String> {
-    WINDOW_MANAGER.get_window(hwnd).map(|state| state.title)
+    window_manager().get_window(hwnd).map(|state| state.title)
 }
 
 fn set_window_title(hwnd: HWND, text: &str) -> bool {
-    WINDOW_MANAGER.update_window(hwnd, |state| {
+    window_manager().update_window(hwnd, |state| {
         state.title = text.to_owned();
     })
 }
@@ -284,7 +284,7 @@ pub fn send_dialog_item_message_w(
 /// The current implementation is a stub and always returns `0`.
 /// We currently do not set the value of `GetLastError` on failure.
 pub fn get_dialog_control_id(_hwnd: HWND) -> i32 {
-    WINDOW_MANAGER.get_control_id(_hwnd).unwrap_or(0)
+    window_manager().get_control_id(_hwnd).unwrap_or(0)
 }
 
 /// Retrieves the ANSI title or text of a control in a dialog box.

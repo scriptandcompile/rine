@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
 use goblin::pe::PE;
 use rine_types::handles::{HACCEL, HANDLE, HINSTANCE, HandleEntry, handle_table};
 use rine_types::windows::{
-    Accel, HWND, Msg, WINDOW_MANAGER, accel_flags, virtual_key, window_message,
+    Accel, HWND, Msg, window_manager, accel_flags, virtual_key, window_message,
 };
 
 use crate::class_registration::is_internal_default_wnd_proc;
@@ -16,21 +16,27 @@ const RES_ENTRY_SIZE: usize = 8;
 const RES_DATA_ENTRY_SIZE: usize = 16;
 const ACCEL_TABLE_ENTRY_SIZE: usize = 8;
 
-// Owner: the accelerator module, `LoadAccelerators` and friends. The cache
-// keys loaded tables by owning image + ordinal base; the accelerator handle
-// space names the tables the module hands out. Process-wide today;
-// per-session per roadmap R10d.
-static ACCELERATOR_CACHE: LazyLock<Mutex<HashMap<(usize, u16), HACCEL>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+// Owner: the accelerator module, `LoadAccelerators` and friends. The
+// cache keys loaded tables by owning image + ordinal base, and the
+// accelerator handle space names the tables the module hands out. The
+// module's modifier-key snapshot backs the matching reads on translation
+// and addresses no handle space. The run's session state bundle owns the
+// family (issue #91, roadmap R10d); the fallback where no host accessor
+// resolves is spelled out in [`rine_types::session_state::state_cell`]
+// (docs/singleton-inventory.md).
+#[derive(Default)]
+struct AcceleratorState {
+    cache: Mutex<HashMap<(usize, u16), HACCEL>>,
+    shift: AtomicBool,
+    control: AtomicBool,
+    alt: AtomicBool,
+}
 
-// Owner: the accelerator module's modifier-key snapshot, matching reads on
-// translation. The snapshot addresses no handle space; process-wide today;
-// per-session per roadmap R10d.
-static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
-static CONTROL_DOWN: AtomicBool = AtomicBool::new(false);
-static ALT_DOWN: AtomicBool = AtomicBool::new(false);
+fn accelerator_state() -> &'static AcceleratorState {
+    rine_types::session_state::state_cell(AcceleratorState::default)
+}
 
-/// Updates the global modifier-key state snapshot used by accelerator matching.
+/// Updates the run's modifier-key snapshot used by accelerator matching.
 ///
 /// # Arguments
 /// * `shift` - Whether Shift is currently pressed.
@@ -41,9 +47,10 @@ static ALT_DOWN: AtomicBool = AtomicBool::new(false);
 /// This stores only Shift/Control/Alt state for accelerator matching.
 /// It does not provide full Win32 keyboard-state API semantics.
 pub fn update_modifier_state(shift: bool, control: bool, alt: bool) {
-    SHIFT_DOWN.store(shift, Ordering::Relaxed);
-    CONTROL_DOWN.store(control, Ordering::Relaxed);
-    ALT_DOWN.store(alt, Ordering::Relaxed);
+    let state = accelerator_state();
+    state.shift.store(shift, Ordering::Relaxed);
+    state.control.store(control, Ordering::Relaxed);
+    state.alt.store(alt, Ordering::Relaxed);
 }
 
 /// Updates modifier-key state from a key event.
@@ -55,17 +62,18 @@ pub fn update_modifier_state(shift: bool, control: bool, alt: bool) {
 /// # Notes
 /// Only Shift/Control/Alt state is tracked.
 pub fn update_modifier_key(vk: u16, pressed: bool) {
+    let state = accelerator_state();
     match vk {
-        virtual_key::VK_SHIFT => SHIFT_DOWN.store(pressed, Ordering::Relaxed),
-        virtual_key::VK_CONTROL => CONTROL_DOWN.store(pressed, Ordering::Relaxed),
-        virtual_key::VK_MENU => ALT_DOWN.store(pressed, Ordering::Relaxed),
+        virtual_key::VK_SHIFT => state.shift.store(pressed, Ordering::Relaxed),
+        virtual_key::VK_CONTROL => state.control.store(pressed, Ordering::Relaxed),
+        virtual_key::VK_MENU => state.alt.store(pressed, Ordering::Relaxed),
         _ => {}
     }
 }
 
 /// Returns whether Alt is currently considered pressed.
 pub fn is_alt_down() -> bool {
-    ALT_DOWN.load(Ordering::Relaxed)
+    accelerator_state().alt.load(Ordering::Relaxed)
 }
 
 /// Loads an accelerator table from a module resource and returns an accelerator handle.
@@ -91,7 +99,13 @@ pub fn load_accelerators(instance: HINSTANCE, resource_id: u16) -> HACCEL {
     }
 
     let cache_key = (instance.as_raw(), resource_id);
-    if let Some(existing) = ACCELERATOR_CACHE.lock().unwrap().get(&cache_key).copied() {
+    if let Some(existing) = accelerator_state()
+        .cache
+        .lock()
+        .unwrap()
+        .get(&cache_key)
+        .copied()
+    {
         return existing;
     }
 
@@ -110,7 +124,11 @@ pub fn load_accelerators(instance: HINSTANCE, resource_id: u16) -> HACCEL {
         &format!("resource id={resource_id}")
     ));
 
-    ACCELERATOR_CACHE.lock().unwrap().insert(cache_key, haccel);
+    accelerator_state()
+        .cache
+        .lock()
+        .unwrap()
+        .insert(cache_key, haccel);
     haccel
 }
 
@@ -175,7 +193,7 @@ pub unsafe fn translate_accelerator(
         let required_mods =
             entry.f_virt & (accel_flags::FSHIFT | accel_flags::FCONTROL | accel_flags::FALT);
         if entry.key == vk && required_mods == current_mods {
-            let Some(target_state) = WINDOW_MANAGER.get_window(hwnd) else {
+            let Some(target_state) = window_manager().get_window(hwnd) else {
                 return 0;
             };
 
@@ -199,14 +217,15 @@ pub unsafe fn translate_accelerator(
 }
 
 fn current_modifier_bits() -> u8 {
+    let state = accelerator_state();
     let mut bits = 0u8;
-    if SHIFT_DOWN.load(Ordering::Relaxed) {
+    if state.shift.load(Ordering::Relaxed) {
         bits |= accel_flags::FSHIFT;
     }
-    if CONTROL_DOWN.load(Ordering::Relaxed) {
+    if state.control.load(Ordering::Relaxed) {
         bits |= accel_flags::FCONTROL;
     }
-    if ALT_DOWN.load(Ordering::Relaxed) {
+    if state.alt.load(Ordering::Relaxed) {
         bits |= accel_flags::FALT;
     }
     bits
@@ -223,7 +242,7 @@ fn is_window_or_descendant(mut candidate: HWND, target: HWND) -> bool {
             return true;
         }
 
-        let Some(state) = WINDOW_MANAGER.get_window(candidate) else {
+        let Some(state) = window_manager().get_window(candidate) else {
             return false;
         };
 
@@ -461,7 +480,7 @@ mod tests {
 
         update_modifier_state(false, true, false);
 
-        let frame = WINDOW_MANAGER.create_window(test_window_state(HWND::NULL, 0x1111));
+        let frame = window_manager().create_window(test_window_state(HWND::NULL, 0x1111));
         let haccel = insert_test_accelerator_table(vec![Accel {
             f_virt: accel_flags::FVIRTKEY | accel_flags::FCONTROL,
             key: virtual_key::VK_S,
@@ -498,7 +517,7 @@ mod tests {
         assert_eq!((w_param >> 16) & 0xFFFF, 1);
         assert_eq!(l_param, 0);
 
-        WINDOW_MANAGER.destroy_window(frame);
+        window_manager().destroy_window(frame);
         update_modifier_state(false, false, false);
     }
 
@@ -508,7 +527,7 @@ mod tests {
 
         update_modifier_state(false, false, false);
 
-        let frame = WINDOW_MANAGER.create_window(test_window_state(HWND::NULL, 0x2222));
+        let frame = window_manager().create_window(test_window_state(HWND::NULL, 0x2222));
         let haccel = insert_test_accelerator_table(vec![Accel {
             f_virt: accel_flags::FVIRTKEY | accel_flags::FCONTROL,
             key: virtual_key::VK_O,
@@ -530,7 +549,7 @@ mod tests {
 
         assert_eq!(translated, 0);
 
-        WINDOW_MANAGER.destroy_window(frame);
+        window_manager().destroy_window(frame);
     }
 
     #[test]
@@ -539,8 +558,8 @@ mod tests {
 
         update_modifier_state(true, false, false);
 
-        let frame = WINDOW_MANAGER.create_window(test_window_state(HWND::NULL, 0x3333));
-        let child = WINDOW_MANAGER.create_window(test_window_state(frame, 0x4444));
+        let frame = window_manager().create_window(test_window_state(HWND::NULL, 0x3333));
+        let child = window_manager().create_window(test_window_state(frame, 0x4444));
         let haccel = insert_test_accelerator_table(vec![Accel {
             f_virt: accel_flags::FVIRTKEY | accel_flags::FSHIFT,
             key: virtual_key::VK_F3,
@@ -562,8 +581,8 @@ mod tests {
 
         assert_eq!(translated, 1);
 
-        WINDOW_MANAGER.destroy_window(child);
-        WINDOW_MANAGER.destroy_window(frame);
+        window_manager().destroy_window(child);
+        window_manager().destroy_window(frame);
         update_modifier_state(false, false, false);
     }
 }

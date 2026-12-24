@@ -1,6 +1,6 @@
 use rine_types::errors::BOOL;
 use rine_types::strings::{LPSTR, LPWSTR};
-use rine_types::windows::{DropFiles, HDROP, HWND, WINDOW_MANAGER, window_style_ex};
+use rine_types::windows::{DropFiles, HDROP, HWND, window_manager, window_style_ex};
 use text::{write_ansi_truncating_nul, write_wide_truncating_nul};
 
 const DRAGQUERYFILE_COUNT: u32 = 0xFFFF_FFFF;
@@ -18,7 +18,7 @@ const DRAGQUERYFILE_COUNT: u32 = 0xFFFF_FFFF;
 /// This updates the tracked extended style bit (`WS_EX_ACCEPTFILES`) for
 /// windows known to the current runtime.
 pub fn drag_accept_files(hwnd: HWND, accept: BOOL) {
-    let _ = WINDOW_MANAGER.update_window(hwnd, |state| {
+    let _ = window_manager().update_window(hwnd, |state| {
         if accept.is_true() {
             state.ex_style |= window_style_ex::WS_EX_ACCEPTFILES;
         } else {

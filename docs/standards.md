@@ -151,8 +151,12 @@ generates the wrappers.
 
 ## Global state (interim rule)
 
-Registries are process-wide statics today (`WINDOW_MANAGER`, `GDI_STATE`,
-`HANDLE_TABLE`, …). Until per-session state (roadmap R10) lands:
+Some registries are still process-wide statics today (font-face caches,
+debug-log switches, and what roadmap R10e still names); the families R10b
+and R10d moved — kernel handle space, TLS slots, region/module/version,
+window, class, GDI/device-context and their friends — live in the
+session's state bundle. Until the last of per-session state (roadmap R10)
+lands:
 
 - Do not add a new process-wide static without naming its owner and its
   handle space in a comment.

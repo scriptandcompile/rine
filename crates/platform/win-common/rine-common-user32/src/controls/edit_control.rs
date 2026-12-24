@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use rine_types::errors::BOOL;
 use rine_types::windows::{HWND, PaintStruct, window_message};
@@ -7,24 +7,30 @@ use rine_types::windows::{HWND, PaintStruct, window_message};
 use crate::device_context::{begin_paint, end_paint};
 use crate::window_lifecycle::invalidate_rect;
 
-fn font_store() -> &'static Mutex<HashMap<HWND, usize>> {
-    // Owner: the edit control module, one font handle per control window.
-    // The store keys the windows' font handles into the window handle
-    // space. Process-wide today; per-session per roadmap R10d.
-    static STORE: OnceLock<Mutex<HashMap<HWND, usize>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+// Owner: the edit control module, one font handle per control window. The
+// store keys the windows' font handles into the window handle space. The
+// run's session state bundle owns the store (issue #91, roadmap R10d);
+// the fallback where no host accessor resolves is spelled out in
+// [`rine_types::session_state::state_cell`] (docs/singleton-inventory.md).
+// The cell names its rows with its own type so the bundle never keys the
+// edit and static stores' maps by one shared type id.
+#[derive(Default)]
+struct EditFontStore(Mutex<HashMap<HWND, usize>>);
+
+fn font_store() -> &'static EditFontStore {
+    rine_types::session_state::state_cell(EditFontStore::default)
 }
 
 pub fn default_proc(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> isize {
     match msg {
         window_message::WM_SETFONT => {
-            font_store().lock().unwrap().insert(hwnd, w_param);
+            font_store().0.lock().unwrap().insert(hwnd, w_param);
             if l_param != 0 {
                 let _ = invalidate_rect(hwnd, None, BOOL::FALSE);
             }
             0
         }
-        window_message::WM_GETFONT => font_store()
+        window_message::WM_GETFONT => font_store().0
             .lock()
             .unwrap()
             .get(&hwnd)
@@ -48,7 +54,7 @@ pub fn default_proc(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> isi
             0
         }
         window_message::WM_DESTROY => {
-            font_store().lock().unwrap().remove(&hwnd);
+            font_store().0.lock().unwrap().remove(&hwnd);
             0
         }
         _ => 0,

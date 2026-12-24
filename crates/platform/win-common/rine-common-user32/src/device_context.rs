@@ -9,7 +9,7 @@
 //! bookkeeping that is genuinely a user32 concern: `BeginPaint` sessions.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use rine_types::errors::{BOOL, ERROR_INVALID_HANDLE};
 use rine_types::last_error::set_last_error;
@@ -23,11 +23,17 @@ use crate::backend::present_native_window;
 
 // Owner: the device-context module, the `BeginPaint`/`EndPaint` pair. Each
 // row names a live session in the device-context handle space: the `HDC`
-// begun for a window. Process-wide today; per-session per roadmap R10d.
-static PAINT_SESSIONS: OnceLock<Mutex<HashMap<HDC, HWND>>> = OnceLock::new();
+// begun for a window. The run's session state bundle owns the rows
+// (issue #91, roadmap R10d); the fallback where no host accessor resolves
+// is spelled out in [`rine_types::session_state::state_cell`]
+// (docs/singleton-inventory.md).
+#[derive(Default)]
+struct PaintSessions {
+    sessions: Mutex<HashMap<HDC, HWND>>,
+}
 
-fn paint_sessions() -> &'static Mutex<HashMap<HDC, HWND>> {
-    PAINT_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+fn paint_sessions() -> &'static PaintSessions {
+    rine_types::session_state::state_cell(PaintSessions::default)
 }
 
 /// Discards the paint sessions begun for a window being destroyed.
@@ -37,6 +43,7 @@ fn paint_sessions() -> &'static Mutex<HashMap<HDC, HWND>> {
 /// released by the gdi32 device-context cleanup at window destroy.
 pub fn discard_paint_sessions(hwnd: HWND) {
     paint_sessions()
+        .sessions
         .lock()
         .unwrap()
         .retain(|_, owner| *owner != hwnd);
@@ -46,7 +53,7 @@ fn top_level_host_hwnd(hwnd: HWND) -> Option<HWND> {
     let mut current = hwnd;
 
     loop {
-        let state = WINDOW_MANAGER.get_window(current)?;
+        let state = window_manager().get_window(current)?;
         if (state.style & window_style::WS_CHILD) == 0 || state.parent.is_null() {
             return Some(current);
         }
@@ -90,7 +97,7 @@ fn top_level_host_hwnd(hwnd: HWND) -> Option<HWND> {
 ///   On Windows these control whether `GetDC` returns a cached or fresh DC.
 /// - No per-monitor DPI awareness; the DC always assumes the default DPI.
 pub fn get_dc(hwnd: HWND) -> HDC {
-    let Some(state) = WINDOW_MANAGER.get_window(hwnd) else {
+    let Some(state) = window_manager().get_window(hwnd) else {
         set_last_error(ERROR_INVALID_HANDLE);
         return HDC::NULL;
     };
@@ -177,7 +184,7 @@ pub unsafe fn begin_paint(hwnd: HWND, paint: *mut PaintStruct) -> HDC {
         return HDC::NULL;
     }
 
-    let Some(window) = WINDOW_MANAGER.get_window(hwnd) else {
+    let Some(window) = window_manager().get_window(hwnd) else {
         set_last_error(ERROR_INVALID_HANDLE);
         return HDC::NULL;
     };
@@ -192,7 +199,11 @@ pub unsafe fn begin_paint(hwnd: HWND, paint: *mut PaintStruct) -> HDC {
         client_width,
         client_height,
     ));
-    paint_sessions().lock().unwrap().insert(hdc, hwnd);
+    paint_sessions()
+        .sessions
+        .lock()
+        .unwrap()
+        .insert(hdc, hwnd);
 
     *paint = PaintStruct {
         hdc,
@@ -224,7 +235,7 @@ pub unsafe fn end_paint(hwnd: HWND, paint: *const PaintStruct) -> BOOL {
     }
 
     let session_matches = {
-        let mut sessions = paint_sessions().lock().unwrap();
+        let mut sessions = paint_sessions().sessions.lock().unwrap();
         match sessions.get(&hdc) {
             Some(&owner) if owner == hwnd => {
                 sessions.remove(&hdc);
@@ -297,21 +308,21 @@ mod tests {
     #[test]
     fn get_dc_and_release_dc_roundtrip() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         assert!(!hwnd.is_null());
 
         let hdc = get_dc(hwnd);
         assert!(!hdc.is_null());
 
         assert_eq!(release_dc(hwnd, hdc), 1);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn release_dc_fails_with_wrong_hwnd() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let a = WINDOW_MANAGER.create_window(test_window_state());
-        let b = WINDOW_MANAGER.create_window(test_window_state());
+        let a = window_manager().create_window(test_window_state());
+        let b = window_manager().create_window(test_window_state());
 
         let hdc = get_dc(a);
         assert!(!hdc.is_null());
@@ -319,23 +330,23 @@ mod tests {
         assert_eq!(release_dc(b, hdc), 0);
         assert_eq!(release_dc(a, hdc), 1);
 
-        WINDOW_MANAGER.destroy_window(a);
-        WINDOW_MANAGER.destroy_window(b);
+        window_manager().destroy_window(a);
+        window_manager().destroy_window(b);
     }
 
     #[test]
     fn release_dc_fails_with_null_params() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         assert_eq!(release_dc(hwnd, HDC::NULL), 0);
         assert_eq!(release_dc(HWND::NULL, HDC::NULL), 0);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn multiple_dcs_per_window() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
 
         let a = get_dc(hwnd);
         let b = get_dc(hwnd);
@@ -346,31 +357,31 @@ mod tests {
         assert_eq!(release_dc(hwnd, a), 1);
         assert_eq!(release_dc(hwnd, b), 1);
 
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn get_window_dc_behaves_like_get_dc() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
 
         let hdc = get_window_dc(hwnd);
         assert!(!hdc.is_null());
         assert_eq!(release_dc(hwnd, hdc), 1);
 
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn release_dc_fails_for_double_release() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
 
         let hdc = get_dc(hwnd);
         assert_eq!(release_dc(hwnd, hdc), 1);
         assert_eq!(release_dc(hwnd, hdc), 0);
 
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -386,7 +397,7 @@ mod tests {
     #[test]
     fn begin_paint_and_end_paint_roundtrip() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
 
         let mut ps = PaintStruct {
             hdc: HDC::NULL,
@@ -404,14 +415,14 @@ mod tests {
         let ended = unsafe { end_paint(hwnd, &ps) };
         assert_eq!(ended, BOOL::TRUE);
 
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn end_paint_rejects_wrong_hwnd() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd_a = WINDOW_MANAGER.create_window(test_window_state());
-        let hwnd_b = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd_a = window_manager().create_window(test_window_state());
+        let hwnd_b = window_manager().create_window(test_window_state());
 
         let mut ps = PaintStruct {
             hdc: HDC::NULL,
@@ -431,14 +442,14 @@ mod tests {
         let correct = unsafe { end_paint(hwnd_a, &ps) };
         assert_eq!(correct, BOOL::TRUE);
 
-        WINDOW_MANAGER.destroy_window(hwnd_a);
-        WINDOW_MANAGER.destroy_window(hwnd_b);
+        window_manager().destroy_window(hwnd_a);
+        window_manager().destroy_window(hwnd_b);
     }
 
     #[test]
     fn window_dc_handles_live_in_the_gdi_dc_table() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
 
         let pen = unsafe { rine_common_gdi32::create_pen(0, 0, 0xFF_0000) };
         let second_pen = unsafe { rine_common_gdi32::create_pen(0, 0, 0x00_00_FF) };
@@ -460,13 +471,13 @@ mod tests {
             rine_common_gdi32::delete_object(pen);
             rine_common_gdi32::delete_object(second_pen);
         }
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
     fn window_destroy_releases_its_dcs_and_paint_sessions_with_last_error() {
         let _guard = TEST_MUTEX.lock().unwrap();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
 
         let dc = get_dc(hwnd);
         let mut ps = PaintStruct {
@@ -478,6 +489,9 @@ mod tests {
             rgb_reserved: [0; 32],
         };
         let paint = unsafe { begin_paint(hwnd, &mut ps) };
+        // The begun paint session rides the window's record: the bundle's
+        // paint cell answers this window's `HDC` until destroy releases it.
+        assert_ne!(paint, HDC::NULL);
         unsafe { crate::window_lifecycle::destroy_window(hwnd, |_, _, _, _, _| 0) };
 
         // The released records report the documented failure — and the

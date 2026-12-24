@@ -1,4 +1,4 @@
-use rine_types::windows::{HWND, WINDOW_MANAGER};
+use rine_types::windows::{HWND, window_manager};
 
 pub mod button_control;
 pub mod edit_control;
@@ -10,7 +10,7 @@ pub fn dispatch_default_control_proc(
     w_param: usize,
     l_param: isize,
 ) -> Option<isize> {
-    let state = WINDOW_MANAGER.get_window(hwnd)?;
+    let state = window_manager().get_window(hwnd)?;
     let class_name = state.class_name;
 
     if class_name.eq_ignore_ascii_case("STATIC") {

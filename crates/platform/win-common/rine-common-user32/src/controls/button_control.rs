@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use rine_types::errors::BOOL;
 use rine_types::windows::{HWND, PaintStruct, window_message};
@@ -13,16 +13,20 @@ struct ButtonState {
     pressed: bool,
 }
 
-fn state_store() -> &'static Mutex<HashMap<HWND, ButtonState>> {
-    // Owner: the button control module, font and pressed flags per control
-    // window, keyed into the window handle space. Process-wide today;
-    // per-session per roadmap R10d.
-    static STORE: OnceLock<Mutex<HashMap<HWND, ButtonState>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+// Owner: the button control module, font and pressed flags per control
+// window, keyed into the window handle space. The run's session state
+// bundle owns the store (issue #91, roadmap R10d); the fallback where no
+// host accessor resolves is spelled out in
+// [`rine_types::session_state::state_cell`] (docs/singleton-inventory.md).
+#[derive(Default)]
+struct ButtonStateStore(Mutex<HashMap<HWND, ButtonState>>);
+
+fn state_store() -> &'static ButtonStateStore {
+    rine_types::session_state::state_cell(ButtonStateStore::default)
 }
 
 fn update_state(hwnd: HWND, updater: impl FnOnce(&mut ButtonState)) {
-    let mut store = state_store().lock().unwrap();
+    let mut store = state_store().0.lock().unwrap();
     let state = store.entry(hwnd).or_default();
     updater(state);
 }
@@ -36,7 +40,7 @@ pub fn default_proc(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> isi
             }
             0
         }
-        window_message::WM_GETFONT => state_store()
+        window_message::WM_GETFONT => state_store().0
             .lock()
             .unwrap()
             .get(&hwnd)
@@ -70,7 +74,7 @@ pub fn default_proc(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> isi
             0
         }
         window_message::WM_DESTROY => {
-            state_store().lock().unwrap().remove(&hwnd);
+            state_store().0.lock().unwrap().remove(&hwnd);
             0
         }
         _ => 0,

@@ -1,9 +1,15 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 // Owner: the common-dialog runtime's extended-error cell, which
-// `CommDlgExtendedError` answers. It addresses no handle space. Process-wide
-// today; per-session per roadmap R10d (docs/singleton-inventory.md).
-static LAST_ERROR: AtomicU32 = AtomicU32::new(DialogErrorCode::None as u32);
+// `CommDlgExtendedError` answers. It addresses no handle space. The run's
+// session state bundle owns the cell (issue #91, roadmap R10d;
+// docs/singleton-inventory.md).
+#[derive(Default)]
+struct DialogLastError(AtomicU32);
+
+fn dialog_last_error() -> &'static DialogLastError {
+    rine_types::session_state::state_cell(DialogLastError::default)
+}
 
 /// Common dialog extended error codes (subset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,7 +30,7 @@ pub enum DialogErrorCode {
 /// specific error that occurred during the common dialog operation.
 #[allow(non_snake_case)]
 pub fn last_error() -> u32 {
-    LAST_ERROR.load(Ordering::Relaxed)
+    dialog_last_error().0.load(Ordering::Relaxed)
 }
 
 /// Sets the extended error code for common dialog operations.
@@ -32,13 +38,15 @@ pub fn last_error() -> u32 {
 /// # Arguments
 /// * `code`: The `DialogErrorCode` value to set as the last error.
 ///
-/// This function updates the `LAST_ERROR` atomic variable with the provided error code. It should be
-/// called by the common dialog implementations whenever an error occurs, to allow callers to retrieve
-/// the extended error information using the `last_error()` function. The error code should be set
-/// according to the specific error that occurred, using the values defined in the `DialogErrorCode`
-/// enum or any additional error codes that may be defined in the future.
+/// This function updates the dialog last-error cell with the provided error
+/// code. It should be called by the common dialog implementations whenever
+/// an error occurs, to allow callers to retrieve the extended error
+/// information using the `last_error()` function. The error code should be
+/// set according to the specific error that occurred, using the values
+/// defined in the `DialogErrorCode` enum or any additional error codes that
+/// may be defined in the future.
 pub fn set_last_error(code: DialogErrorCode) {
-    LAST_ERROR.store(code as u32, Ordering::Relaxed);
+    dialog_last_error().0.store(code as u32, Ordering::Relaxed);
 }
 
 #[cfg(test)]

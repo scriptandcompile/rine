@@ -5,9 +5,6 @@
 
 use core::fmt;
 use std::collections::HashMap;
-use std::sync::LazyLock;
-use std::sync::{Arc, Condvar, Mutex};
-
 use crate::errors::BOOL;
 use crate::handles::HMENU;
 
@@ -154,17 +151,22 @@ pub struct PaintStruct {
 
 // Owner: the user32 window-class layer, `RegisterClass*` and friends. The
 // class registry holds class atoms, not handles of the kernel handle space;
-// windows name that space through `WINDOW_MANAGER` below. Process-wide
-// today; per-session per roadmap R10d (docs/singleton-inventory.md).
-pub static WINDOW_CLASS_REGISTRY: LazyLock<Arc<WindowClassRegistry>> =
-    LazyLock::new(|| Arc::new(WindowClassRegistry::new()));
+// windows name that space through the window manager below. The run's
+// session state bundle owns the registry (issue #91, roadmap R10d); the
+// fallback where no host accessor resolves is spelled out in
+// [`crate::session_state::state_cell`] (docs/singleton-inventory.md).
+pub fn window_class_registry() -> &'static WindowClassRegistry {
+    crate::session_state::state_cell(WindowClassRegistry::default)
+}
 
 // Owner: the user32 window APIs, the `CreateWindow`/`EnumWindows` pair.
 // This owns the window handle space: `HWND` rows and their control ids,
-// plus focus and foreground rows. Process-wide today; per-session per
-// roadmap R10d.
-pub static WINDOW_MANAGER: LazyLock<Arc<WindowManager>> =
-    LazyLock::new(|| Arc::new(WindowManager::new()));
+// plus focus and foreground rows. The run's session state bundle owns the
+// manager (issue #91, roadmap R10d); see [`window_class_registry`] for the
+// fallback spelled through the bundle.
+pub fn window_manager() -> &'static WindowManager {
+    crate::session_state::state_cell(WindowManager::new)
+}
 
 #[cfg(test)]
 mod tests {

@@ -177,7 +177,7 @@ pub unsafe fn dispatch_message(
         msg.message
     ));
 
-    if let Some(state) = WINDOW_MANAGER.get_window(msg.hwnd) {
+    if let Some(state) = window_manager().get_window(msg.hwnd) {
         let result = if is_internal_default_wnd_proc(state.wnd_proc) {
             def_window_proc(msg.hwnd, msg.message, msg.w_param, msg.l_param)
         } else {
@@ -241,7 +241,7 @@ pub unsafe fn send_message(
     l_param: isize,
     call_wnd_proc: impl Fn(usize, HWND, u32, usize, isize) -> isize,
 ) -> isize {
-    if let Some(state) = WINDOW_MANAGER.get_window(hwnd) {
+    if let Some(state) = window_manager().get_window(hwnd) {
         if is_internal_default_wnd_proc(state.wnd_proc) {
             def_window_proc(hwnd, msg, w_param, l_param)
         } else {

@@ -2676,7 +2676,9 @@ fn windows_and_gdi_objects_answer_the_run_state_mid_run() {
 
 // ─────────────────────────────────────────────────────────────────────────
 // Issue #87 (roadmap R10b): the session owns one state bundle per run, and
-// the run's kernel handle space and TLS index space answer from it.
+// the run's kernel handle space and TLS index space answer from it; the
+// region, heap, module and version families ride the bundle too (issues
+// #88–#91 extended this lane family by family).
 // ─────────────────────────────────────────────────────────────────────────
 
 /// The child test's name for the session-state-bundle re-exec lane.
@@ -2689,13 +2691,17 @@ const STATE_LANE_FRESH_REGION_BASE: usize = 0x4433_0000;
 const STATE_LANE_DIRTY_MODULE_BASE: usize = 0x0005_0000;
 const STATE_LANE_FRESH_MODULE_BASE: usize = 0x0006_0000;
 
+// The first handle the window manager's own space hands out (issue #91),
+// kept beside the lane so the window rows' base is spelled in one place.
+const STATE_LANE_WINDOW_BASE: usize = 0x10000;
+
 /// The child side: this image's copy of the runtime answers from its private
 /// bundle before any session runs, a first attempt then fails before its
 /// claim installs anything, and the attempt that follows answers fresh kernel
-/// handle values, TLS indices, region rows, the default heap, module rows and
-/// the spoofed Windows version through the bundle the session installed. The
-/// answers the child took land in the lane's JSON, where the parent reads
-/// them.
+/// handle values, TLS indices, region rows, the default heap, module rows,
+/// the spoofed Windows version, window manager rows and GDI object handles
+/// through the bundle the session installed. The answers the child took land
+/// in the lane's JSON, where the parent reads them.
 #[test]
 fn session_state_bundle_child_run() {
     // The interim global-state rule, as for every in-process embed test.
@@ -2768,6 +2774,89 @@ fn session_state_bundle_child_run() {
         "private-spoof",
         "the private version cell answers its own row"
     );
+    // The same for the window and GDI families (issue #91): private rows
+    // first, so the fresh window manager, class registry and GDI table the
+    // session hands out cannot be inherited by accident. Two rows in each,
+    // where the fresh spaces restart at their bases, so a fresh answer
+    // that merely continued the private counter would stand out.
+    let dirty_window = rine_types::windows::window_manager().create_window(
+        rine_types::windows::WindowState {
+            hwnd: rine_types::windows::HWND::NULL,
+            class_name: "Private".into(),
+            title: "private lane window".into(),
+            style: 0,
+            ex_style: 0,
+            rect: rine_types::windows::Rect::default(),
+            client_rect: rine_types::windows::Rect::default(),
+            parent: rine_types::windows::HWND::NULL,
+            visible: false,
+            enabled: false,
+            wnd_proc: 0,
+            user_data: 0,
+            menu: None,
+            system_menu: None,
+        },
+    );
+    let _ = rine_types::windows::window_manager().create_window(
+        rine_types::windows::WindowState {
+            hwnd: rine_types::windows::HWND::NULL,
+            class_name: "Private".into(),
+            title: "second private window".into(),
+            style: 0,
+            ex_style: 0,
+            rect: rine_types::windows::Rect::default(),
+            client_rect: rine_types::windows::Rect::default(),
+            parent: rine_types::windows::HWND::NULL,
+            visible: false,
+            enabled: false,
+            wnd_proc: 0,
+            user_data: 0,
+            menu: None,
+            system_menu: None,
+        },
+    );
+    assert_eq!(
+        rine_types::windows::window_manager()
+            .get_window(dirty_window)
+            .map(|state| state.title),
+        Some("private lane window".into()),
+        "the private window manager answers its own row"
+    );
+    rine_types::windows::window_class_registry().register(
+        "PrivateLaneClass".into(),
+        rine_types::windows::WindowClass {
+            name: "PrivateLaneClass".into(),
+            style: 0,
+            wnd_proc: 0,
+            cls_extra: 0,
+            wnd_extra: 0,
+            instance: 0,
+            icon: 0,
+            cursor: 0,
+            background: 0,
+            menu_name: None,
+            icon_sm: 0,
+        },
+    );
+    assert!(
+        rine_types::windows::window_class_registry()
+            .get("PrivateLaneClass")
+            .is_some(),
+        "the private class registry answers its own row"
+    );
+    let dirty_pens = {
+        let mut state = rine_common_gdi32::host_gdi_state_cell().lock().unwrap();
+        let pen = |state: &mut rine_common_gdi32::GdiState, color| {
+            // SAFETY: the lane's own GDI table, fresh from its base.
+            unsafe { rine_common_gdi32::ops::create_pen(state, 0, 0, color) }
+        };
+        (pen(&mut state, 0x0041_2233), pen(&mut state, 0x0042_2233))
+    };
+    assert_eq!(
+        dirty_pens.1,
+        rine_common_gdi32::GDI_HANDLE_BASE + 1,
+        "the private GDI table answers its rows from the handle base"
+    );
 
     let dir = std::env::temp_dir().join("embed-session");
     std::fs::create_dir_all(&dir).expect("a lane temp dir");
@@ -2831,6 +2920,87 @@ fn session_state_bundle_child_run() {
         && session_spoof.build == 2600
         && session_spoof.service_pack_major == 3
         && session_spoof.csd_version == "Service Pack 3";
+    // The window manager, class registry and GDI table answer the same
+    // way through the installed bundle: no row of the private spaces
+    // rides the run, and the run's fresh rows restart at the tables' own
+    // bases (issue #91).
+    let stale_window_gone = rine_types::windows::window_manager()
+        .get_window(dirty_window)
+        .is_none();
+    let fresh_window = rine_types::windows::window_manager().create_window(
+        rine_types::windows::WindowState {
+            hwnd: rine_types::windows::HWND::NULL,
+            class_name: "Lane".into(),
+            title: "fresh lane window".into(),
+            style: 0,
+            ex_style: 0,
+            rect: rine_types::windows::Rect::default(),
+            client_rect: rine_types::windows::Rect::default(),
+            parent: rine_types::windows::HWND::NULL,
+            visible: false,
+            enabled: false,
+            wnd_proc: 0,
+            user_data: 0,
+            menu: None,
+            system_menu: None,
+        },
+    );
+    let fresh_window_is_base = fresh_window.as_raw() == STATE_LANE_WINDOW_BASE;
+    let fresh_window_visible = rine_types::windows::window_manager()
+        .get_window(fresh_window)
+        .is_some();
+    let stale_class_gone = rine_types::windows::window_class_registry()
+        .get("PrivateLaneClass")
+        .is_none();
+    rine_types::windows::window_class_registry().register(
+        "FreshLaneClass".into(),
+        rine_types::windows::WindowClass {
+            name: "FreshLaneClass".into(),
+            style: 0,
+            wnd_proc: 0,
+            cls_extra: 0,
+            wnd_extra: 0,
+            instance: 0,
+            icon: 0,
+            cursor: 0,
+            background: 0,
+            menu_name: None,
+            icon_sm: 0,
+        },
+    );
+    let fresh_class_registered = rine_types::windows::window_class_registry()
+        .get("FreshLaneClass")
+        .is_some();
+    let (fresh_pen, fresh_pen_visible, stale_pens_gone) = {
+        let mut state = rine_common_gdi32::host_gdi_state_cell().lock().unwrap();
+        // No private pen row may have crossed into the run's table. The
+        // bundle's table is still empty at this probe, so deleting the
+        // private pens — allocated at the handle base too — answers
+        // false, whatever the run allocates beside them.
+        // SAFETY: the lane's fresh GDI table, deleting nothing it owns.
+        let gone = unsafe {
+            rine_common_gdi32::ops::delete_object(&mut state, dirty_pens.0)
+                == rine_types::errors::BOOL::FALSE
+                && rine_common_gdi32::ops::delete_object(&mut state, dirty_pens.1)
+                    == rine_types::errors::BOOL::FALSE
+        };
+        // SAFETY: the bundle's fresh GDI table, answering from the base.
+        let fresh_pen =
+            unsafe { rine_common_gdi32::ops::create_pen(&mut state, 0, 0, 0x0043_2233) };
+        // A second row lands right behind it, and deleting it answers
+        // true: the bundle's table holds its run's own rows.
+        // SAFETY: the lane's fresh GDI table only.
+        let fresh_visible = {
+            let second =
+                unsafe { rine_common_gdi32::ops::create_pen(&mut state, 0, 0, 0x0044_2233) };
+            unsafe {
+                rine_common_gdi32::ops::delete_object(&mut state, second)
+                    == rine_types::errors::BOOL::TRUE
+            }
+        };
+        (fresh_pen, fresh_visible, gone)
+    };
+    let fresh_pen_base = fresh_pen == rine_common_gdi32::GDI_HANDLE_BASE;
     // The row the private space holds answers nothing in the installed
     // table: the bundle inherits no private row, it only restarts its
     // counter at the same base. Probe before the bundle hands out its own
@@ -2879,6 +3049,44 @@ fn session_state_bundle_child_run() {
     // And with the bundle retired, the private cell answers its own spoof
     // again: the run's XP spoof never left the bundle (issue #89).
     let private_spoof_restored = rine_types::os::get_version().csd_version == "private-spoof";
+    // The window manager, class registry and GDI table retire the same
+    // way: the private spaces answer their own rows again, their counters
+    // continuing where the private rows left off — no row the run
+    // allocated in the bundle crossed back, and no fresh space restarted
+    // at the bases (issue #91).
+    let private_window_continues = {
+        let next = rine_types::windows::window_manager().create_window(
+            rine_types::windows::WindowState {
+                hwnd: rine_types::windows::HWND::NULL,
+                class_name: "Private".into(),
+                title: "third private window".into(),
+                style: 0,
+                ex_style: 0,
+                rect: rine_types::windows::Rect::default(),
+                client_rect: rine_types::windows::Rect::default(),
+                parent: rine_types::windows::HWND::NULL,
+                visible: false,
+                enabled: false,
+                wnd_proc: 0,
+                user_data: 0,
+                menu: None,
+                system_menu: None,
+            },
+        );
+        next.as_raw()
+    };
+    let private_class_restored = rine_types::windows::window_class_registry()
+        .get("PrivateLaneClass")
+        .is_some()
+        && rine_types::windows::window_class_registry()
+            .get("FreshLaneClass")
+            .is_none();
+    let private_gdi_continues = {
+        let mut state = rine_common_gdi32::host_gdi_state_cell().lock().unwrap();
+        // SAFETY: the private GDI table, back answering from its own
+        // counter.
+        unsafe { rine_common_gdi32::ops::create_pen(&mut state, 0, 0, 0x0045_2233) }
+    };
 
     let answers = std::fs::File::create(&answers_file).expect("the answers lane is writable");
     serde_json::to_writer(
@@ -2900,6 +3108,17 @@ fn session_state_bundle_child_run() {
             "fresh_heap_base": fresh_heap.as_raw(),
             "dirty_module_gone": dirty_module_gone,
             "fresh_module_handle": fresh_module_handle,
+            "stale_window_gone": stale_window_gone,
+            "fresh_window_is_base": fresh_window_is_base,
+            "fresh_window_visible": fresh_window_visible,
+            "stale_class_gone": stale_class_gone,
+            "fresh_class_registered": fresh_class_registered,
+            "fresh_pen_base": fresh_pen_base,
+            "fresh_pen_visible": fresh_pen_visible,
+            "stale_pens_gone": stale_pens_gone,
+            "private_window_continues": private_window_continues as u64,
+            "private_class_restored": private_class_restored,
+            "private_gdi_continues": private_gdi_continues as u64,
         }),
     )
     .expect("the answers serialize");
@@ -2932,11 +3151,12 @@ fn spawn_session_state_child(answers_file: &Path, home: &Path) -> std::process::
 /// The parent side: a process whose private runtime statics are dirty sees a
 /// first attempt that fails before claiming, then a second attempt that
 /// installs its bundle and answers fresh kernel handle values, TLS indices,
-/// region rows, the default heap, module rows and the spoofed Windows
-/// version — the bundle rides the claim, and the session that owns it retires
-/// it (issue #87, and issues #88 and #89 for the family rows).
+/// region rows, the default heap, module rows, the spoofed Windows version,
+/// and fresh window manager rows and GDI object handles through the bundle
+/// the session installed — the bundle rides the claim, and the session that
+/// owns it retires it (issue #87, and issues #88–#91 for the family rows).
 #[test]
-fn a_second_attempt_in_one_process_answers_fresh_kernel_handle_values_and_tls_indices() {
+fn a_second_attempt_in_one_process_answers_fresh_kernel_tls_windows_and_gdi_rows() {
     let lane = unique_temp_dir("embed-session-state-lane");
     let home = lane.join("home");
     std::fs::create_dir_all(&home).expect("a lane home");
@@ -3033,5 +3253,56 @@ fn a_second_attempt_in_one_process_answers_fresh_kernel_handle_values_and_tls_in
         answers["fresh_module_handle"].as_i64(),
         Some(0x0006_0000),
         "the installed bundle answers its own module row, stderr:\n{stderr}"
+    );
+    // The window manager, class registry and GDI/device-context table ride
+    // the bundle the same way (issue #91): no private row rides the run,
+    // the run's rows answer fresh from the tables' own bases, and the
+    // private spaces answer their own counters again when the session
+    // retires.
+    assert_eq!(
+        answers["stale_window_gone"], true,
+        "the installed bundle answers no private window row, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["fresh_window_is_base"], true,
+        "the installed bundle's window manager restarts its handle space at the base, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["fresh_window_visible"], true,
+        "the installed bundle answers its own window row, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["stale_class_gone"], true,
+        "the installed bundle's class registry answers no private class row, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["fresh_class_registered"], true,
+        "the installed bundle's class registry holds its run's own class row, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["fresh_pen_base"], true,
+        "the installed bundle's GDI table hands out its first handle at the base, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["fresh_pen_visible"], true,
+        "the installed bundle's GDI table holds its run's own object row, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["stale_pens_gone"], true,
+        "the installed bundle's GDI table answers no private object row, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["private_window_continues"].as_i64(),
+        Some((STATE_LANE_WINDOW_BASE + 2) as i64),
+        "the private window manager keeps its own counter across the run, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["private_class_restored"], true,
+        "the private class registry answers its own row again when the session retires, stderr:\n{stderr}"
+    );
+    assert_eq!(
+        answers["private_gdi_continues"].as_i64(),
+        Some((rine_common_gdi32::GDI_HANDLE_BASE + 2) as i64),
+        "the private GDI table keeps its own counter across the run, stderr:\n{stderr}"
     );
 }

@@ -1,3 +1,5 @@
+use std::sync::Mutex;
+
 use super::*;
 
 /// Per-window state tracked by the user32 implementation.

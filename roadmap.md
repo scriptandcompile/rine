@@ -40,7 +40,7 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
 | R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | the x86 run through the rine32 helper, then retiring baseline entries as the ported case's imports land |
-| R10 | **Per-session context** — the global registries move behind a session struct | `rine-types`, `rine-common-*`, `rine-runtime-core` | R7, R8 | R10d — the window and GDI registries the plugin images keep (issue #91); R10b and R10c — the session struct, the kernel-side families, and the dev bridge's per-session state provider (issues #87–89 and #90) — landed |
+| R10 | **Per-session context** — the global registries move behind a session struct | `rine-types`, `rine-common-*`, `rine-runtime-core` | R7, R8 | R10e — the environment store, the hermetic registry store, the clock and the CRT tables (issue #92), then lifting the run-claim guard and retiring the interim global-state rule (issue #93); R10b–R10d — the session struct, the kernel-side families, the dev bridge's per-session state provider, and the window and GDI registries the plugin images keep (issues #87–89, #90 and #91) — landed |
 | R11 | **Dashboard field maps** — PE headers and the fake TEB/PEB blocks name their bytes in the snapshot hex view | `rine-dev`, `rine`, `rine32` | R8 | loader computes the `{name, offset, size}` field list at map time |
 
 ## Ordering rationale

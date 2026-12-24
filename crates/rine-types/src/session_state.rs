@@ -66,8 +66,11 @@ impl TlsSlots {
 /// and accelerator APIs land their handles in, the TLS slot index space
 /// the `TlsAlloc`/`TlsFree` pair hands indices out of, and the family
 /// cells — [`SessionState::cell`] — the region table, default heap,
-/// module table and plugin image registry answer their rows from
-/// (issues #88 and #89, roadmap R10b).
+/// module table, plugin image registry, window manager and class
+/// registry, GDI/device-context table with its paint sessions,
+/// accelerator cache, registered-message table, control stores and
+/// dialog last-error cell answer their rows from (issues #88, #89 and
+/// #91, roadmap R10b and R10d).
 ///
 /// Owner: the `GuestSession` (GLOSSARY: session) that owns the run, and
 /// only while that session holds the run's claim on the process. A

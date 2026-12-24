@@ -13,7 +13,7 @@ use rine_common_gdi32::{
     get_logical_font_info, text_on_window_surface, window_surface_pixels,
 };
 use rine_types::windows::window_message;
-use rine_types::windows::{HWND, Rect, WINDOW_MANAGER, WindowState};
+use rine_types::windows::{HWND, Rect, window_manager, WindowState};
 
 pub(crate) struct ComposedFrame {
     pub(crate) width: u32,
@@ -26,7 +26,7 @@ pub(crate) struct ComposedFrame {
 /// draws the chrome of the visible child controls on top of it and returns
 /// the surface for the present path.
 pub(crate) fn compose_top_level_frame(hwnd: HWND) -> Option<ComposedFrame> {
-    let top_level = WINDOW_MANAGER.get_window(hwnd)?;
+    let top_level = window_manager().get_window(hwnd)?;
     // The surface is the client area the window's device contexts drew into,
     // so it is sized from the client rectangle — as `get_dc` and `begin_paint`
     // size it — never the window rectangle.
@@ -42,7 +42,7 @@ pub(crate) fn compose_top_level_frame(hwnd: HWND) -> Option<ComposedFrame> {
     // at the COLOR_WINDOW background.
     ensure_window_surface(hwnd.as_raw(), width, height);
 
-    for child in WINDOW_MANAGER.child_windows(hwnd) {
+    for child in window_manager().child_windows(hwnd) {
         if !child.visible {
             continue;
         }
@@ -216,8 +216,8 @@ mod tests {
         // surface, and the present composition shows them inside the
         // top-level frame.
         let _guard = TEST_MUTEX.lock().unwrap();
-        let top_level = WINDOW_MANAGER.create_window(top_level_state());
-        let child = WINDOW_MANAGER.create_window(child_state(top_level));
+        let top_level = window_manager().create_window(top_level_state());
+        let child = window_manager().create_window(child_state(top_level));
 
         unsafe {
             // Off-screen buffer: a memory DC with a selected bitmap, inked by
@@ -291,7 +291,7 @@ mod tests {
             );
         }
 
-        WINDOW_MANAGER.destroy_window(child);
-        WINDOW_MANAGER.destroy_window(top_level);
+        window_manager().destroy_window(child);
+        window_manager().destroy_window(top_level);
     }
 }

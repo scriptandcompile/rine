@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
 const REGISTERED_MESSAGE_MIN: u32 = 0xC000;
 const REGISTERED_MESSAGE_MAX: u32 = 0xFFFF;
@@ -33,14 +33,28 @@ impl RegisteredMessageTable {
 
 // Owner: the message-registration module, `RegisterWindowMessage`. The
 // table owns the registered-message id space; those ids join the message
-// space, not the kernel handle space. Process-wide today; per-session per
-// roadmap R10d.
-static REGISTERED_MESSAGES: LazyLock<Mutex<RegisteredMessageTable>> = LazyLock::new(|| {
-    Mutex::new(RegisteredMessageTable {
-        by_name: HashMap::new(),
-        next_id: REGISTERED_MESSAGE_MIN,
-    })
-});
+// space, not the kernel handle space. The run's session state bundle owns
+// the table (issue #91, roadmap R10d); the fallback where no host
+// accessor resolves is spelled out in
+// [`rine_types::session_state::state_cell`] (docs/singleton-inventory.md).
+struct RegisteredMessages {
+    table: Mutex<RegisteredMessageTable>,
+}
+
+impl Default for RegisteredMessages {
+    fn default() -> Self {
+        RegisteredMessages {
+            table: Mutex::new(RegisteredMessageTable {
+                by_name: HashMap::new(),
+                next_id: REGISTERED_MESSAGE_MIN,
+            }),
+        }
+    }
+}
+
+fn registered_messages() -> &'static RegisteredMessages {
+    rine_types::session_state::state_cell(RegisteredMessages::default)
+}
 
 /// Registers a new window message with the system and returns its message ID.
 ///
@@ -63,7 +77,7 @@ pub fn register_window_message(message_kind: &str) -> u32 {
         return 0;
     }
 
-    let mut table = REGISTERED_MESSAGES.lock().unwrap();
+    let mut table = registered_messages().table.lock().unwrap();
     table.register(message_kind)
 }
 

@@ -1,3 +1,5 @@
+use std::sync::{Condvar, Mutex};
+
 use super::*;
 
 /// A message queue helper for a single thread.

@@ -10,7 +10,7 @@ use crate::queue_core::THREAD_MESSAGE_QUEUE;
 /// Returns the HWND of the focused window, or HWND::NULL if no window
 /// in the calling thread's message queue has focus.
 pub fn get_focus() -> HWND {
-    WINDOW_MANAGER.get_focus()
+    window_manager().get_focus()
 }
 
 /// SetFocus — sets keyboard focus to the specified window.
@@ -21,7 +21,7 @@ pub fn get_focus() -> HWND {
 /// Returns the handle of the window that previously had focus, or
 /// HWND::NULL if there was no previously focused window.
 pub fn set_focus(hwnd: HWND) -> HWND {
-    let prev = WINDOW_MANAGER.set_focus(hwnd);
+    let prev = window_manager().set_focus(hwnd);
 
     THREAD_MESSAGE_QUEUE.with(|queue| {
         if !prev.is_null() {
@@ -69,11 +69,11 @@ pub fn set_focus(hwnd: HWND) -> HWND {
 /// `BOOL::TRUE` if the window was brought to the foreground, `BOOL::FALSE`
 /// if the HWND is NULL or does not refer to a valid window.
 pub fn set_foreground_window(hwnd: HWND) -> BOOL {
-    if hwnd.is_null() || WINDOW_MANAGER.get_window(hwnd).is_none() {
+    if hwnd.is_null() || window_manager().get_window(hwnd).is_none() {
         return BOOL::FALSE;
     }
 
-    let prev = WINDOW_MANAGER.set_foreground(hwnd);
+    let prev = window_manager().set_foreground(hwnd);
 
     THREAD_MESSAGE_QUEUE.with(|queue| {
         if !prev.is_null() {
@@ -147,7 +147,7 @@ pub fn get_last_active_popup(hwnd: HWND) -> HWND {
         return HWND::NULL;
     }
 
-    if let Some(state) = WINDOW_MANAGER.get_window(hwnd) {
+    if let Some(state) = window_manager().get_window(hwnd) {
         if state.style & window_style::WS_POPUP != 0 {
             return hwnd;
         }
@@ -155,7 +155,7 @@ pub fn get_last_active_popup(hwnd: HWND) -> HWND {
         return hwnd;
     }
 
-    let popup = WINDOW_MANAGER.get_last_active_popup(hwnd);
+    let popup = window_manager().get_last_active_popup(hwnd);
     if popup.is_null() {
         return hwnd;
     }
@@ -207,7 +207,7 @@ mod tests {
 
     fn reset_state() {
         set_focus(HWND::NULL);
-        WINDOW_MANAGER.set_foreground(HWND::NULL);
+        window_manager().set_foreground(HWND::NULL);
         drain_message_queue();
     }
 
@@ -224,10 +224,10 @@ mod tests {
     fn set_focus_returns_null_when_no_previous_focus() {
         let _guard = TEST_MUTEX.lock().unwrap();
         reset_state();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         assert_eq!(set_focus(hwnd), HWND::NULL);
         reset_state();
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -235,11 +235,11 @@ mod tests {
     fn set_focus_and_get_focus_roundtrip() {
         let _guard = TEST_MUTEX.lock().unwrap();
         reset_state();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         set_focus(hwnd);
         assert_eq!(get_focus(), hwnd);
         reset_state();
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -247,14 +247,14 @@ mod tests {
     fn set_focus_returns_previous_focus() {
         let _guard = TEST_MUTEX.lock().unwrap();
         reset_state();
-        let a = WINDOW_MANAGER.create_window(test_window_state());
-        let b = WINDOW_MANAGER.create_window(test_window_state());
+        let a = window_manager().create_window(test_window_state());
+        let b = window_manager().create_window(test_window_state());
         set_focus(a);
         let prev = set_focus(b);
         assert_eq!(prev, a);
         reset_state();
-        WINDOW_MANAGER.destroy_window(a);
-        WINDOW_MANAGER.destroy_window(b);
+        window_manager().destroy_window(a);
+        window_manager().destroy_window(b);
     }
 
     #[test]
@@ -262,13 +262,13 @@ mod tests {
     fn set_focus_null_clears_focus() {
         let _guard = TEST_MUTEX.lock().unwrap();
         reset_state();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         set_focus(hwnd);
         assert_eq!(get_focus(), hwnd);
         let prev = set_focus(HWND::NULL);
         assert_eq!(prev, hwnd);
         assert_eq!(get_focus(), HWND::NULL);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -285,7 +285,7 @@ mod tests {
     fn set_focus_posts_wm_setfocus_to_new_window() {
         let _guard = TEST_MUTEX.lock().unwrap();
         reset_state();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         set_focus(hwnd);
         let mut msg = Msg {
             hwnd: HWND::NULL,
@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(msg.hwnd, hwnd);
         assert_eq!(msg.message, window_message::WM_SETFOCUS);
         reset_state();
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -308,8 +308,8 @@ mod tests {
     fn set_focus_posts_wm_killfocus_to_previous_window() {
         let _guard = TEST_MUTEX.lock().unwrap();
         reset_state();
-        let a = WINDOW_MANAGER.create_window(test_window_state());
-        let b = WINDOW_MANAGER.create_window(test_window_state());
+        let a = window_manager().create_window(test_window_state());
+        let b = window_manager().create_window(test_window_state());
         set_focus(a);
         set_focus(b);
         let mut msgs: Vec<Msg> = Vec::new();
@@ -340,8 +340,8 @@ mod tests {
         assert!(killfocus.is_some());
         assert_eq!(killfocus.unwrap().hwnd, a);
         reset_state();
-        WINDOW_MANAGER.destroy_window(a);
-        WINDOW_MANAGER.destroy_window(b);
+        window_manager().destroy_window(a);
+        window_manager().destroy_window(b);
     }
 
     // -----------------------------------------------------------------------
@@ -370,10 +370,10 @@ mod tests {
     fn set_foreground_window_valid_hwnd_returns_true() {
         let _guard = TEST_MUTEX.lock().unwrap();
         reset_state();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         assert_eq!(set_foreground_window(hwnd), BOOL::TRUE);
         reset_state();
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -381,12 +381,12 @@ mod tests {
     fn set_foreground_window_updates_foreground_state() {
         let _guard = TEST_MUTEX.lock().unwrap();
         reset_state();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
-        assert_eq!(WINDOW_MANAGER.get_foreground(), HWND::NULL);
+        let hwnd = window_manager().create_window(test_window_state());
+        assert_eq!(window_manager().get_foreground(), HWND::NULL);
         set_foreground_window(hwnd);
-        assert_eq!(WINDOW_MANAGER.get_foreground(), hwnd);
+        assert_eq!(window_manager().get_foreground(), hwnd);
         reset_state();
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -394,8 +394,8 @@ mod tests {
     fn set_foreground_window_posts_messages_for_new_and_prev() {
         let _guard = TEST_MUTEX.lock().unwrap();
         reset_state();
-        let a = WINDOW_MANAGER.create_window(test_window_state());
-        let b = WINDOW_MANAGER.create_window(test_window_state());
+        let a = window_manager().create_window(test_window_state());
+        let b = window_manager().create_window(test_window_state());
 
         // Set a as foreground, drain its activation messages
         set_foreground_window(a);
@@ -459,8 +459,8 @@ mod tests {
         assert!(setfocus.is_some());
 
         reset_state();
-        WINDOW_MANAGER.destroy_window(a);
-        WINDOW_MANAGER.destroy_window(b);
+        window_manager().destroy_window(a);
+        window_manager().destroy_window(b);
     }
 
     // -----------------------------------------------------------------------
@@ -491,9 +491,9 @@ mod tests {
         reset_state();
         let mut state = test_window_state();
         state.style = window_style::WS_POPUP;
-        let hwnd = WINDOW_MANAGER.create_window(state);
+        let hwnd = window_manager().create_window(state);
         assert_eq!(get_last_active_popup(hwnd), hwnd);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -501,9 +501,9 @@ mod tests {
     fn get_last_active_popup_no_popup_returns_self() {
         let _guard = TEST_MUTEX.lock().unwrap();
         reset_state();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         assert_eq!(get_last_active_popup(hwnd), hwnd);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -511,15 +511,15 @@ mod tests {
     fn get_last_active_popup_returns_recorded_popup() {
         let _guard = TEST_MUTEX.lock().unwrap();
         reset_state();
-        let owner = WINDOW_MANAGER.create_window(test_window_state());
+        let owner = window_manager().create_window(test_window_state());
         let mut popup_state = test_window_state();
         popup_state.parent = owner;
-        let popup = WINDOW_MANAGER.create_window(popup_state);
-        WINDOW_MANAGER.record_popup_activation(popup);
+        let popup = window_manager().create_window(popup_state);
+        window_manager().record_popup_activation(popup);
         assert_eq!(get_last_active_popup(owner), popup);
         reset_state();
-        WINDOW_MANAGER.destroy_window(owner);
-        WINDOW_MANAGER.destroy_window(popup);
+        window_manager().destroy_window(owner);
+        window_manager().destroy_window(popup);
     }
 
     #[test]
@@ -527,20 +527,20 @@ mod tests {
     fn get_last_active_popup_returns_most_recent_popup() {
         let _guard = TEST_MUTEX.lock().unwrap();
         reset_state();
-        let owner = WINDOW_MANAGER.create_window(test_window_state());
+        let owner = window_manager().create_window(test_window_state());
         let mut state_a = test_window_state();
         state_a.parent = owner;
-        let popup_a = WINDOW_MANAGER.create_window(state_a);
+        let popup_a = window_manager().create_window(state_a);
         let mut state_b = test_window_state();
         state_b.parent = owner;
-        let popup_b = WINDOW_MANAGER.create_window(state_b);
-        WINDOW_MANAGER.record_popup_activation(popup_a);
-        WINDOW_MANAGER.record_popup_activation(popup_b);
+        let popup_b = window_manager().create_window(state_b);
+        window_manager().record_popup_activation(popup_a);
+        window_manager().record_popup_activation(popup_b);
         assert_eq!(get_last_active_popup(owner), popup_b);
         reset_state();
-        WINDOW_MANAGER.destroy_window(owner);
-        WINDOW_MANAGER.destroy_window(popup_a);
-        WINDOW_MANAGER.destroy_window(popup_b);
+        window_manager().destroy_window(owner);
+        window_manager().destroy_window(popup_a);
+        window_manager().destroy_window(popup_b);
     }
 
     #[test]
@@ -548,13 +548,13 @@ mod tests {
     fn get_last_active_popup_owner_without_popup_records_not_affected() {
         let _guard = TEST_MUTEX.lock().unwrap();
         reset_state();
-        let owner = WINDOW_MANAGER.create_window(test_window_state());
+        let owner = window_manager().create_window(test_window_state());
         let popup_state = test_window_state();
         // Not setting parent — this popup is not owned by `owner`
-        let _popup = WINDOW_MANAGER.create_window(popup_state);
+        let _popup = window_manager().create_window(popup_state);
         assert_eq!(get_last_active_popup(owner), owner);
-        WINDOW_MANAGER.destroy_window(owner);
-        WINDOW_MANAGER.destroy_window(_popup);
+        window_manager().destroy_window(owner);
+        window_manager().destroy_window(_popup);
     }
 
     #[test]
@@ -562,9 +562,9 @@ mod tests {
     fn set_foreground_window_sets_foreground_and_posts_to_one_window() {
         let _guard = TEST_MUTEX.lock().unwrap();
         reset_state();
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         assert_eq!(set_foreground_window(hwnd), BOOL::TRUE);
-        assert_eq!(WINDOW_MANAGER.get_foreground(), hwnd);
+        assert_eq!(window_manager().get_foreground(), hwnd);
 
         // Drain and collect messages — should include activation for hwnd
         let mut has_activate = false;
@@ -605,6 +605,6 @@ mod tests {
         );
 
         reset_state();
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 }

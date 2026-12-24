@@ -124,12 +124,17 @@ impl GdiState {
     }
 }
 
-// Owner: the host binary's accessor cell — the one GDI/device-context
-// handle space the module header names, shared across host and provider
-// images. Process-wide today; per-session per roadmap R10d.
-static LOCAL_GDI_STATE: OnceLock<Mutex<GdiState>> = OnceLock::new();
+// Owner: the run's session state bundle — the one GDI/device-context handle
+// space the module header names, shared across host and provider images
+// through the single accessor seam below (issue #91, roadmap R10d;
+// docs/singleton-inventory.md).
 
-/// The one [`GdiState`] for this process.
+/// The one [`GdiState`] the active session's run reaches through the
+/// accessor seam below. While a session owns the run, the seam answers
+/// from the run's bundle cell. Where no session bundle is installed — in
+/// unit tests and statically linked tools — this image keeps its own
+/// private bundle's cell instead, the fallback
+/// [`state_cell`](rine_types::session_state::state_cell) documents.
 ///
 /// The loader dlopens each reimplemented DLL as its own shared object, so a
 /// plain static would give every DLL image a private copy — and `GetDC`
@@ -137,31 +142,47 @@ static LOCAL_GDI_STATE: OnceLock<Mutex<GdiState>> = OnceLock::new();
 /// image. The host binaries (rine, rine32) link with `--export-dynamic` and
 /// export a `rine_gdi_state_acquire` accessor; every provider image
 /// resolves its state through that symbol, so host and providers share one
-/// DC table and one handle allocator. Without the symbol (unit tests,
-/// statically linked tools) this image keeps its own state instead.
+/// DC table and one handle allocator — one accessor cell across the plugin
+/// boundary, now answering from the session's bundle (issue #91, roadmap
+/// R10d). Without the symbol (unit tests, statically linked tools) this
+/// image keeps its own state instead.
 ///
 /// The accessor must point at a [`GdiState`] built by the same build of this
 /// crate. The workspace always builds the host and every provider together,
 /// so their layouts agree — the same guarantee the dynamic-provider
 /// descriptor ABI relies on.
 pub fn host_gdi_state_cell() -> &'static Mutex<GdiState> {
-    LOCAL_GDI_STATE.get_or_init(|| Mutex::new(GdiState::default()))
+    rine_types::session_state::state_cell(|| Mutex::new(GdiState::default()))
 }
 
 fn gdi_state() -> &'static Mutex<GdiState> {
-    // Owner: this image's resolved pointer to the host's `GdiState` cell —
-    // the accessor seam over the owner cell, not a state row; already
-    // threaded.
-    static SHARED: OnceLock<Option<&'static Mutex<GdiState>>> = OnceLock::new();
-    match *SHARED.get_or_init(locate_host_gdi_state) {
-        Some(shared) => shared,
-        None => host_gdi_state_cell(),
+    // Owner: this image's resolved pointer to the host's
+    // `rine_gdi_state_acquire` accessor — the accessor seam over the owner
+    // cell, not a state row; already threaded. The cell address itself is
+    // *not* cached: the accessor is called on each use, so the answer
+    // follows the installed session.
+    if let Some(acquire) = host_gdi_state_accessor() {
+        let cell = acquire();
+        if !cell.is_null() {
+            // SAFETY: the accessor hands out the address of a cell its
+            // owner keeps alive while installed, and an installed cell
+            // lives until the owning session retires it.
+            return unsafe { &*cell };
+        }
     }
+    host_gdi_state_cell()
 }
 
-/// Looks up the host binary's `rine_gdi_state_acquire` accessor (issue #2).
+/// This image's resolved pointer to the host's `rine_gdi_state_acquire`
+/// accessor (issue #2) — resolved once, called on each use so the cell the
+/// provider reads follows the installed session (issue #91, roadmap R10d).
+fn host_gdi_state_accessor() -> Option<extern "C" fn() -> *const Mutex<GdiState>> {
+    static LOCATED: OnceLock<Option<extern "C" fn() -> *const Mutex<GdiState>>> = OnceLock::new();
+    *LOCATED.get_or_init(locate_host_gdi_state)
+}
+
 #[cfg(unix)]
-fn locate_host_gdi_state() -> Option<&'static Mutex<GdiState>> {
+fn locate_host_gdi_state() -> Option<extern "C" fn() -> *const Mutex<GdiState>> {
     let symbol = std::ffi::CString::new("rine_gdi_state_acquire").ok()?;
     // SAFETY: `symbol` is a valid NUL-terminated C string; a null return is
     // the ordinary "no host accessor here" answer.
@@ -176,12 +197,11 @@ fn locate_host_gdi_state() -> Option<&'static Mutex<GdiState>> {
     }
     // SAFETY: the host-export contract above pins the accessor's signature.
     let acquire: extern "C" fn() -> *const Mutex<GdiState> = unsafe { std::mem::transmute(found) };
-    let state = acquire();
-    (!state.is_null()).then(|| unsafe { &*state })
+    Some(acquire)
 }
 
 #[cfg(not(unix))]
-fn locate_host_gdi_state() -> Option<&'static Mutex<GdiState>> {
+fn locate_host_gdi_state() -> Option<extern "C" fn() -> *const Mutex<GdiState>> {
     None
 }
 

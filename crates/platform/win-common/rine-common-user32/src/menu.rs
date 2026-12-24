@@ -1,6 +1,6 @@
 use rine_types::errors::BOOL;
 use rine_types::handles::HMENU;
-use rine_types::windows::{HWND, WINDOW_MANAGER};
+use rine_types::windows::{HWND, window_manager};
 
 use tracing::warn;
 
@@ -119,7 +119,7 @@ pub fn get_sub_menu(_handle_menu: HMENU, _position: u32) -> Option<HMENU> {
 /// `SetMenu` do not populate this field, so this function will typically return `None` until
 /// those code paths are wired up to store the menu handle.
 pub fn get_menu(handle_window: HWND) -> Option<HMENU> {
-    WINDOW_MANAGER
+    window_manager()
         .get_window(handle_window)
         .and_then(|state| state.menu)
 }
@@ -155,7 +155,7 @@ pub fn get_system_menu(handle_window: HWND, revert: bool) -> Option<HMENU> {
         );
         return None;
     }
-    WINDOW_MANAGER
+    window_manager()
         .get_window(handle_window)
         .and_then(|state| state.system_menu)
 }
@@ -225,9 +225,9 @@ mod tests {
 
     #[test]
     fn get_menu_returns_none_when_no_menu() {
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         assert_eq!(get_menu(hwnd), None);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -237,9 +237,9 @@ mod tests {
             menu: Some(menu_handle),
             ..test_window_state()
         };
-        let hwnd = WINDOW_MANAGER.create_window(state);
+        let hwnd = window_manager().create_window(state);
         assert_eq!(get_menu(hwnd), Some(menu_handle));
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -256,9 +256,9 @@ mod tests {
 
     #[test]
     fn get_system_menu_returns_none_when_not_set() {
-        let hwnd = WINDOW_MANAGER.create_window(test_window_state());
+        let hwnd = window_manager().create_window(test_window_state());
         assert_eq!(get_system_menu(hwnd, false), None);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -268,9 +268,9 @@ mod tests {
             system_menu: Some(system_menu),
             ..test_window_state()
         };
-        let hwnd = WINDOW_MANAGER.create_window(state);
+        let hwnd = window_manager().create_window(state);
         assert_eq!(get_system_menu(hwnd, false), Some(system_menu));
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     #[test]
@@ -280,9 +280,9 @@ mod tests {
             system_menu: Some(system_menu),
             ..test_window_state()
         };
-        let hwnd = WINDOW_MANAGER.create_window(state);
+        let hwnd = window_manager().create_window(state);
         assert_eq!(get_system_menu(hwnd, true), None);
-        WINDOW_MANAGER.destroy_window(hwnd);
+        window_manager().destroy_window(hwnd);
     }
 
     // ── check_menu_item (stub) ─────────────────────────────────────
