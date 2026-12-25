@@ -31,9 +31,14 @@
  * attribute inline instead. The STANDALONE main's color block also probes the
  * console mode: this toolchain's winbase.h does not chain the wincon.h that
  * names those calls, so the port chains winnt.h (for wincon.h's own
- * LF_FACESIZE), then wingdi.h and wincon.h, themselves. Recorded in
+ * LF_FACESIZE), then wingdi.h and wincon.h, themselves. The chain's
+ * wine/debug.h also spells <stdio.h>, which the STANDALONE main's
+ * tally block calls sprintf through: without it MinGW declares the
+ * call implicitly, and the link imports msvcrt's sprintf — an import
+ * the registry never bound (issue #97). Recorded in
  * conformance/wine/README.md. */
 #if defined(__MINGW32__)
+#include <stdio.h>
 #include <winnt.h>
 #include <wingdi.h>
 #include <wincon.h>

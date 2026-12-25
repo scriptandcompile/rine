@@ -1,10 +1,10 @@
 # Vendored Wine sources — provenance and license audit
 
-This directory carries the one ported case of the differential lane that is
-not synthetic: Wine's own thread test suite, vendored from upstream under a
-license audit recorded **before** the bytes were copied in (issue #83,
-roadmap R9c). Everything here stays under the licenses the upstream files
-carry; the audit notes below are the provenance record.
+This directory carries the differential lane's ports of Wine's own test
+suites: `thread.c` (issue #83, roadmap R9c) and `power.c` (issue #97,
+roadmap R9g), each vendored from upstream under a license audit recorded
+**before** its bytes landed. Everything here stays under the licenses the
+upstream files carry; the audit notes below are the provenance record.
 
 ## Upstream pin
 
@@ -22,18 +22,19 @@ carry; the audit notes below are the provenance record.
 
 ## License audit — recorded before vendoring
 
-Both files were fetched from the pinned tag's raw URLs
+Every file was fetched from the pinned tag's raw URLs
 (`https://gitlab.winehq.org/wine/wine/-/raw/wine-10.0/<path>`), hashed
-as fetched, and read through for licensing before any copy landed here:
+as fetched, and read through for licensing before any copy landed here: 
 
 | Upstream path (wine-10.0) | sha256 of upstream bytes | License notice in file | Vendored as |
 | --- | --- | --- | --- |
 | `dlls/kernel32/tests/thread.c` | `4252b073f2e14dd3b23856e5eb22a7e15b4c451d78d7c0bb8300229547d3b1c1` | GNU LGPL 2.1-or-later, `Copyright 2002 Geoffrey Hausheer` | `thread.c` |
 | `include/wine/test.h` | `5c9519b4a787e091b2dc1ee5e6199d2b70b9bc2b1a66802e20d595e5283c149e` | GNU LGPL 2.1-or-later, `Copyright (C) 2002 Alexandre Julliard` | `include/wine/test.h` |
+| `dlls/kernel32/tests/power.c` | `ccbdb76fd62b769dcff2b41d3e825dc1406f021c47153362f30f06f57134da96` | GNU LGPL 2.1-or-later, `Copyright (c) 2019 Alex Henrie` | `power.c` |
 
-Neither file carries a non-LGPL sub-notice, export clause, or attribution
-rider; both are plain LGPL-2.1-or-later library text, pure ASCII, and
-neither imports any non-LGPL code the port needs. The vendored copies keep
+No file carries a non-LGPL sub-notice, export clause, or attribution
+rider; every one is plain LGPL-2.1-or-later library text, pure ASCII, and
+none imports any non-LGPL code the port needs. The vendored copies keep
 the upstream LGPL 2.1 headers untouched at the top of each file.
 
 ## Port notes — compile guards and trims
@@ -43,7 +44,7 @@ headers. Against this harness's MinGW cross-toolchain
 (`x86_64-w64-mingw32-gcc`), each deviation sits behind an
 `#if defined(__MINGW32__)` / `#if !defined(__MINGW32__)` guard whose
 comment names this issue. Every guard is anchored below; no other line of
-either file differs from upstream.
+any vendored file differs from upstream.
 
 ### `include/wine/test.h` — one guard, line 29
 
@@ -53,7 +54,14 @@ port defines the attribute inline and chains `winnt.h`/`wingdi.h`/
 `wincon.h` instead — `wincon.h` is where this toolchain's `STANDALONE`
 main's console-color block gets `ENABLE_PROCESSED_OUTPUT` and
 `ENABLE_VIRTUAL_TERMINAL_PROCESSING`, and `wincon.h` needs `winnt.h` and
-`wingdi.h` (for `LF_FACESIZE`) in front of it.
+`wingdi.h` (for `LF_FACESIZE`) in front of it. The chain carries
+`<stdio.h>` as well (issue #97): `wine/debug.h` spells it upstream, and
+the `STANDALONE` framework's elapsed-time block calls `sprintf`. Without
+the prototype MinGW declares the call implicitly, the cross-link then
+imports msvcrt's `sprintf` as a DLL import — a name the registry has
+never answered, so the case dies at load. With the prototype in scope
+the same cross-build links the print helper statically instead, and the
+import table comes out inside the set rine already binds.
 
 ### `thread.c` — trims where MinGW's w32api spells no name
 
@@ -93,6 +101,13 @@ Wine-private spellings MinGW does not declare, per site:
 Trimmed tests are trimmed at their **call sites** in the
 `START_TEST(thread)` body as well as their definitions, so the test list
 the framework `main()` drives stays consistent with what's compiled.
+
+### `power.c` — no guards, no trims
+
+`power.c` lands byte-for-byte upstream: the header guard above covers the
+MinGW gaps in its `#include "wine/test.h"`, and the file spells no
+Wine-private name w32api leaves undeclared, so the cross-build answers it
+with zero warnings.
 
 ## How the port runs in the lane
 

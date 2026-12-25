@@ -761,15 +761,19 @@ fn differential_lane_diffs_each_built_case() {
             } else {
                 None
             };
-            // The vendored Wine case (issue #83) rides the framework main its
-            // vendored `wine/test.h` carries: like every Wine-native test binary,
-            // it takes its registered test name as a guest argument, and both
-            // engines have to hear the same argv to answer the same lines.
-            let case_args: &[&str] = if name == "wine_thread" {
-                &["thread"]
-            } else {
-                &[]
-            };
+            // The vendored Wine cases (issue #83, roadmap R9c, then issue #97,
+            // roadmap R9g) ride the framework main their vendored `wine/test.h`
+            // carries: like every Wine-native test binary, each takes its
+            // registered test name as a guest argument, and both engines have
+            // to hear the same argv to answer the same lines. The exe is named
+            // for the port, so the name past the `wine_` prefix is the test the
+            // framework main runs: `wine_thread` runs `thread`, `wine_power`
+            // runs `power`.
+            let mut wine_case: Vec<&str> = Vec::new();
+            if let Some(test) = name.strip_prefix("wine_") {
+                wine_case.push(test);
+            }
+            let case_args: &[&str] = &wine_case;
             let mut rine_args: Vec<&str> = case_args.to_vec();
             let mut rine_envs: Vec<(&str, &str)> = Vec::new();
             // An x86 guest's dispatch target rides beside the run (issue #95):

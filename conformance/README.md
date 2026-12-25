@@ -18,8 +18,9 @@ the runner reads.
 ```
 
 Each `conformance/cases/*.c` becomes one `conformance/bin/x64/<name>.exe`
-and one `conformance/bin/x86/<name>.exe`, and so does the vendored Wine
-case `conformance/wine/thread.c` (`wine_thread.exe`). The lane **skips**
+and one `conformance/bin/x86/<name>.exe`, and so do the vendored Wine
+cases `conformance/wine/thread.c` (`wine_thread.exe`) and
+`conformance/wine/power.c` (`wine_power.exe`). The lane **skips**
 when the binaries were never built or when `wine` is absent from `PATH`
 — the optional-prerequisite skip the x86 helper lane already tells. The
 x86 cases skip without the i686 cross-compiler — the build script warns
@@ -115,21 +116,29 @@ A case must run unchanged under both engines:
 - A case that diverges on purpose needs a baseline entry beside it: without
   one the lane fails. Cut an entry only once the divergence is gone.
 
-## The vendored Wine case
+## The vendored Wine cases
 
-`conformance/wine/` carries the one non-synthetic case (issue #83, roadmap
-R9c): Wine's `dlls/kernel32/tests/thread.c` beside the `wine/test.h` test
-framework it builds against. The case is vendored from a pinned upstream
-tag, under a license audit recorded **before** the bytes landed; the
-provenance README and the compile guards and trims the MinGW cross-build
-needs live beside the sources. The vendored header's `STANDALONE`
-machinery (`START_TEST`, `ok()`, `broken()`, `todo_wine`, `win_skip`)
-drives the ported case, so the case's output lines are the framework's
-own and read identically on both engines. The lane passes the registered
-test name `thread` to both engines as a guest argument, and the port's
-first divergences ride the baseline like any other case's. The x86
-cross-build (issue #95) compiles the upstream `#ifdef __i386__` block
-too, so wine's x86 run of the case prints one more chatter line and
-exits 4 rather than 3; the extra line's baseline entry rides beside the
-others. The x86 entry's `ApiCall` rows read the helper runtime's
-follow-up stream.
+`conformance/wine/` carries the non-synthetic cases (issue #83, roadmap
+R9c, then issue #97, roadmap R9g): Wine's
+`dlls/kernel32/tests/{thread,power}.c` beside the `wine/test.h` test
+framework they both build against. Each case is vendored from a pinned
+upstream tag, under a license audit recorded **before** its bytes
+landed; the provenance README and the compile guards and trims the MinGW
+cross-build needs live beside the sources. The vendored header's
+`STANDALONE` machinery (`START_TEST`, `ok()`, `broken()`, `todo_wine`,
+`win_skip`) drives the ported cases, so the cases' output lines are the
+framework's own and read identically on both engines. The lane passes
+each registered test name (`thread`, `power`) to both engines as a guest
+argument, and each port's first divergences ride the baseline like any
+other case's. The x86 cross-build (issue #95) compiles the thread port's
+upstream `#ifdef __i386__` block too, so wine's x86 run of that case
+prints one more chatter line and exits 4 rather than 3; the extra line's
+baseline entry rides beside the others. The x86 entry's `ApiCall` rows
+read the helper runtime's follow-up stream.
+
+The power port is the lane's first case that **lands cleanly under
+rine**: once kernel32 answered `GetSystemPowerStatus` — the one import
+the case needed beyond what thread already bound — its five checks run
+and agree on both engines, which read the same host's power-supply
+class. The case's only baseline entry is the framework's tally line,
+whose `%04x:` prefix is each engine's own process id.

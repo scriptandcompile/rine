@@ -43,12 +43,15 @@ build_arch() {
         "$cc" -o "$bin_dir/${name}.exe" "$src" -I"$FIXTURE_SRC" -O1 -static -mconsole -lgdi32
     done < <(find "$SRC_DIR" -type f -name '*.c' -print0 | sort -z)
 
-    # The vendored Wine case (issue #83, roadmap R9c): the upstream source
-    # name compiles unchanged under the STANDALONE test-framework main the
-    # vendored wine/test.h carries. The exe is named for the port, so the
-    # lane and the baseline name it unambiguously beside the synthetic cases.
+    # The vendored Wine cases (issue #83, roadmap R9c, then issue #97,
+    # roadmap R9g): the upstream source names compile unchanged under the
+    # STANDALONE test-framework main the vendored wine/test.h carries. The
+    # exes are named for the ports, so the lane and the baseline name them
+    # unambiguously beside the synthetic cases.
     echo "  CC  [$arch] wine/thread.c -> $bin_dir/wine_thread.exe"
     "$cc" -o "$bin_dir/wine_thread.exe" "$REPO_ROOT/conformance/wine/thread.c" -I"$REPO_ROOT/conformance/wine/include" -DSTANDALONE -O1 -static -mconsole
+    echo "  CC  [$arch] wine/power.c -> $bin_dir/wine_power.exe"
+    "$cc" -o "$bin_dir/wine_power.exe" "$REPO_ROOT/conformance/wine/power.c" -I"$REPO_ROOT/conformance/wine/include" -DSTANDALONE -O1 -static -mconsole
 }
 
 build_arch x64 "$CC_X64"

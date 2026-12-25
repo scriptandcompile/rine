@@ -39,7 +39,7 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
-| R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | open as #97: picking the next vendored ports by the lane's own reports |
+| R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | next vendored ports stay picked by the lane's own reports (#97 landed the power port) |
 | R11 | **Dashboard field maps** — PE headers and the fake TEB/PEB blocks name their bytes in the snapshot hex view | `rine-dev`, `rine`, `rine32` | R8 | loader computes the `{name, offset, size}` field list at map time |
 
 ## Ordering rationale
@@ -275,6 +275,17 @@ engines' captures part at the first line, and the report's trace rows
 point the next coverage picks at the exports behind each divergence,
 including the `GetProcAddress`-on-ntdll rows the port calls without a
 guard.
+
+Landed as #97 (R9g): the lane's own report evidence picked the next vendored
+port — `dlls/kernel32/tests/power.c` was the candidate whose import table
+bound against the registry with a single gap, `GetSystemPowerStatus`. The
+port vendors byte-for-byte under the same license audit discipline, and
+kernel32 now answers `GetSystemPowerStatus` on both bitnesses from the
+host's power-supply class — the same sysfs class the reference engine
+reads — so the case's five checks agree line-for-line under both engines,
+and the one baseline entry names the framework tally line's per-process pid
+prefix. With the export landed, a vendored case loads and runs clean under
+rine for the first time.
 
 
 ### R10 — Per-session context

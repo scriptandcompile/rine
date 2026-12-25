@@ -87,3 +87,12 @@ wine_thread stdout/line-46
 wine_thread stdout/line-47
 wine_thread stdout/line-48
 wine_thread stdout/line-49
+
+# Vendored Wine power case (issue #97, roadmap R9g): both engines run the
+# five-check port clean, exit 0 both sides, and the checks agree because
+# both engines read the same host's power-supply class through the same
+# sysfs files. The lone stdout part is the framework's own tally line,
+# whose `%04x:` prefix is the process id the engine's host gave its
+# process — an environmental value, different on every run, never a
+# port gap. The entry pins that site as known-environmental.
+wine_power stdout/line-2

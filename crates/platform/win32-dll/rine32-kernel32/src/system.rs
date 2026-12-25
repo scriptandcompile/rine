@@ -1,7 +1,10 @@
-//! kernel32 system-information exports: `GetSystemInfo`, the `SYSTEM_INFO`
-//! block the guest reads before its first instruction lands.
+//! kernel32 system-information exports: `GetSystemInfo`, the
+//! `SYSTEM_INFO` block the guest reads before its first instruction
+//! lands, and `GetSystemPowerStatus` with its `SYSTEM_POWER_STATUS` block
+//! (issue #97, roadmap R9g).
 
 use rine_common_kernel32::system as common;
+use rine_types::errors::{BOOL, ERROR_INVALID_PARAMETER};
 
 /// The guest's `SYSTEM_INFO` block for this bitness.
 #[repr(C)]
@@ -60,4 +63,54 @@ pub unsafe extern "stdcall" fn GetSystemInfo(system_info: *mut SystemInfo) {
             processor_revision: values.processor_revision,
         };
     }
+}
+
+/// The guest's `SYSTEM_POWER_STATUS` block for this bitness.
+#[repr(C)]
+pub struct SystemPowerStatus {
+    pub ac_line_status: u8,
+    pub battery_flag: u8,
+    pub battery_life_percent: u8,
+    pub reserved: u8,
+    pub battery_life_time: u32,
+    pub battery_full_life_time: u32,
+}
+
+/// Report the system power status to the guest.
+///
+/// # Arguments
+/// * `power_status`: Receives the guest's `SYSTEM_POWER_STATUS` block.
+///
+/// # Safety
+/// `power_status` names a writable `SYSTEM_POWER_STATUS` block of this
+/// bitness, or null.
+///
+/// # Returns
+/// `BOOL::TRUE` once the block answers; `BOOL::FALSE` with
+/// `ERROR_INVALID_PARAMETER` named when `power_status` is null.
+///
+/// # Notes
+/// See [`common::system_power_status`]: the run's host power supplies
+/// answer, and a host naming no battery answers the same desktop block
+/// the reference engine answers on the same host.
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn GetSystemPowerStatus(power_status: *mut SystemPowerStatus) -> BOOL {
+    if power_status.is_null() {
+        rine_common_kernel32::process::set_last_error(ERROR_INVALID_PARAMETER);
+        return BOOL::FALSE;
+    }
+    let values = common::system_power_status();
+    unsafe {
+        *power_status = SystemPowerStatus {
+            ac_line_status: values.ac_line_status,
+            battery_flag: values.battery_flag,
+            battery_life_percent: values.battery_life_percent,
+            reserved: 0,
+            battery_life_time: values.battery_life_time,
+            battery_full_life_time: values.battery_full_life_time,
+        };
+    }
+    BOOL::TRUE
 }

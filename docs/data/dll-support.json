@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-25T01:19:09.665370+00:00",
+  "generatedAt": "2026-12-25T02:22:49.867479+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -457,7 +457,7 @@
     },
     {
       "name": "kernel32.dll",
-      "functionCount": 158,
+      "functionCount": 159,
       "functions": [
         {
           "name": "ActivateActCtx",
@@ -1340,6 +1340,19 @@
           "x86": {
             "status": "partial",
             "symbol": "system::GetSystemInfo",
+            "source": "kernel32 - system.rs"
+          }
+        },
+        {
+          "name": "GetSystemPowerStatus",
+          "x64": {
+            "status": "partial",
+            "symbol": "system::GetSystemPowerStatus",
+            "source": "kernel32 - system.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "system::GetSystemPowerStatus",
             "source": "kernel32 - system.rs"
           }
         },
@@ -4777,16 +4790,16 @@
     }
   ],
   "totals": {
-    "functions": 363,
+    "functions": 364,
     "x64": {
       "implemented": 124,
-      "partial": 200,
+      "partial": 201,
       "stubbed": 33,
       "unimplemented": 6
     },
     "x86": {
       "implemented": 124,
-      "partial": 202,
+      "partial": 203,
       "stubbed": 36,
       "unimplemented": 1
     }
