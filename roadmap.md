@@ -39,7 +39,7 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
-| R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | open as #96–#97: landing the thread port's imports and retiring its baseline entries, and the next port picks |
+| R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | open as #97: picking the next vendored ports by the lane's own reports |
 | R11 | **Dashboard field maps** — PE headers and the fake TEB/PEB blocks name their bytes in the snapshot hex view | `rine-dev`, `rine`, `rine32` | R8 | loader computes the `{name, offset, size}` field list at map time |
 
 ## Ordering rationale
@@ -258,6 +258,24 @@ the `stubbed` row. The rows speak the baseline's `<case>:<check site>`
 keys, so a filed coverage bug and a baseline entry line up on the same
 key, and the fallback-stub case names its `--config` file beside the
 report that quotes it.
+
+Landed as #96 (R9f): the vendored thread port loads under rine and reaches
+`main`. The imports the loader's load-time failure named — kernel32's
+threading-shape exports (`CreateRemoteThread`, the `SuspendThread`/
+`ResumeThread`/`TerminateThread` family, the actctx pair, the affinity and
+priority rows) and msvcrt's CRT-startup, stdio, string and math imports —
+resolve to registered exports on the kernel32 plugin and the msvcrt shim's
+thunk lane, each kernel32 row stamped with its maturity tag on the
+`ApiCall` trace. The case reaches its test only once the run names the
+guest's own argv: the session and the x86 helper publish the guest image
+path and the trailing arguments as the guest argv, and the CRT's `main`
+arrays, the `_wcmdln` cell and the `GetCommandLine*` pair read that row
+instead of the host's command line. The baseline entries stand — the two
+engines' captures part at the first line, and the report's trace rows
+point the next coverage picks at the exports behind each divergence,
+including the `GetProcAddress`-on-ntdll rows the port calls without a
+guard.
+
 
 ### R10 — Per-session context
 

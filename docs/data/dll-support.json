@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-21T02:04:47.894714+00:00",
+  "generatedAt": "2026-12-25T01:19:09.665370+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -457,8 +457,21 @@
     },
     {
       "name": "kernel32.dll",
-      "functionCount": 132,
+      "functionCount": 158,
       "functions": [
+        {
+          "name": "ActivateActCtx",
+          "x64": {
+            "status": "partial",
+            "symbol": "actctx::ActivateActCtx",
+            "source": "kernel32 - actctx.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "actctx::ActivateActCtx",
+            "source": "kernel32 - actctx.rs"
+          }
+        },
         {
           "name": "CloseHandle",
           "x64": {
@@ -470,6 +483,19 @@
             "status": "partial",
             "symbol": "file::CloseHandle",
             "source": "kernel32 - file.rs"
+          }
+        },
+        {
+          "name": "CreateActCtxW",
+          "x64": {
+            "status": "partial",
+            "symbol": "actctx::CreateActCtxW",
+            "source": "kernel32 - actctx.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "actctx::CreateActCtxW",
+            "source": "kernel32 - actctx.rs"
           }
         },
         {
@@ -577,6 +603,19 @@
           }
         },
         {
+          "name": "CreateRemoteThread",
+          "x64": {
+            "status": "partial",
+            "symbol": "thread::CreateRemoteThread",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::CreateRemoteThread",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
           "name": "CreateSemaphoreA",
           "x64": {
             "status": "partial",
@@ -613,6 +652,19 @@
             "status": "partial",
             "symbol": "thread::CreateThread",
             "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "DeactivateActCtx",
+          "x64": {
+            "status": "partial",
+            "symbol": "actctx::DeactivateActCtx",
+            "source": "kernel32 - actctx.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "actctx::DeactivateActCtx",
+            "source": "kernel32 - actctx.rs"
           }
         },
         {
@@ -655,6 +707,19 @@
           }
         },
         {
+          "name": "DuplicateHandle",
+          "x64": {
+            "status": "partial",
+            "symbol": "process::DuplicateHandle",
+            "source": "kernel32 - process.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "process::DuplicateHandle",
+            "source": "kernel32 - process.rs"
+          }
+        },
+        {
           "name": "EnterCriticalSection",
           "x64": {
             "status": "implemented",
@@ -678,6 +743,19 @@
             "status": "implemented",
             "symbol": "process::ExitProcess",
             "source": "kernel32 - process.rs"
+          }
+        },
+        {
+          "name": "ExitThread",
+          "x64": {
+            "status": "unimplemented",
+            "symbol": null,
+            "source": null
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::ExitThread",
+            "source": "kernel32 - thread.rs"
           }
         },
         {
@@ -847,6 +925,32 @@
             "status": "implemented",
             "symbol": "process::GetCommandLineW",
             "source": "kernel32 - process.rs"
+          }
+        },
+        {
+          "name": "GetConsoleMode",
+          "x64": {
+            "status": "partial",
+            "symbol": "console::GetConsoleMode",
+            "source": "kernel32 - console.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "console::GetConsoleMode",
+            "source": "kernel32 - console.rs"
+          }
+        },
+        {
+          "name": "GetCurrentActCtx",
+          "x64": {
+            "status": "partial",
+            "symbol": "actctx::GetCurrentActCtx",
+            "source": "kernel32 - actctx.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "actctx::GetCurrentActCtx",
+            "source": "kernel32 - actctx.rs"
           }
         },
         {
@@ -1123,6 +1227,19 @@
           }
         },
         {
+          "name": "GetProcessAffinityMask",
+          "x64": {
+            "status": "partial",
+            "symbol": "thread::GetProcessAffinityMask",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::GetProcessAffinityMask",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
           "name": "GetProcessHeap",
           "x64": {
             "status": "implemented",
@@ -1133,6 +1250,19 @@
             "status": "implemented",
             "symbol": "memory::GetProcessHeap",
             "source": "kernel32 - memory.rs"
+          }
+        },
+        {
+          "name": "GetProcessId",
+          "x64": {
+            "status": "partial",
+            "symbol": "process::GetProcessId",
+            "source": "kernel32 - process.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "process::GetProcessId",
+            "source": "kernel32 - process.rs"
           }
         },
         {
@@ -1201,6 +1331,19 @@
           }
         },
         {
+          "name": "GetSystemInfo",
+          "x64": {
+            "status": "partial",
+            "symbol": "system::GetSystemInfo",
+            "source": "kernel32 - system.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "system::GetSystemInfo",
+            "source": "kernel32 - system.rs"
+          }
+        },
+        {
           "name": "GetSystemTime",
           "x64": {
             "status": "implemented",
@@ -1224,6 +1367,58 @@
             "status": "implemented",
             "symbol": "date_time::GetSystemTimeAsFileTime",
             "source": "kernel32 - date_time.rs"
+          }
+        },
+        {
+          "name": "GetThreadContext",
+          "x64": {
+            "status": "unimplemented",
+            "symbol": null,
+            "source": null
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "thread::GetThreadContext",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "GetThreadPriority",
+          "x64": {
+            "status": "partial",
+            "symbol": "thread::GetThreadPriority",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::GetThreadPriority",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "GetThreadSelectorEntry",
+          "x64": {
+            "status": "unimplemented",
+            "symbol": null,
+            "source": null
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "thread::GetThreadSelectorEntry",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "GetThreadTimes",
+          "x64": {
+            "status": "partial",
+            "symbol": "thread::GetThreadTimes",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::GetThreadTimes",
+            "source": "kernel32 - thread.rs"
           }
         },
         {
@@ -1643,6 +1838,19 @@
           }
         },
         {
+          "name": "ReleaseActCtx",
+          "x64": {
+            "status": "partial",
+            "symbol": "actctx::ReleaseActCtx",
+            "source": "kernel32 - actctx.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "actctx::ReleaseActCtx",
+            "source": "kernel32 - actctx.rs"
+          }
+        },
+        {
           "name": "ReleaseMutex",
           "x64": {
             "status": "implemented",
@@ -1682,6 +1890,32 @@
           }
         },
         {
+          "name": "ResumeThread",
+          "x64": {
+            "status": "partial",
+            "symbol": "thread::ResumeThread",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::ResumeThread",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "SetConsoleMode",
+          "x64": {
+            "status": "partial",
+            "symbol": "console::SetConsoleMode",
+            "source": "kernel32 - console.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "console::SetConsoleMode",
+            "source": "kernel32 - console.rs"
+          }
+        },
+        {
           "name": "SetEnvironmentVariableA",
           "x64": {
             "status": "implemented",
@@ -1705,6 +1939,19 @@
             "status": "implemented",
             "symbol": "environment::SetEnvironmentVariableW",
             "source": "kernel32 - environment.rs"
+          }
+        },
+        {
+          "name": "SetErrorMode",
+          "x64": {
+            "status": "partial",
+            "symbol": "process::SetErrorMode",
+            "source": "kernel32 - process.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "process::SetErrorMode",
+            "source": "kernel32 - process.rs"
           }
         },
         {
@@ -1747,6 +1994,58 @@
           }
         },
         {
+          "name": "SetThreadAffinityMask",
+          "x64": {
+            "status": "partial",
+            "symbol": "thread::SetThreadAffinityMask",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::SetThreadAffinityMask",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "SetThreadContext",
+          "x64": {
+            "status": "unimplemented",
+            "symbol": null,
+            "source": null
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "thread::SetThreadContext",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "SetThreadIdealProcessor",
+          "x64": {
+            "status": "partial",
+            "symbol": "thread::SetThreadIdealProcessor",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::SetThreadIdealProcessor",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "SetThreadPriority",
+          "x64": {
+            "status": "partial",
+            "symbol": "thread::SetThreadPriority",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::SetThreadPriority",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
           "name": "SetUnhandledExceptionFilter",
           "x64": {
             "status": "partial",
@@ -1773,6 +2072,19 @@
           }
         },
         {
+          "name": "SuspendThread",
+          "x64": {
+            "status": "partial",
+            "symbol": "thread::SuspendThread",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::SuspendThread",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
           "name": "TerminateProcess",
           "x64": {
             "status": "partial",
@@ -1783,6 +2095,19 @@
             "status": "partial",
             "symbol": "process::TerminateProcess",
             "source": "kernel32 - process.rs"
+          }
+        },
+        {
+          "name": "TerminateThread",
+          "x64": {
+            "status": "partial",
+            "symbol": "thread::TerminateThread",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::TerminateThread",
+            "source": "kernel32 - thread.rs"
           }
         },
         {
@@ -1926,6 +2251,19 @@
             "status": "implemented",
             "symbol": "thread::WaitForSingleObject",
             "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "WideCharToMultiByte",
+          "x64": {
+            "status": "partial",
+            "symbol": "strings::WideCharToMultiByte",
+            "source": "kernel32 - strings.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "strings::WideCharToMultiByte",
+            "source": "kernel32 - strings.rs"
           }
         },
         {
@@ -2179,7 +2517,7 @@
     },
     {
       "name": "msvcrt.dll",
-      "functionCount": 50,
+      "functionCount": 67,
       "functions": [
         {
           "name": "__C_specific_handler",
@@ -2257,6 +2595,19 @@
             "status": "implemented",
             "symbol": "crt_support::__iob_func",
             "source": "msvcrt - crt_support.rs"
+          }
+        },
+        {
+          "name": "__mb_cur_max",
+          "x64": {
+            "status": "unimplemented",
+            "symbol": null,
+            "source": null
+          },
+          "x86": {
+            "status": "unimplemented",
+            "symbol": "stdio::__mb_cur_max",
+            "source": "msvcrt - stdio.rs"
           }
         },
         {
@@ -2364,6 +2715,19 @@
           }
         },
         {
+          "name": "_assert",
+          "x64": {
+            "status": "partial",
+            "symbol": "crt_support::_assert",
+            "source": "msvcrt - crt_support.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "crt_support::_assert",
+            "source": "msvcrt - crt_support.rs"
+          }
+        },
+        {
           "name": "_cexit",
           "x64": {
             "status": "implemented",
@@ -2377,6 +2741,19 @@
           }
         },
         {
+          "name": "_clearfp",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "crt_support::_clearfp",
+            "source": "msvcrt - crt_support.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "crt_support::_clearfp",
+            "source": "msvcrt - crt_support.rs"
+          }
+        },
+        {
           "name": "_commode",
           "x64": {
             "status": "implemented",
@@ -2386,6 +2763,19 @@
           "x86": {
             "status": "implemented",
             "symbol": "crt_support::_commode",
+            "source": "msvcrt - crt_support.rs"
+          }
+        },
+        {
+          "name": "_control87",
+          "x64": {
+            "status": "partial",
+            "symbol": "crt_support::_control87",
+            "source": "msvcrt - crt_support.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "crt_support::_control87",
             "source": "msvcrt - crt_support.rs"
           }
         },
@@ -2403,6 +2793,19 @@
           }
         },
         {
+          "name": "_fileno",
+          "x64": {
+            "status": "implemented",
+            "symbol": "stdio::_fileno",
+            "source": "msvcrt - stdio.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "stdio::_fileno",
+            "source": "msvcrt - stdio.rs"
+          }
+        },
+        {
           "name": "_fmode",
           "x64": {
             "status": "implemented",
@@ -2412,6 +2815,19 @@
           "x86": {
             "status": "implemented",
             "symbol": "crt_support::_fmode",
+            "source": "msvcrt - crt_support.rs"
+          }
+        },
+        {
+          "name": "_get_osfhandle",
+          "x64": {
+            "status": "partial",
+            "symbol": "crt_support::_get_osfhandle",
+            "source": "msvcrt - crt_support.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "crt_support::_get_osfhandle",
             "source": "msvcrt - crt_support.rs"
           }
         },
@@ -2455,6 +2871,32 @@
           }
         },
         {
+          "name": "_isatty",
+          "x64": {
+            "status": "implemented",
+            "symbol": "crt_support::_isatty",
+            "source": "msvcrt - crt_support.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "crt_support::_isatty",
+            "source": "msvcrt - crt_support.rs"
+          }
+        },
+        {
+          "name": "_isnan",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "math::_isnan",
+            "source": "msvcrt - math.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "math::_isnan",
+            "source": "msvcrt - math.rs"
+          }
+        },
+        {
           "name": "_lock",
           "x64": {
             "status": "implemented",
@@ -2478,6 +2920,19 @@
             "status": "implemented",
             "symbol": "crt_support::_onexit",
             "source": "msvcrt - crt_support.rs"
+          }
+        },
+        {
+          "name": "_strdup",
+          "x64": {
+            "status": "implemented",
+            "symbol": "string::_strdup",
+            "source": "msvcrt - string.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "string::_strdup",
+            "source": "msvcrt - string.rs"
           }
         },
         {
@@ -2520,6 +2975,32 @@
           }
         },
         {
+          "name": "acos",
+          "x64": {
+            "status": "implemented",
+            "symbol": "math::acos",
+            "source": "msvcrt - math.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "math::acos",
+            "source": "msvcrt - math.rs"
+          }
+        },
+        {
+          "name": "atoi",
+          "x64": {
+            "status": "implemented",
+            "symbol": "stdlib::atoi",
+            "source": "msvcrt - stdlib.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "stdlib::atoi",
+            "source": "msvcrt - stdlib.rs"
+          }
+        },
+        {
           "name": "calloc",
           "x64": {
             "status": "implemented",
@@ -2546,6 +3027,19 @@
           }
         },
         {
+          "name": "fflush",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "stdio::fflush",
+            "source": "msvcrt - stdio.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "stdio::fflush",
+            "source": "msvcrt - stdio.rs"
+          }
+        },
+        {
           "name": "fprintf",
           "x64": {
             "status": "partial",
@@ -2555,6 +3049,19 @@
           "x86": {
             "status": "partial",
             "symbol": "stdio::fprintf",
+            "source": "msvcrt - stdio.rs"
+          }
+        },
+        {
+          "name": "fputc",
+          "x64": {
+            "status": "implemented",
+            "symbol": "stdio::fputc",
+            "source": "msvcrt - stdio.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "stdio::fputc",
             "source": "msvcrt - stdio.rs"
           }
         },
@@ -2715,6 +3222,32 @@
           }
         },
         {
+          "name": "setlocale",
+          "x64": {
+            "status": "unimplemented",
+            "symbol": null,
+            "source": null
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "locale::setlocale",
+            "source": "msvcrt - locale.rs"
+          }
+        },
+        {
+          "name": "setvbuf",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "stdio::setvbuf",
+            "source": "msvcrt - stdio.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "stdio::setvbuf",
+            "source": "msvcrt - stdio.rs"
+          }
+        },
+        {
           "name": "signal",
           "x64": {
             "status": "implemented",
@@ -2751,6 +3284,19 @@
             "status": "implemented",
             "symbol": "stdlib::srand",
             "source": "msvcrt - stdlib.rs"
+          }
+        },
+        {
+          "name": "strchr",
+          "x64": {
+            "status": "implemented",
+            "symbol": "string::strchr",
+            "source": "msvcrt - string.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "string::strchr",
+            "source": "msvcrt - string.rs"
           }
         },
         {
@@ -2802,6 +3348,19 @@
           "x86": {
             "status": "implemented",
             "symbol": "string::strncmp",
+            "source": "msvcrt - string.rs"
+          }
+        },
+        {
+          "name": "strrchr",
+          "x64": {
+            "status": "implemented",
+            "symbol": "string::strrchr",
+            "source": "msvcrt - string.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "string::strrchr",
             "source": "msvcrt - string.rs"
           }
         },
@@ -4218,18 +4777,18 @@
     }
   ],
   "totals": {
-    "functions": 320,
+    "functions": 363,
     "x64": {
-      "implemented": 116,
-      "partial": 175,
-      "stubbed": 29,
-      "unimplemented": 0
+      "implemented": 124,
+      "partial": 200,
+      "stubbed": 33,
+      "unimplemented": 6
     },
     "x86": {
-      "implemented": 116,
-      "partial": 175,
-      "stubbed": 29,
-      "unimplemented": 0
+      "implemented": 124,
+      "partial": 202,
+      "stubbed": 36,
+      "unimplemented": 1
     }
   }
 }

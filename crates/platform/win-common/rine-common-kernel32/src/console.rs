@@ -56,3 +56,51 @@ pub unsafe fn write_console(handle: HANDLE, text: &str, chars_written: *mut u32)
         BOOL::TRUE
     }
 }
+
+/// Read a console handle's input or output mode flags.
+///
+/// # Arguments
+/// * `handle`: A handle to the console screen buffer.
+/// * `mode`: Receives the console's mode flags when the call succeeds.
+///
+/// # Safety
+/// `mode` must be a writable `DWORD` slot; `handle` must name a console of
+/// the run.
+///
+/// # Returns
+/// `BOOL::FALSE` with `ERROR_INVALID_HANDLE`, because the run answers no
+/// console screen buffer whose mode the call could read.
+///
+/// # Notes
+/// Missing implementation features:
+/// - No console screen buffer exists to hold mode flags: the run's stdio
+///   rides the host's file descriptors, and a guest that asks what mode a
+///   console is in asks about a device the run does not model.
+pub fn get_console_mode(handle: HANDLE, mode: Option<&mut u32>) -> BOOL {
+    let _ = (handle, mode);
+    crate::process::set_last_error(rine_types::errors::ERROR_INVALID_HANDLE);
+    BOOL::FALSE
+}
+
+/// Set a console handle's input or output mode flags.
+///
+/// # Arguments
+/// * `handle`: A handle to the console screen buffer.
+/// * `_mode`: The mode flags to set.
+///
+/// # Safety
+/// `handle` must name a console of the run.
+///
+/// # Returns
+/// `BOOL::FALSE` with `ERROR_INVALID_HANDLE`, for the same reason
+/// [`get_console_mode`] answers it.
+///
+/// # Notes
+/// Missing implementation features:
+/// - See [`get_console_mode`]: no console screen buffer holds the flags the
+///   call would set.
+pub fn set_console_mode(handle: HANDLE, _mode: u32) -> BOOL {
+    let _ = handle;
+    crate::process::set_last_error(rine_types::errors::ERROR_INVALID_HANDLE);
+    BOOL::FALSE
+}

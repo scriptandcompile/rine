@@ -424,6 +424,15 @@ fn run(
     // `publish_config_file`.
     unsafe { rine_types::filesystem::publish_config_file(&config_file) };
 
+    // Publish the guest's own argv: the guest image path, then the
+    // launcher's forwarded `EXE_ARGS`. Every argv seam reads this row — the
+    // CRT's `main` arrays, the `_wcmdln` data cell and the `GetCommandLine*`
+    // pair — so a guest that takes a named argument hears it and not the
+    // helper's own command line (issue #96).
+    rine_types::guest_argv::set_guest_argv(
+        std::iter::once(resolved.display().to_string()).chain(exe_args.iter().cloned()),
+    );
+
     // Publish the runtime section's disposition before any slot is served:
     // a call into the registry's fallback stub obeys it, and the
     // synthesized fault a `raise` names walks the chain through kernel32's

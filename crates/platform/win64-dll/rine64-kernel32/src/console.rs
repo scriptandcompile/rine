@@ -94,3 +94,40 @@ pub unsafe extern "win64" fn WriteConsoleW(
         common::console::write_console(console_output, &text, chars_written)
     }
 }
+
+/// Read a console handle's input or output mode flags.
+///
+/// # Arguments
+/// * `console` - A handle to the console screen buffer.
+/// * `mode` - Receives the console's mode flags.
+///
+/// # Safety
+/// `mode` must be a writable `DWORD` slot; `console` must name a console of
+/// the run.
+///
+/// # Returns
+/// `BOOL::FALSE` — see [`common::console::get_console_mode`].
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetConsoleMode(console: HANDLE, mode: *mut u32) -> BOOL {
+    common::console::get_console_mode(console, unsafe { mode.as_mut() })
+}
+
+/// Set a console handle's input or output mode flags.
+///
+/// # Arguments
+/// * `console` - A handle to the console screen buffer.
+/// * `mode` - The mode flags to set.
+///
+/// # Safety
+/// `console` must name a console of the run.
+///
+/// # Returns
+/// `BOOL::FALSE` — see [`common::console::set_console_mode`].
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetConsoleMode(console: HANDLE, mode: u32) -> BOOL {
+    common::console::set_console_mode(console, mode)
+}

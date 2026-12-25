@@ -888,6 +888,79 @@ pub unsafe extern "win64" fn GetExitCodeProcess(process: HANDLE, exit_code: *mut
     BOOL::FALSE
 }
 
+/// Duplicate a handle into another process of the run.
+///
+/// # Arguments
+/// * `source_process` - The process the source handle names.
+/// * `source_handle` - The handle to duplicate.
+/// * `target_process` - The process receiving the new handle.
+/// * `target_handle` - Receives the duplicated handle.
+/// * `access` - The access rights for the new handle.
+/// * `inherit` - Whether a child inherits the handle.
+/// * `options` - `DUPLICATE_CLOSE_SOURCE` and `DUPLICATE_SAME_ACCESS`.
+///
+/// # Safety
+/// `target_handle` must be a writable `HANDLE` slot.
+///
+/// # Returns
+/// `BOOL::TRUE` on success — see [`common::process::duplicate_handle`].
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn DuplicateHandle(
+    source_process: HANDLE,
+    source_handle: HANDLE,
+    target_process: HANDLE,
+    target_handle: *mut HANDLE,
+    access: u32,
+    inherit: BOOL,
+    options: u32,
+) -> BOOL {
+    common::process::duplicate_handle(
+        source_process,
+        source_handle,
+        target_process,
+        unsafe { target_handle.as_mut() },
+        access,
+        inherit.is_true(),
+        options,
+    )
+}
+
+/// Read the process id a process handle names.
+///
+/// # Arguments
+/// * `process` - Handle of the process to read.
+///
+/// # Safety
+/// `process` must name a process of the run.
+///
+/// # Returns
+/// The process id — see [`common::process::get_process_id`].
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetProcessId(process: HANDLE) -> u32 {
+    common::process::get_process_id(process)
+}
+
+/// Set the process error mode, answering with the previous mode.
+///
+/// # Arguments
+/// * `mode` - The new error-mode flags.
+///
+/// # Safety
+/// The flag value carries no guest-memory contract.
+///
+/// # Returns
+/// The previous mode — see [`common::process::set_error_mode`].
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetErrorMode(mode: u32) -> u32 {
+    common::process::set_error_mode(mode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

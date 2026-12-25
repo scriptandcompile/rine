@@ -1,4 +1,4 @@
-use core::ffi::c_char;
+use core::ffi::{c_char, c_int};
 use std::cell::UnsafeCell;
 
 thread_local! {
@@ -124,6 +124,59 @@ pub unsafe fn strerror(errnum: i32) -> *mut c_char {
 ///   or be greater than `s2`.
 pub unsafe fn strcmp(s1: *const c_char, s2: *const c_char) -> i32 {
     unsafe { libc::strcmp(s1, s2) }
+}
+
+/// Find the first occurrence of a character in a string.
+///
+/// # Arguments
+/// - `s`: A pointer to the string to search.
+/// - `c`: The character to find, widened to `c_int`.
+///
+/// # Safety
+/// `s` must be null or point to a valid null-terminated string. A null `s`
+/// answers null, matching the host `strchr`.
+///
+/// # Returns
+/// A pointer to the first occurrence of `c` in `s`, or null when `c` does
+/// not appear. The terminating null counts, as in C.
+pub unsafe fn strchr(s: *const c_char, c: c_int) -> *mut c_char {
+    unsafe { libc::strchr(s, c) }
+}
+
+/// Find the last occurrence of a character in a string.
+///
+/// # Arguments
+/// - `s`: A pointer to the string to search.
+/// - `c`: The character to find, widened to `c_int`.
+///
+/// # Safety
+/// `s` must be null or point to a valid null-terminated string.
+///
+/// # Returns
+/// A pointer to the last occurrence of `c` in `s`, or null when `c` does not
+/// appear. The terminating null counts, as in C.
+pub unsafe fn strrchr(s: *const c_char, c: c_int) -> *mut c_char {
+    unsafe { libc::strrchr(s, c) }
+}
+
+/// Duplicate a null-terminated string into a new allocation.
+///
+/// # Arguments
+/// - `s`: A pointer to the string to copy.
+///
+/// # Safety
+/// `s` must point to a valid null-terminated string. The returned block
+/// comes from the run's CRT allocator, so the guest frees it with `free`.
+///
+/// # Returns
+/// A pointer to the new copy, or null when the allocation fails.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The copy rides the host `strdup`, so the block comes from the host
+///   allocator rather than the run's own CRT allocation tracker.
+pub unsafe fn strdup(s: *const c_char) -> *mut c_char {
+    unsafe { libc::strdup(s) }
 }
 
 #[cfg(test)]
@@ -282,6 +335,31 @@ mod tests {
                 s1, s2,
                 "different errno values should yield different messages"
             );
+        }
+    }
+
+    #[test]
+    fn strchr_finds_the_last_match_and_the_terminator() {
+        let bytes = b"abcba\0";
+        let s = bytes.as_ptr() as *const c_char;
+        unsafe {
+            assert_eq!(strchr(s, b'b' as c_int) == s.add(1) as *mut c_char, true);
+            assert_eq!(strrchr(s, b'b' as c_int) == s.add(3) as *mut c_char, true);
+            assert!(strchr(s, b'z' as c_int).is_null());
+            // The terminator counts as a match target in C.
+            assert_eq!(strchr(s, 0) == s.add(5) as *mut c_char, true);
+        }
+    }
+
+    #[test]
+    fn strdup_copies_the_string_into_a_new_block() {
+        let bytes = b"copy me\0";
+        let copy = unsafe { strdup(bytes.as_ptr() as *const c_char) };
+        assert!(!copy.is_null());
+        unsafe {
+            assert_eq!(strcmp(copy, bytes.as_ptr() as *const c_char), 0);
+            assert_ne!(copy, bytes.as_ptr() as *mut c_char);
+            libc::free(copy as *mut libc::c_void);
         }
     }
 }

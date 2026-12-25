@@ -105,3 +105,58 @@ pub unsafe extern "C" fn strerror(errnum: i32) -> *mut c_char {
 pub unsafe extern "C" fn wcslen(s: *const u16) -> usize {
     unsafe { common::wcslen(s) }
 }
+
+/// Find the first occurrence of a character in a string.
+///
+/// # Arguments
+/// * `s` - A pointer to the string to search.
+/// * `c` - The character to find, widened to `c_int`.
+///
+/// # Safety
+/// `s` must be null or point to a valid null-terminated string.
+///
+/// # Returns
+/// A pointer to the first occurrence of `c`, or null when it does not
+/// appear. The terminating null counts, as in C.
+#[rine_dlls::implemented]
+pub unsafe extern "C" fn strchr(
+    s: *const core::ffi::c_char,
+    c: core::ffi::c_int,
+) -> *mut core::ffi::c_char {
+    unsafe { common::strchr(s, c) }
+}
+
+/// Find the last occurrence of a character in a string.
+///
+/// # Arguments
+/// * `s` - A pointer to the string to search.
+/// * `c` - The character to find, widened to `c_int`.
+///
+/// # Safety
+/// `s` must be null or point to a valid null-terminated string.
+///
+/// # Returns
+/// A pointer to the last occurrence of `c`, or null when it does not appear.
+/// The terminating null counts, as in C.
+#[rine_dlls::implemented]
+pub unsafe extern "C" fn strrchr(
+    s: *const core::ffi::c_char,
+    c: core::ffi::c_int,
+) -> *mut core::ffi::c_char {
+    unsafe { common::strrchr(s, c) }
+}
+
+/// Duplicate a null-terminated string into a new block the guest frees.
+///
+/// # Arguments
+/// * `s` - A pointer to the string to copy.
+///
+/// # Safety
+/// `s` must point to a valid null-terminated string.
+///
+/// # Returns
+/// A pointer to the new copy, or null when the allocation fails.
+#[rine_dlls::implemented]
+pub unsafe extern "C" fn _strdup(s: *const core::ffi::c_char) -> *mut core::ffi::c_char {
+    unsafe { common::strdup(s) }
+}

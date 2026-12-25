@@ -244,6 +244,107 @@ pub unsafe fn write_buffer_to_stream(
     (written as usize) / size.max(1)
 }
 
+/// Flush a stream's buffered output.
+///
+/// # Arguments
+/// * `stream`: The stream to flush, or null to flush every open stream.
+///
+/// # Safety
+/// `stream` must be a fake `FILE` of the run's iob table, or null.
+///
+/// # Returns
+/// `0` (success).
+///
+/// # Notes
+/// Missing implementation features:
+/// - rine's stdio writes straight to the host file descriptor, so there is
+///   no buffer to flush and the call answers success either way.
+pub unsafe fn fflush(stream: *mut c_void) -> c_int {
+    let _ = stream;
+    0
+}
+
+/// Write a character to a stream.
+///
+/// # Arguments
+/// * `char`: The character to write.
+/// * `stream`: The stream to write, one of the run's fake iob rows.
+///
+/// # Safety
+/// `stream` must be a fake `FILE` of the run's iob table: its first four
+/// bytes name the host file descriptor the write lands on.
+///
+/// # Returns
+/// The character written, or `EOF` (-1) when the host write fails.
+pub unsafe fn fputc(char: c_int, stream: *mut c_void) -> c_int {
+    let Some(fd) = stream_fd(stream) else {
+        return -1;
+    };
+    let byte = (char as u8).to_ne_bytes();
+
+    let written = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
+    if written != 1 {
+        return -1;
+    }
+
+    char
+}
+
+/// Read the file descriptor a stream names.
+///
+/// # Arguments
+/// * `stream`: The stream to read, one of the run's fake iob rows.
+///
+/// # Safety
+/// `stream` must be a fake `FILE` of the run's iob table: its first four
+/// bytes name the host file descriptor.
+///
+/// # Returns
+/// The file descriptor, or `-1` for a null stream.
+pub unsafe fn fileno(stream: *mut c_void) -> c_int {
+    stream_fd(stream).unwrap_or(-1)
+}
+
+/// Set a stream's buffering mode.
+///
+/// # Arguments
+/// * `stream`: The stream to steer, one of the run's fake iob rows.
+/// * `_buffer`: The caller's buffer, when the mode names one.
+/// * `_mode`: `_IOFBF`, `_IOLBF`, or `_IONBF`.
+/// * `_count`: The size of the caller's buffer.
+///
+/// # Safety
+/// `_buffer` must be writable for `_count` bytes when the mode names a
+/// caller-supplied buffer; `stream` must name a stream of the run.
+///
+/// # Returns
+/// `0` (success).
+///
+/// # Notes
+/// Missing implementation features:
+/// - The mode is not honored: rine writes each formatted chunk straight to
+///   the host file descriptor, so a caller-supplied buffer lands nowhere.
+pub unsafe fn setvbuf(
+    stream: *mut c_void,
+    _buffer: *mut c_char,
+    _mode: c_int,
+    _count: usize,
+) -> c_int {
+    if stream.is_null() {
+        return -1;
+    }
+
+    0
+}
+
+/// The file descriptor behind one of the run's fake iob rows.
+fn stream_fd(stream: *const c_void) -> Option<c_int> {
+    if stream.is_null() {
+        return None;
+    }
+    Some(unsafe { *(stream as *const i32) })
+}
+
 /// Write a wide character to a stream. This is a minimal partial implementation that
 /// converts the wide character to UTF-8 and writes it directly to the file descriptor
 /// associated with the stream, without any buffering or locale-aware transcoding.

@@ -12,8 +12,8 @@ use rine_runtime_core::loader::resolver::{self, ImportedFunction};
 use rine_runtime_core::pe::exports::{self, ExportEntry};
 use rine_runtime_core::pe::parser::{ParsedPe, PeFormat};
 use rine_types::errors::{
-    BOOL, ERROR_BAD_FORMAT, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_PARAMETER,
-    ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND,
+    BOOL, ERROR_BAD_FORMAT, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_HANDLE,
+    ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND,
 };
 use rine_types::handles::{
     HANDLE, HandleEntry, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, handle_table,
@@ -23,7 +23,7 @@ use rine_types::threading::{ProcessWaitable, STILL_ACTIVE};
 
 use tracing::{debug, info, warn};
 
-/// Cached command-line strings, built once from `std::env::args`.
+/// Cached command-line strings, built once from the guest's own argv.
 pub struct CmdLineCache {
     pub ansi: CString,
     pub wide: Vec<u16>,
@@ -33,7 +33,7 @@ impl CmdLineCache {
     fn build() -> Self {
         // Reconstruct a single command-line string from argv, quoting args
         // that contain spaces (matches Windows convention loosely).
-        let args: Vec<String> = std::env::args().collect();
+        let args: Vec<String> = rine_types::guest_argv::guest_argv();
         let joined = args
             .iter()
             .map(|a| {
@@ -1789,6 +1789,137 @@ pub fn get_last_error() -> u32 {
 ///   last-error value.
 pub fn set_last_error(error_code: u32) {
     rine_types::last_error::set_last_error(error_code);
+}
+
+/// The run's process error-mode bits, read and written by `SetErrorMode`.
+fn error_mode_cell() -> &'static AtomicU32 {
+    rine_types::session_state::state_cell(|| AtomicU32::new(0))
+}
+
+/// Set the process error mode, answering with the previous mode.
+///
+/// # Arguments
+/// * `mode` - The new error mode: any combination of
+///   `SEM_FAILCRITICALERRORS` (0x0001), `SEM_NOGPFAULTERRORBOX` (0x0002),
+///   and `SEM_NOALIGNMENTFAULTEXCEPT` (0x0004).
+///
+/// # Safety
+/// The flag value carries no guest-memory contract.
+///
+/// # Returns
+/// The previous mode, the bits the run held before this call.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The mode is stored, not honored: the fault dialogues the bits should
+///   silence never ask for a dialogue at all.
+pub fn set_error_mode(mode: u32) -> u32 {
+    error_mode_cell().swap(mode, Ordering::Relaxed)
+}
+
+/// Read the process error mode `SetErrorMode` last stored.
+///
+/// # Returns
+/// The mode bits the run holds.
+///
+/// # Safety
+/// The read carries no guest-memory contract.
+pub fn get_error_mode() -> u32 {
+    error_mode_cell().load(Ordering::Relaxed)
+}
+
+/// Duplicate a handle into another process of the run.
+///
+/// # Arguments
+/// * `source_process` - The process the source handle names; only the run's
+///   own process answers.
+/// * `source_handle` - The handle to duplicate.
+/// * `target_process` - The process receiving the new handle; only the
+///   run's own process answers.
+/// * `target_handle` - Receives the duplicated handle.
+/// * `_access` - The access rights for the new handle, ignored.
+/// * `_inherit` - Whether a child inherits the handle, ignored.
+/// * `options` - `DUPLICATE_CLOSE_SOURCE` (0x00000001) and
+///   `DUPLICATE_SAME_ACCESS` (0x00000002).
+///
+/// # Safety
+/// `target_handle` must be a writable `HANDLE` slot, and the source handle
+/// must name a row of the kernel handle space.
+///
+/// # Returns
+/// `BOOL::TRUE` with the duplicated handle written; `BOOL::FALSE` with
+/// `ERROR_INVALID_HANDLE` when the source names no row, or when either
+/// process argument names a process other than the run's own.
+///
+/// # Notes
+/// Missing implementation features:
+/// - Duplication into another process is not modeled: the new handle keeps
+///   the source handle's value rather than a fresh row of a second handle
+///   space.
+/// - `DUPLICATE_CLOSE_SOURCE` lands no close of the source, and the access
+///   mask and inheritance flag are ignored.
+pub fn duplicate_handle(
+    source_process: HANDLE,
+    source_handle: HANDLE,
+    target_process: HANDLE,
+    target_handle: Option<&mut HANDLE>,
+    _access: u32,
+    _inherit: bool,
+    options: u32,
+) -> BOOL {
+    let current = get_current_process();
+    if source_process != current || target_process != current {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return BOOL::FALSE;
+    }
+    let Some(target_handle) = target_handle else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return BOOL::FALSE;
+    };
+
+    // The run answers one handle space, so a duplicated handle keeps the
+    // source's value. The call still answers false for a source naming no
+    // row of it, the process and thread pseudo-handles excepted.
+    let source_names_a_row = source_handle == current
+        || source_handle == crate::thread::current_thread()
+        || handle_table().get_waitable(source_handle).is_some()
+        || handle_table().get_fd(source_handle).is_some();
+    if !source_names_a_row {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return BOOL::FALSE;
+    }
+
+    *target_handle = source_handle;
+    let _ = options;
+    BOOL::TRUE
+}
+
+/// Read the process id a process handle names.
+///
+/// # Arguments
+/// * `process` - Handle of the process to read, or the `GetCurrentProcess`
+///   pseudo-handle.
+///
+/// # Safety
+/// `process` must name a process of the run.
+///
+/// # Returns
+/// The process id for the run's own process; `0` with
+/// `ERROR_INVALID_PARAMETER` for a handle naming no process the run can
+/// identify.
+///
+/// # Notes
+/// Missing implementation features:
+/// - A child process row of the kernel handle space carries no id of its
+///   own yet, so a child handle answers failure rather than the pid the
+///   `CreateProcessA` call could read back.
+pub fn get_process_id(process: HANDLE) -> u32 {
+    if process == get_current_process() {
+        get_current_process_id()
+    } else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        0
+    }
 }
 
 /// Install a top-level exception filter.

@@ -143,6 +143,29 @@ pub fn ___mb_cur_max_func() -> i32 {
     mb_cur_max_for_code_page(code_page)
 }
 
+/// Switch the run's locale, as C's `setlocale` does.
+///
+/// # Arguments
+/// * `_category` - The locale category to change.
+/// * `_locale` - The locale name, or null to query the current locale.
+///
+/// # Safety
+/// `_locale` must be null or a readable null-terminated C string.
+///
+/// # Returns
+/// A pointer to the current locale's name: the static "C" string, since the
+/// run keeps one C locale for every category.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The run answers the C locale for every category, so a named locale
+///   the caller asks for is not installed and `localeconv` keeps answering
+///   the C-locale table.
+pub fn setlocale(_category: i32, _locale: *const i8) -> *mut i8 {
+    static C_LOCALE: [i8; 2] = [b'C' as i8, 0];
+    C_LOCALE.as_ptr() as *mut i8
+}
+
 /// Maps a resolved code page identifier to its maximum multibyte character length.
 fn mb_cur_max_for_code_page(code_page: u32) -> i32 {
     match code_page {

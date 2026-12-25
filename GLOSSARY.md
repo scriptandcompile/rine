@@ -11,6 +11,7 @@ repeated here.
 | Term | Meaning |
 |---|---|
 | guest | The Windows PE executable rine loads and runs, and the code inside it. |
+| guest argv | The argument vector a run hands its guest: the guest image path as argv[0], then the launcher's trailing arguments. The session and the x86 helper publish it before the guest's entry point (issue #96), and the CRT's `main` arrays, the `_wcmdln` cell and the `GetCommandLine*` pair all read that row, so a guest taking a named argument hears it instead of the host's own command line. |
 | host | The Linux process and OS that rine runs on. |
 | loader | The part of rine that maps the guest image, applies relocations, and resolves imports. |
 | import resolution | Matching a guest's imported DLL functions to rine's implementations, then writing the pointers into the guest's IAT. Fails before entry if an import is unimplemented; a delay-loaded import is the exception, stubbed into the summary instead. |

@@ -159,3 +159,76 @@ pub unsafe extern "win64" fn fwrite(
 ) -> usize {
     unsafe { common::write_buffer_to_stream(ptr.cast(), size, count, stream.cast()) }
 }
+
+/// Read the file descriptor behind one of the run's fake iob rows.
+///
+/// # Arguments
+/// * `stream`: The stream to read, one of the run's fake iob rows.
+///
+/// # Safety
+/// `stream` must name a stream of the run.
+///
+/// # Returns
+/// The file descriptor, or `-1` for a null stream.
+#[rine_dlls::implemented]
+pub unsafe extern "win64" fn _fileno(stream: *mut core::ffi::c_void) -> core::ffi::c_int {
+    unsafe { common::fileno(stream) }
+}
+
+/// Flush a stream's buffered output.
+///
+/// # Arguments
+/// * `stream`: The stream to flush, or null to flush every open stream.
+///
+/// # Safety
+/// `stream` must be a fake `FILE` of the run's iob table, or null.
+///
+/// # Returns
+/// `0` (success).
+#[rine_dlls::stubbed]
+pub unsafe extern "win64" fn fflush(stream: *mut core::ffi::c_void) -> core::ffi::c_int {
+    unsafe { common::fflush(stream) }
+}
+
+/// Write a character to a stream.
+///
+/// # Arguments
+/// * `char`: The character to write.
+/// * `stream`: The stream to write, one of the run's fake iob rows.
+///
+/// # Safety
+/// `stream` must name a stream of the run.
+///
+/// # Returns
+/// The character written, or `EOF` (-1) when the host write fails.
+#[rine_dlls::implemented]
+pub unsafe extern "win64" fn fputc(
+    char: core::ffi::c_int,
+    stream: *mut core::ffi::c_void,
+) -> core::ffi::c_int {
+    unsafe { common::fputc(char, stream) }
+}
+
+/// Set a stream's buffering mode.
+///
+/// # Arguments
+/// * `stream`: The stream to steer, one of the run's fake iob rows.
+/// * `buffer`: The caller's buffer, when the mode names one.
+/// * `mode`: `_IOFBF`, `_IOLBF`, or `_IONBF`.
+/// * `count`: The size of the caller's buffer.
+///
+/// # Safety
+/// `buffer` must be writable for `count` bytes when the mode names a
+/// caller-supplied buffer; `stream` must name a stream of the run.
+///
+/// # Returns
+/// `0` (success).
+#[rine_dlls::stubbed]
+pub unsafe extern "win64" fn setvbuf(
+    stream: *mut core::ffi::c_void,
+    buffer: *mut core::ffi::c_char,
+    mode: core::ffi::c_int,
+    count: usize,
+) -> core::ffi::c_int {
+    unsafe { common::setvbuf(stream, buffer, mode, count) }
+}

@@ -73,3 +73,23 @@ pub unsafe extern "C" fn ___lc_codepage_func() -> *mut u32 {
 pub unsafe extern "C" fn ___mb_cur_max_func() -> i32 {
     common::___mb_cur_max_func()
 }
+
+/// Install a named locale, as C's `setlocale` does.
+///
+/// # Arguments
+/// * `category` - The locale category to change.
+/// * `locale` - The locale name, or null to query the current locale.
+///
+/// # Safety
+/// `locale` must be null or a readable null-terminated C string.
+///
+/// # Returns
+/// A pointer to the current locale's name: the static "C" string, since the
+/// run keeps one C locale for every category.
+#[rine_dlls::partial]
+pub unsafe extern "C" fn setlocale(
+    category: core::ffi::c_int,
+    locale: *const core::ffi::c_char,
+) -> *mut core::ffi::c_char {
+    common::setlocale(category, locale)
+}

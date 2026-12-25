@@ -53,3 +53,18 @@ pub unsafe extern "win64" fn rand() -> core::ffi::c_int {
 pub unsafe extern "win64" fn srand(seed: u32) {
     unsafe { common::srand(seed) };
 }
+
+/// Convert a string's leading digits to an `int`.
+///
+/// # Arguments
+/// * `nptr` - The string whose leading digits convert.
+///
+/// # Safety
+/// `nptr` must point to a valid null-terminated string.
+///
+/// # Returns
+/// The converted value, or `0` when the string names no leading digits.
+#[rine_dlls::implemented]
+pub unsafe extern "win64" fn atoi(nptr: *const core::ffi::c_char) -> core::ffi::c_int {
+    unsafe { common::atoi(nptr) }
+}

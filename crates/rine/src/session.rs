@@ -699,6 +699,16 @@ impl GuestSession {
             set_var_if_absent("RINE_APP_DIRECTORY", &dir.to_string_lossy());
         }
 
+        // Publish the guest's own argv: the guest image path, then the
+        // launcher's trailing `EXE_ARGS`. Every argv seam reads this row —
+        // the CRT's `main` arrays, the `_wcmdln` data cell and the
+        // `GetCommandLine*` pair — so a guest that takes a named argument
+        // hears it and not the launcher's own command line (issue #96).
+        rine_types::guest_argv::set_guest_argv(
+            std::iter::once(self.guest_path.display().to_string())
+                .chain(self.guest_args.iter().cloned()),
+        );
+
         // Inject environment overrides from the config, then the driver's
         // injections on top: a session input wins over the config section.
         for (key, value) in &app_config.environment {

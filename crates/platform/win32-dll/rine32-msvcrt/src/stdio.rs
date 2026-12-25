@@ -155,3 +155,81 @@ pub unsafe extern "C" fn fwrite(
 ) -> usize {
     unsafe { common::write_buffer_to_stream(ptr, size, count, stream) }
 }
+
+/// Read the file descriptor behind one of the run's fake iob rows.
+///
+/// # Arguments
+/// * `stream`: The stream to read, one of the run's fake iob rows.
+///
+/// # Safety
+/// `stream` must name a stream of the run.
+///
+/// # Returns
+/// The file descriptor, or `-1` for a null stream.
+#[rine_dlls::implemented]
+pub unsafe extern "C" fn _fileno(stream: *mut c_void) -> c_int {
+    unsafe { common::fileno(stream) }
+}
+
+/// The run's maximum multibyte-character length, exported as data.
+///
+/// # Safety
+/// The cell lives for the lifetime of the run and never mutates.
+#[rine_dlls::implemented]
+#[allow(non_upper_case_globals)]
+pub static __mb_cur_max: i32 = 1;
+
+/// Flush a stream's buffered output.
+///
+/// # Arguments
+/// * `stream`: The stream to flush, or null to flush every open stream.
+///
+/// # Safety
+/// `stream` must be a fake `FILE` of the run's iob table, or null.
+///
+/// # Returns
+/// `0` (success).
+#[rine_dlls::stubbed]
+pub unsafe extern "C" fn fflush(stream: *mut c_void) -> c_int {
+    unsafe { common::fflush(stream) }
+}
+
+/// Write a character to a stream.
+///
+/// # Arguments
+/// * `char`: The character to write.
+/// * `stream`: The stream to write, one of the run's fake iob rows.
+///
+/// # Safety
+/// `stream` must name a stream of the run.
+///
+/// # Returns
+/// The character written, or `EOF` (-1) when the host write fails.
+#[rine_dlls::implemented]
+pub unsafe extern "C" fn fputc(char: c_int, stream: *mut c_void) -> c_int {
+    unsafe { common::fputc(char, stream) }
+}
+
+/// Set a stream's buffering mode.
+///
+/// # Arguments
+/// * `stream`: The stream to steer, one of the run's fake iob rows.
+/// * `buffer`: The caller's buffer, when the mode names one.
+/// * `mode`: `_IOFBF`, `_IOLBF`, or `_IONBF`.
+/// * `count`: The size of the caller's buffer.
+///
+/// # Safety
+/// `buffer` must be writable for `count` bytes when the mode names a
+/// caller-supplied buffer; `stream` must name a stream of the run.
+///
+/// # Returns
+/// `0` (success).
+#[rine_dlls::stubbed]
+pub unsafe extern "C" fn setvbuf(
+    stream: *mut c_void,
+    buffer: *mut c_char,
+    mode: c_int,
+    count: usize,
+) -> c_int {
+    unsafe { common::setvbuf(stream, buffer, mode, count) }
+}

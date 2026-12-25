@@ -222,3 +222,55 @@ pub unsafe extern "win64" fn MultiByteToWideChar(
         )
     }
 }
+
+/// Converts a wide-character string to a multi-byte string.
+///
+/// # Arguments
+/// * `CodePage` - Code page the converted bytes are encoded in.
+/// * `dwFlags` - Conversion control flags.
+/// * `lpWideCharStr` - Pointer to the source wide-character string.
+/// * `cchWideChar` - Size of the source buffer in wide characters, or `-1`
+///   when the source is null-terminated.
+/// * `lpMultiByteStr` - Pointer to the destination byte buffer.
+/// * `cbMultiByte` - Size of the destination buffer in bytes.
+/// * `lpDefaultChar` - Byte to substitute for an unrepresentable character.
+/// * `lpUsedDefaultChar` - Receives whether any substitution happened.
+///
+/// # Safety
+/// The pointer contracts are those of [`common::wide_char_to_multi_byte`].
+///
+/// # Returns
+/// * On success: the number of bytes written, or the required size when
+///   `cbMultiByte == 0`.
+/// * On failure: `0`.
+///
+/// # Notes
+/// **Partial implementation** — see
+/// [`common::wide_char_to_multi_byte`]: only `CP_UTF8` converts correctly,
+/// and other code pages land as Latin-1 bytes or the default char.
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn WideCharToMultiByte(
+    CodePage: u32,
+    dwFlags: u32,
+    lpWideCharStr: rine_types::strings::LPCWSTR,
+    cchWideChar: i32,
+    lpMultiByteStr: LPSTR,
+    cbMultiByte: i32,
+    lpDefaultChar: LPCSTR,
+    lpUsedDefaultChar: *mut BOOL,
+) -> i32 {
+    unsafe {
+        common::wide_char_to_multi_byte(
+            CodePage,
+            dwFlags,
+            lpWideCharStr,
+            cchWideChar,
+            lpMultiByteStr,
+            cbMultiByte,
+            lpDefaultChar,
+            lpUsedDefaultChar,
+        )
+    }
+}

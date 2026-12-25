@@ -377,6 +377,85 @@ pub unsafe extern "win64" fn _errno() -> *mut i32 {
     common::errno_location()
 }
 
+/// Report a failed `assert()` and stop the run.
+///
+/// # Arguments
+/// * `expr`: The expression the `assert` macro evaluated, as a C string.
+/// * `file`: The source file the assertion lives in.
+/// * `line`: The source line the assertion lives on.
+///
+/// # Safety
+/// The two C strings must be readable null-terminated strings, as the
+/// compiler-generated `_assert` call leaves them.
+#[rine_dlls::partial]
+pub unsafe extern "win64" fn _assert(
+    expr: *const core::ffi::c_char,
+    file: *const core::ffi::c_char,
+    line: core::ffi::c_int,
+) {
+    unsafe { common::_assert(expr, file, line) }
+}
+
+/// Read or set the x87 FPU control word.
+///
+/// # Arguments
+/// * `control`: The bits to set, or zero to read.
+/// * `mask`: Which of those bits to change.
+///
+/// # Safety
+/// The two mask values carry no guest-memory contract.
+///
+/// # Returns
+/// The control word before the call.
+#[rine_dlls::partial]
+pub unsafe extern "win64" fn _control87(control: i32, mask: i32) -> i32 {
+    common::_control87(control, mask)
+}
+
+/// Clear the x87 FPU status word.
+///
+/// # Safety
+/// The call takes no arguments and touches no guest memory.
+///
+/// # Returns
+/// The status word before the clear, which rine answers zero.
+#[rine_dlls::stubbed]
+pub unsafe extern "win64" fn _clearfp() -> i32 {
+    common::_clearfp()
+}
+
+/// Map a CRT file descriptor to the handle that backs it.
+///
+/// # Arguments
+/// * `fd`: The CRT file descriptor to translate.
+///
+/// # Safety
+/// `fd` must name a descriptor the run handed the guest.
+///
+/// # Returns
+/// The host file descriptor itself, or `-1` for a descriptor the run never
+/// handed out.
+#[rine_dlls::partial]
+pub unsafe extern "win64" fn _get_osfhandle(fd: i32) -> isize {
+    common::_get_osfhandle(fd)
+}
+
+/// Check whether a CRT file descriptor names a terminal device.
+///
+/// # Arguments
+/// * `fd`: The CRT file descriptor to test.
+///
+/// # Safety
+/// The descriptor carries no guest-memory contract.
+///
+/// # Returns
+/// `1` when the descriptor names a terminal, `0` otherwise, and `-1` with
+/// `errno` set for a descriptor the run never handed out.
+#[rine_dlls::implemented]
+pub unsafe extern "win64" fn _isatty(fd: i32) -> i32 {
+    common::_isatty(fd)
+}
+
 /// Get a pointer to the environment variable array.
 ///
 /// # Safety
@@ -431,7 +510,7 @@ pub unsafe extern "win64" fn __p__fmode() -> *mut i32 {
 /// functions that depend on it.
 ///
 /// # Notes
-/// The command line is reconstructed from `std::env::args()` and may not
+/// The command line is reconstructed from the guest's own argv and may not
 /// exactly match the original OS-provided command line. Wildcard expansion
 /// is not performed.
 #[rine_dlls::implemented]

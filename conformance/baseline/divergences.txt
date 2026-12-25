@@ -21,15 +21,16 @@ engine_answer stdout/line-2
 # (stubbed ApiCall) among the exports the run crossed.
 fallback_stub exit
 
-# The vendored Wine thread case (issue #83, roadmap R9c): rine's loader
-# fails the import table at load time — a stack of kernel32 and msvcrt
-# imports the registry has never answered (CreateRemoteThread,
-# SuspendThread, _assert, setvbuf, acos, …) — so the rine side never
-# reaches the guest's main, exits 1, and answers no stdout lines, while
-# wine runs the named test to its own 49 lines and exit 3. Every entry
-# retires as the missing imports land: the stdout lines retire in the
-# order the two captures' lines agree again, and the exit entry with the
-# last one.
+# The vendored Wine thread case (issue #83, roadmap R9c, then #96/R9f): the
+# imports the loader once failed on (CreateRemoteThread, SuspendThread,
+# _assert, setvbuf, acos, …) now land, and the case reaches its main under
+# rine on both arches. The entries stand because the two engines' captures
+# still part at the first line: rine prints its first ~35 lines from
+# different check sites than wine's 49-50, and the run then dies at
+# thread.c:902 calling a NULL pNtSetInformationThread — the port pulls the
+# ntdll thread family by GetProcAddress, which answers 0 — while wine ends
+# at exit 3. The stdout entries retire in the order the captures' lines
+# agree again, and the exit entry last, after the ntdll rows land.
 wine_thread exit
 # Issue #95: the x86 cross-build of this port registers the upstream
 # `#ifdef __i386__` tests, so wine's x86 run of the case prints one more

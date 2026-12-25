@@ -493,6 +493,155 @@ pub fn errno_location() -> *mut i32 {
     unsafe { libc::__errno_location() }
 }
 
+/// Report a failed `assert()` to the guest's stderr and return.
+///
+/// # Arguments
+/// * `expr` - The expression the `assert` macro evaluated, as a C string.
+/// * `file` - The source file the assertion lives in.
+/// * `line` - The source line the assertion lives on.
+///
+/// # Safety
+/// The two C strings must be readable null-terminated strings, as the
+/// compiler-generated `_assert` call leaves them.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The message names the expression, file, and line but not the process
+///   name and the debugger hook the MSVCRT `_assert` writes.
+/// - MSVCRT stops on a failed assertion — the breakpoint, then the abort;
+///   rine reports and returns, so the test run that reads the message
+///   carries on.
+pub unsafe fn _assert(expr: *const i8, file: *const i8, line: i32) {
+    // A failed assertion is a report for the guest, not a log line: the
+    // lane reads it with logging off, so it rides stderr like MSVCRT's.
+    unsafe {
+        let expr = std::ffi::CStr::from_ptr(expr).to_string_lossy();
+        let file = std::ffi::CStr::from_ptr(file).to_string_lossy();
+        eprintln!("Assertion failed: {expr} ({file}, line {line})");
+    }
+}
+
+/// Read or set the x87 FPU control word, as MSVCRT `_control87` does.
+///
+/// # Arguments
+/// * `control`: The bits to set, or zero to read.
+/// * `mask`: Which of those bits to change.
+///
+/// # Safety
+/// The two mask values carry no guest-memory contract.
+///
+/// # Returns
+/// The control word before the call.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The control word is stored, not applied: rine's math answers do not
+///   depend on the x87 precision and rounding bits, and the host FPU state
+///   the guest code shares is never changed.
+pub fn _control87(control: i32, mask: i32) -> i32 {
+    let previous = fpu_control_cell().current();
+    if mask != 0 {
+        fpu_control_cell().store((previous & !mask) | (control & mask));
+    }
+    previous
+}
+
+/// Clear the x87 FPU status word, as MSVCRT `_clearfp` does.
+///
+/// # Safety
+/// The call takes no arguments and touches no guest memory.
+///
+/// # Returns
+/// The status word before the clear, which rine answers zero because it
+/// never reads the host's x87 status word.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The host x87 status word is not cleared: rine's math answers carry no
+///   x87 exceptions, so clearing what the guest never set lands nowhere.
+pub fn _clearfp() -> i32 {
+    0
+}
+
+/// The run's FPU control word, seeded the way the guest's loader leaves it.
+fn fpu_control_cell() -> &'static FpuControlWord {
+    rine_types::session_state::state_cell(|| FpuControlWord(AtomicUsize::new(fpu_control_seed())))
+}
+
+/// The seed for the run's control word: exceptions masked and full
+/// precision for the x64 guest, exceptions masked and 53-bit precision for
+/// the x86 guest, which is what the Windows loader answers there.
+fn fpu_control_seed() -> usize {
+    #[cfg(target_arch = "x86")]
+    const INITIAL: usize = 0x0001_801f;
+    #[cfg(not(target_arch = "x86"))]
+    const INITIAL: usize = 0x0000_801f;
+    INITIAL
+}
+
+/// The run's x87 control word, in the Microsoft `_control87` layout.
+struct FpuControlWord(AtomicUsize);
+
+impl FpuControlWord {
+    /// The control word the guest reads.
+    fn current(&self) -> i32 {
+        self.0.load(Ordering::Relaxed) as i32
+    }
+
+    /// Stores a new control word.
+    fn store(&self, value: i32) {
+        self.0.store(value as usize, Ordering::Relaxed);
+    }
+}
+
+/// Map a CRT file descriptor to the Windows handle that backs it.
+///
+/// # Arguments
+/// * `fd`: The CRT file descriptor to translate.
+///
+/// # Safety
+/// `fd` must name a descriptor the run handed the guest.
+///
+/// # Returns
+/// The host file descriptor itself, which rine uses as the guest's handle.
+/// `-1` with the run's last error set to `EBADF` for a descriptor the run
+/// never handed out.
+///
+/// # Notes
+/// Missing implementation features:
+/// - Rine's CRT descriptors *are* host file descriptors, so the handle the
+///   guest reads is the host number; the handle table's indirection a real
+///   Windows CRT performs between descriptor and kernel handle has no
+///   second layer to cross here.
+pub fn _get_osfhandle(fd: i32) -> isize {
+    if fd < 0 {
+        unsafe { *errno_location() = libc::EBADF };
+        return -1;
+    }
+
+    fd as isize
+}
+
+/// Check whether a CRT file descriptor names a terminal device.
+///
+/// # Arguments
+/// * `fd`: The CRT file descriptor to test.
+///
+/// # Safety
+/// The descriptor carries no guest-memory contract.
+///
+/// # Returns
+/// `1` when the descriptor names a terminal device, `0` otherwise, and `-1`
+/// with `errno` set to `EBADF` for a descriptor the run never handed out.
+pub fn _isatty(fd: i32) -> i32 {
+    if fd < 0 {
+        unsafe { *errno_location() = libc::EBADF };
+        return 0;
+    }
+
+    unsafe { libc::isatty(fd) }
+}
+
 /// Creates fake stdio control structures expected by the CRT,
 ///
 /// # Safety

@@ -1,8 +1,7 @@
 use rine_types::errors::BOOL;
-use rine_types::strings::{LPCSTR, LPSTR, LPWSTR};
+use rine_types::strings::{LPCSTR, LPCWSTR, LPSTR, LPWSTR};
 
 use core::ffi::c_char;
-use libc::strlen;
 
 // ── Code-page constants ──────────────────────────────────────────
 const CP_UTF8: u32 = 65001;
@@ -13,27 +12,84 @@ const MB_COMPOSITE: u32 = 0x0002;
 const MB_USEGLYPHCHARS: u32 = 0x0004;
 const MB_ERR_INVALID_CHARS: u32 = 0x0008;
 
+// ── WideCharToMultiByte flag constants ───────────────────────────
+const WC_COMPOSITE: u32 = 0x0001;
+const WC_ERR_INVALID_CHARS: u32 = 0x0008;
+const WC_NO_BEST_FIT_CHARS: u32 = 0x0400;
+
 // ── Error codes not yet defined in rine-types ────────────────────
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
+const ERROR_INVALID_FLAGS: u32 = 1002;
 
-/// A safe wrapper around `strlen` that returns 0 for null pointers, matching the behavior of `lstrlenA` in the Windows API.
+/// A safe wrapper around `strlen` that answers like Windows' `lstrlenA`:
+/// a null or unreadable pointer yields 0, because Windows' `lstrlenA`
+/// carries an exception handler and the guest's test suite leans on that
+/// (issue #96's vendored thread port checks `lstrlenA(0xdeadbeef) == 0`).
 ///
 /// # Arguments
 /// * `lpstring` - A pointer to a null-terminated string. Can be null, in which case the function returns 0.
 ///
 /// # Safety
-/// This function is safe to call with a null pointer, as it checks for null before calling `strlen`.
-/// However, if a non-null pointer is passed, it must point to a valid null-terminated string, or the behavior is undefined.
+/// This function is safe to call with any pointer: an unmapped one is
+/// answered with 0, the way the Windows handler answers the fault.
 ///
 /// # Returns
-/// The length of the string in bytes, not including the null terminator. Returns 0 if `lpstring` is null.
+/// The length of the string in bytes, not including the null terminator.
+/// Returns 0 for a null pointer and for an address the run cannot read.
 pub fn lstrlena(lpstring: LPCSTR) -> u32 {
     if lpstring.is_null() {
         return 0;
     }
 
-    unsafe { strlen(lpstring.as_ptr() as *const c_char) as u32 }
+    // Windows' handler turns the fault into a 0 return, and no string
+    // lives at an address the run can't read to its terminator.
+    readable_cstr_len(lpstring.as_ptr()).unwrap_or_default()
+}
+
+/// The readable byte length of the null-terminated string at `address`:
+/// the same `/proc/self/maps` span probe the user32 string resource layer
+/// reads with (issue #94), and no string counts past an unmapped span.
+///
+/// This reads guest memory from the common crate as the one exception the
+/// standards' guest-read rule gives: like the user32 span probe, the read
+/// crosses only a span the `maps` probe says is mapped for reading, and
+/// the `# Safety` below names it.
+///
+/// # Safety
+/// `address` may name an unreadable address: the bytes behind it are read
+/// only once the `maps` probe says a readable span holds them.
+fn readable_cstr_len(address: *const u8) -> Option<u32> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let mut spans = Vec::new();
+    for line in maps.lines() {
+        let mut parts = line.split_whitespace();
+        let range = parts.next()?;
+        let perms = parts.next()?;
+        if !perms.as_bytes().first().is_some_and(|p| *p == b'r') {
+            continue;
+        }
+        let (start_hex, end_hex) = range.split_once('-')?;
+        let start = usize::from_str_radix(start_hex, 16).ok()?;
+        let end = usize::from_str_radix(end_hex, 16).ok()?;
+        if end > start {
+            spans.push((start, end));
+        }
+    }
+    spans.sort_unstable_by_key(|(start, _)| *start);
+    let address = address as usize;
+    let idx = spans
+        .iter()
+        .position(|(start, end)| *start <= address && address < *end)?;
+    let mut current_end = spans[idx].1;
+    while idx + 1 < spans.len() && spans[idx + 1].0 == current_end {
+        current_end = spans[idx + 1].1;
+    }
+    let span = current_end.checked_sub(address)?;
+    // The probe says `address` sits inside a span mapped for reading; the
+    // slice ends at that span's end, so no faulting read is possible.
+    let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, span) };
+    bytes.iter().position(|b| *b == 0).map(|i| i as u32)
 }
 
 /// A safe wrapper around `strcmp` that handles null pointers by treating them as empty strings.
@@ -437,6 +493,245 @@ pub unsafe fn multi_byte_to_wide_char(
     wide_chars.len() as i32
 }
 
+// ── WideCharToMultiByte ──────────────────────────────────────────
+
+/// Convert a UTF-16LE (wide) string to its multi-byte (ANSI)
+/// representation, implementing the Windows
+/// [`WideCharToMultiByte`](https://learn.microsoft.com/en-us/windows/win32/api/stringapiset/nf-stringapiset-widechartomultibyte)
+/// function.
+///
+/// # Arguments
+/// * `code_page` - Code page the converted bytes are encoded in.
+///   `CP_ACP` (0) and friends resolve through the emulated registry, and
+///   `CP_UTF8` (65001) is honored.
+/// * `dw_flags` - A bitwise combination of `WC_COMPOSITE` (0x0001),
+///   `WC_ERR_INVALID_CHARS` (0x0008), and `WC_NO_BEST_FIT_CHARS` (0x0400);
+///   `WC_ERR_INVALID_CHARS` is honored for the other code pages as well.
+/// * `lp_wide_char_str` - Pointer to the source wide-character string.
+/// * `cch_wide_char` - Size of the source buffer in `u16` units, or `-1` if
+///   the source is null-terminated.
+/// * `lp_multi_byte_str` - Pointer to the destination byte buffer.  May be
+///   `NULL` when `cb_multi_byte` is `0` (query size mode).
+/// * `cb_multi_byte` - Size of the destination buffer in bytes.
+/// * `lp_default_char` - Bytes to substitute for a character the code page
+///   cannot represent.
+/// * `lp_used_default_char` - Receives whether any substitution happened.
+///
+/// # Safety
+/// * `lp_wide_char_str` must be non-null and point to a readable buffer of
+///   at least `cch_wide_char` `u16` units (or a valid null-terminated wide
+///   string when `cch_wide_char == -1`).
+/// * When `cb_multi_byte > 0`, `lp_multi_byte_str` must be non-null and
+///   point to a writable buffer of at least `cb_multi_byte` bytes.
+///
+/// # Returns
+/// * On success: the number of bytes written to `lp_multi_byte_str`, not
+///   including any terminating null.
+/// * When `cb_multi_byte == 0`: the required buffer size in bytes.
+/// * On failure: `0`, with `SetLastError` called for
+///   `ERROR_INVALID_PARAMETER`, `ERROR_INVALID_FLAGS`, or
+///   `ERROR_INSUFFICIENT_BUFFER`.
+///
+/// # Notes
+/// **Partial implementation.**
+///
+/// Supported:
+/// * `CP_UTF8` — correct UTF-16LE → UTF-8 conversion, with
+///   `WC_ERR_INVALID_CHARS` error detection for unpaired surrogates.
+/// * Other code pages — the conversion is Latin-1 for bytes 0x00‑0x7F and
+///   substitutes the default char (or `?`) for everything else.
+///
+/// Missing implementation features:
+/// * No code-page DBCS or Windows-1252 tables: non-ASCII wide characters
+///   land as the default char.
+/// * `WC_COMPOSITE` and `WC_NO_BEST_FIT_CHARS` are accepted but ignored;
+///   no Unicode normalisation or best-fit mapping is performed.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn wide_char_to_multi_byte(
+    code_page: u32,
+    dw_flags: u32,
+    lp_wide_char_str: LPCWSTR,
+    cch_wide_char: i32,
+    lp_multi_byte_str: LPSTR,
+    cb_multi_byte: i32,
+    lp_default_char: LPCSTR,
+    lp_used_default_char: *mut BOOL,
+) -> i32 {
+    // ── Parameter validation ─────────────────────────────────────
+    if lp_wide_char_str.is_null() {
+        crate::process::set_last_error(rine_types::errors::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    if cch_wide_char == 0 {
+        crate::process::set_last_error(rine_types::errors::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    if cb_multi_byte < 0 {
+        crate::process::set_last_error(rine_types::errors::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    if cb_multi_byte > 0 && lp_multi_byte_str.is_null() {
+        crate::process::set_last_error(rine_types::errors::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    let known_flags: u32 = WC_COMPOSITE | WC_ERR_INVALID_CHARS | WC_NO_BEST_FIT_CHARS;
+    if dw_flags & !known_flags != 0 {
+        crate::process::set_last_error(ERROR_INVALID_FLAGS);
+        return 0;
+    }
+
+    // ── Resolve ACP / OEMCP aliases ──────────────────────────────
+    let resolved_cp = dbcs::resolve_code_page(code_page);
+
+    // ── Obtain the source u16 slice ──────────────────────────────
+    let wide: &[u16] = if cch_wide_char == -1 {
+        let len = wide_len(lp_wide_char_str.as_ptr());
+        unsafe { core::slice::from_raw_parts(lp_wide_char_str.as_ptr(), len) }
+    } else {
+        unsafe { core::slice::from_raw_parts(lp_wide_char_str.as_ptr(), cch_wide_char as usize) }
+    };
+
+    // ── Convert to the destination bytes ─────────────────────────
+    let err_on_invalid = (dw_flags & WC_ERR_INVALID_CHARS) != 0;
+    let default_byte = if lp_default_char.is_null() {
+        b'?'
+    } else {
+        unsafe { *lp_default_char.as_ptr() }
+    };
+
+    let (bytes, used_default, had_invalid) = if resolved_cp == CP_UTF8 {
+        convert_utf16_to_utf8(wide, err_on_invalid)
+    } else {
+        let (bytes, used_default) = convert_utf16_to_code_page(wide, default_byte);
+        (bytes, used_default, false)
+    };
+
+    if err_on_invalid && had_invalid {
+        crate::process::set_last_error(ERROR_NO_UNICODE_TRANSLATION);
+        return 0;
+    }
+
+    if !lp_used_default_char.is_null() {
+        unsafe {
+            *lp_used_default_char = if used_default {
+                BOOL::TRUE
+            } else {
+                BOOL::FALSE
+            }
+        };
+    }
+
+    // ── Determine the required size ──────────────────────────────
+    // A null-terminated source counts its terminator in the destination.
+    let required = if cch_wide_char == -1 {
+        bytes.len() + 1
+    } else {
+        bytes.len()
+    };
+
+    // Query-size mode — just return what is needed.
+    if cb_multi_byte == 0 {
+        return required as i32;
+    }
+
+    if cb_multi_byte < required as i32 {
+        crate::process::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+
+    // ── Write to the output buffer ───────────────────────────────
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), lp_multi_byte_str.as_mut_ptr(), bytes.len());
+        if cch_wide_char == -1 {
+            *lp_multi_byte_str.as_mut_ptr().add(bytes.len()) = 0;
+        }
+    }
+
+    bytes.len() as i32
+}
+
+/// Convert a UTF-16 slice to UTF-8 bytes, reporting whether any
+/// replacement happened and whether an invalid sequence met the
+/// error flag.
+fn convert_utf16_to_utf8(wide: &[u16], err_on_invalid: bool) -> (Vec<u8>, bool, bool) {
+    let mut out = Vec::with_capacity(wide.len() * 2);
+    let mut used_default = false;
+    let mut had_invalid = false;
+    let mut iter = wide.iter().peekable();
+
+    while let Some(&unit) = iter.next() {
+        let ch = match unit {
+            0xD800..=0xDBFF => match iter.peek() {
+                Some(&low @ 0xDC00..=0xDFFF) => {
+                    iter.next();
+                    let low = *low;
+                    let combined =
+                        (((unit as u32 - 0xD800) << 10) + (low as u32 - 0xDC00)) + 0x1_0000;
+                    char::from_u32(combined)
+                }
+                _ => {
+                    had_invalid = true;
+                    if err_on_invalid {
+                        return (Vec::new(), true, true);
+                    }
+                    used_default = true;
+                    None
+                }
+            },
+            0xDC00..=0xDFFF => {
+                had_invalid = true;
+                if err_on_invalid {
+                    return (Vec::new(), true, true);
+                }
+                used_default = true;
+                None
+            }
+            _ => char::from_u32(unit as u32),
+        };
+
+        match ch {
+            Some(ch) => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            None => out.push(0xEF),
+        }
+    }
+
+    (out, used_default, had_invalid)
+}
+
+/// The number of `u16` units in a null-terminated wide string.
+fn wide_len(s: *const u16) -> usize {
+    let mut len = 0;
+    while unsafe { *s.add(len) } != 0 {
+        len += 1;
+    }
+    len
+}
+
+/// Convert a UTF-16 slice to a single-byte code page, Latin-1 style,
+/// reporting whether any substitution happened.
+fn convert_utf16_to_code_page(wide: &[u16], default_byte: u8) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(wide.len());
+    let mut used_default = false;
+
+    for &unit in wide {
+        if unit < 0x80 {
+            out.push(unit as u8);
+        } else {
+            out.push(default_byte);
+            used_default = true;
+        }
+    }
+
+    (out, used_default)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,6 +755,12 @@ mod tests {
     #[test]
     fn lstrlena_null() {
         assert_eq!(lstrlena(LPCSTR::NULL), 0);
+    }
+
+    #[test]
+    fn lstrlena_unreadable_pointer_answers_zero() {
+        let s: LPCSTR = unsafe { std::mem::transmute(0xdead_beef as *const u8) };
+        assert_eq!(lstrlena(s), 0);
     }
 
     // ── lstrcmpa ──────────────────────────────────────────────────

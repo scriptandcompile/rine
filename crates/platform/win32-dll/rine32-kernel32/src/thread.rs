@@ -366,3 +366,346 @@ pub unsafe extern "stdcall" fn WaitForMultipleObjects(
     let duration = Duration::from_millis(timeout_ms as u64);
     common_thread::wait_for_multiple_objects(handles, wait_all.is_true(), duration)
 }
+
+// ── CreateRemoteThread ───────────────────────────────────────────
+
+/// Create a thread in another process of the run.
+///
+/// # Arguments
+/// * `process`: Handle of the process to create the thread in; only the
+///   run's own process answers.
+/// * `_thread_params`: Ignored thread-attribute size.
+/// * `_stack_size`: Ignored stack reserve.
+/// * `start_address`: Guest entry point the new thread runs.
+/// * `parameter`: Argument passed to that entry point.
+/// * `creation_flags`: `CREATE_SUSPENDED` and friends.
+/// * `thread_id_out`: Receives the new thread's id.
+///
+/// # Safety
+/// `process` must name a process of the run, and `start_address` a readable
+/// guest entry point following the windows x86 stdcall calling convention.
+///
+/// # Returns
+/// A thread handle for the run's own process; `HANDLE::NULL` on failure.
+///
+/// # Notes
+/// **Partial implementation** — see [`common_thread::create_remote_thread`].
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn CreateRemoteThread(
+    process: HANDLE,
+    _thread_params: usize,
+    _stack_size: usize,
+    start_address: usize,
+    parameter: usize,
+    creation_flags: u32,
+    thread_id_out: *mut u32,
+) -> HANDLE {
+    let thread_id_out = unsafe { thread_id_out.as_mut() };
+    common_thread::create_remote_thread(
+        process,
+        start_address,
+        parameter,
+        creation_flags,
+        thread_id_out,
+        |start_address, parameter| {
+            unsafe {
+                setup_child_teb();
+            }
+            let start_fn: ThreadStartRoutine = unsafe { core::mem::transmute(start_address) };
+            unsafe { start_fn(parameter) }
+        },
+    )
+}
+
+// ── Suspending, resuming, and exiting ────────────────────────────
+
+/// Suspend a thread, answering its new suspend count.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to suspend.
+///
+/// # Safety
+/// `thread` must name a `CreateThread` row of the kernel handle space.
+///
+/// # Returns
+/// `(DWORD)-1` — see [`common_thread::suspend_thread`].
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn SuspendThread(thread: HANDLE) -> u32 {
+    common_thread::suspend_thread(thread)
+}
+
+/// Resume a suspended thread, answering its previous suspend count.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to resume.
+///
+/// # Safety
+/// `thread` must name a `CreateThread` row of the kernel handle space.
+///
+/// # Returns
+/// The suspend count — see [`common_thread::resume_thread`].
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn ResumeThread(thread: HANDLE) -> u32 {
+    common_thread::resume_thread(thread)
+}
+
+/// End a thread, storing its exit code.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to end.
+/// * `exit_code`: Exit code the thread answers with.
+///
+/// # Safety
+/// `thread` must name a `CreateThread` row of the kernel handle space.
+///
+/// # Returns
+/// `BOOL::TRUE` on success — see [`common_thread::terminate_thread`].
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn TerminateThread(thread: HANDLE, exit_code: u32) -> BOOL {
+    common_thread::terminate_thread(thread, exit_code)
+}
+
+/// End the calling thread, storing its exit code.
+///
+/// # Arguments
+/// * `exit_code`: Exit code the thread answers with.
+///
+/// # Safety
+/// The calling thread's contract is its own: nothing to check.
+///
+/// # Notes
+/// See [`common_thread::exit_thread`]: rine has no way to stop the calling
+/// host thread part way through its instructions.
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn ExitThread(exit_code: u32) {
+    common_thread::exit_thread(exit_code)
+}
+
+// ── Priority and processor placement ─────────────────────────────
+
+/// Read a thread's scheduling priority.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to read.
+///
+/// # Safety
+/// `thread` must name a thread row or the `GetCurrentThread` pseudo-handle.
+///
+/// # Returns
+/// The priority — see [`common_thread::get_thread_priority`].
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn GetThreadPriority(thread: HANDLE) -> i32 {
+    common_thread::get_thread_priority(thread)
+}
+
+/// Set a thread's scheduling priority.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to steer.
+/// * `priority`: Priority class value.
+///
+/// # Safety
+/// `thread` must name a thread row or the `GetCurrentThread` pseudo-handle.
+///
+/// # Returns
+/// `BOOL::TRUE` on success — see [`common_thread::set_thread_priority`].
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn SetThreadPriority(thread: HANDLE, priority: i32) -> BOOL {
+    common_thread::set_thread_priority(thread, priority)
+}
+
+/// Suggest a processor for a thread.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to steer.
+/// * `ideal_processor`: Processor number to suggest.
+///
+/// # Safety
+/// `thread` must name a thread row or the `GetCurrentThread` pseudo-handle.
+///
+/// # Returns
+/// The previous suggestion — see [`common_thread::set_thread_ideal_processor`].
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn SetThreadIdealProcessor(
+    thread: HANDLE,
+    ideal_processor: u32,
+) -> u32 {
+    common_thread::set_thread_ideal_processor(thread, ideal_processor)
+}
+
+/// Set a thread's processor affinity mask.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to steer.
+/// * `affinity_mask`: Bitmask of processors the thread may run on.
+///
+/// # Safety
+/// `thread` must name a thread row or the `GetCurrentThread` pseudo-handle.
+///
+/// # Returns
+/// The previous mask — see [`common_thread::set_thread_affinity_mask`].
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn SetThreadAffinityMask(thread: HANDLE, affinity_mask: u32) -> u32 {
+    common_thread::set_thread_affinity_mask(thread, affinity_mask) as u32
+}
+
+/// Read the process and system processor affinity masks.
+///
+/// # Arguments
+/// * `process`: Handle of the process to read.
+/// * `process_mask`: Receives the process mask.
+/// * `system_mask`: Receives the system mask.
+///
+/// # Safety
+/// Both output pointers must be writable when given.
+///
+/// # Returns
+/// `BOOL::TRUE` on success — see [`common_thread::get_process_affinity_mask`].
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn GetProcessAffinityMask(
+    process: HANDLE,
+    process_mask: *mut u32,
+    system_mask: *mut u32,
+) -> BOOL {
+    let (mut process_value, mut system_value) = (0usize, 0usize);
+    let answered = common_thread::get_process_affinity_mask(
+        process,
+        unsafe { process_mask.as_mut() }.map(|_| &mut process_value),
+        unsafe { system_mask.as_mut() }.map(|_| &mut system_value),
+    );
+    if answered.is_true() {
+        if let Some(process_mask) = unsafe { process_mask.as_mut() } {
+            *process_mask = process_value as u32;
+        }
+        if let Some(system_mask) = unsafe { system_mask.as_mut() } {
+            *system_mask = system_value as u32;
+        }
+    }
+    answered
+}
+
+/// Read a thread's creation, exit, kernel, and user times.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to read.
+/// * `creation_time`: Receives the creation time.
+/// * `exit_time`: Receives the exit time.
+/// * `kernel_time`: Receives the kernel-mode time.
+/// * `user_time`: Receives the user-mode time.
+///
+/// # Safety
+/// The four output pointers must be writable `FILETIME` slots when given.
+///
+/// # Returns
+/// `BOOL::TRUE` on success — see [`common_thread::get_thread_times`].
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn GetThreadTimes(
+    thread: HANDLE,
+    creation_time: *mut u64,
+    exit_time: *mut u64,
+    kernel_time: *mut u64,
+    user_time: *mut u64,
+) -> BOOL {
+    common_thread::get_thread_times(
+        thread,
+        unsafe { creation_time.as_mut() },
+        unsafe { exit_time.as_mut() },
+        unsafe { kernel_time.as_mut() },
+        unsafe { user_time.as_mut() },
+    )
+}
+
+// ── Thread context and selector entries ──────────────────────────
+
+/// Read a thread's `CONTEXT` structure.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread whose context would be read.
+/// * `_context`: Receives the thread's context record.
+///
+/// # Safety
+/// `thread` must name a thread row; `_context` must be a writable `CONTEXT`
+/// block when given.
+///
+/// # Returns
+/// `BOOL::FALSE` — see [`common_thread::thread_context_handle_ok`].
+#[rine_dlls::stubbed]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn GetThreadContext(thread: HANDLE, _context: *mut u8) -> BOOL {
+    // The check lands `ERROR_INVALID_HANDLE` on a handle naming no thread
+    // row; either way the emulator answers false.
+    let _ = common_thread::thread_context_handle_ok(thread);
+    BOOL::FALSE
+}
+
+/// Set a thread's `CONTEXT` structure.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread whose context would be written.
+/// * `_context`: The context record to write.
+///
+/// # Safety
+/// `thread` must name a thread row; `_context` must be a readable `CONTEXT`
+/// block when given.
+///
+/// # Returns
+/// `BOOL::FALSE` — see [`common_thread::thread_context_handle_ok`].
+#[rine_dlls::stubbed]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn SetThreadContext(thread: HANDLE, _context: *const u8) -> BOOL {
+    // The check lands `ERROR_INVALID_HANDLE` on a handle naming no thread
+    // row; either way the emulator answers false.
+    let _ = common_thread::thread_context_handle_ok(thread);
+    BOOL::FALSE
+}
+
+/// Look up a thread's segment-descriptor entry by selector.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread whose descriptor table would be read.
+/// * `_selector`: The selector value to look up.
+/// * `_entry`: Receives the descriptor entry.
+///
+/// # Safety
+/// `thread` must name a thread row; `_entry` must be a writable
+/// `LDT_ENTRY` slot when given.
+///
+/// # Returns
+/// `BOOL::FALSE` — see [`common_thread::thread_selector_handle_ok`].
+#[rine_dlls::stubbed]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn GetThreadSelectorEntry(
+    thread: HANDLE,
+    _selector: u32,
+    _entry: *mut u8,
+) -> BOOL {
+    // The check lands `ERROR_INVALID_HANDLE` on a handle naming no thread
+    // row; either way the emulator answers false.
+    let _ = common_thread::thread_selector_handle_ok(thread);
+    BOOL::FALSE
+}

@@ -207,6 +207,27 @@ impl HandleTable {
             _ => None,
         }
     }
+
+    /// True when the handle names a `CreateThread` row of this table.
+    pub fn is_thread_handle(&self, h: HANDLE) -> bool {
+        let inner = self.inner.lock().unwrap();
+        matches!(inner.map.get(&h.as_raw()), Some(HandleEntry::Thread(_)))
+    }
+
+    /// Store a thread row's exit code, as `TerminateThread` does.
+    ///
+    /// False when the handle names no thread row of this table.
+    pub fn set_thread_exit_code(&self, h: HANDLE, code: u32) -> bool {
+        let inner = self.inner.lock().unwrap();
+        match inner.map.get(&h.as_raw()) {
+            Some(HandleEntry::Thread(t)) => {
+                t.exit_code
+                    .store(code, std::sync::atomic::Ordering::Release);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Access the active session's kernel handle space (issue #87, roadmap R10b).

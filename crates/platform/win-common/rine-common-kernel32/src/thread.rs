@@ -2,7 +2,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use rine_types::errors::BOOL;
+use rine_types::errors::{
+    BOOL, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_INVALID_PRIORITY,
+    ERROR_NOT_SUPPORTED,
+};
 use rine_types::handles::{HANDLE, HandleEntry, handle_table};
 use rine_types::threading::{
     INFINITE, STILL_ACTIVE, TLS_OUT_OF_INDEXES, ThreadWaitable, WaitStatus, Waitable,
@@ -11,6 +14,20 @@ use threading_runtime as threading;
 use tracing::{debug, warn};
 
 const CREATE_SUSPENDED: u32 = 0x04;
+
+/// The `(DWORD)-1` answer `SuspendThread` and friends land on failure.
+const INVALID_THREAD_ANSWER: u32 = u32::MAX;
+
+/// `THREAD_PRIORITY_NORMAL`, the priority a Windows thread runs at inside
+/// its priority class.
+const THREAD_PRIORITY_NORMAL: i32 = 1;
+/// `THREAD_PRIORITY_IDLE`, the lowest priority class value.
+const THREAD_PRIORITY_IDLE: i32 = -15;
+/// `THREAD_PRIORITY_TIME_CRITICAL`, the highest priority class value.
+const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+/// `THREAD_PRIORITY_ERROR_RETURN`, the `(LONG)-1` `GetThreadPriority`
+/// answers for a failed read.
+const THREAD_PRIORITY_ERROR_RETURN: i32 = -1;
 
 /// The fake thread id the run's first `CreateThread` answers with, beside
 /// the kernel handle space's thread rows.
@@ -143,6 +160,58 @@ where
             HANDLE::NULL
         }
     }
+}
+
+/// Create a thread in another process of the run.
+///
+/// # Arguments
+/// * `process`: Handle of the process to create the thread in; only the
+///   run's own process answers.
+/// * `start_address`: Guest entry point the new thread runs.
+/// * `parameter`: Argument passed to that entry point.
+/// * `creation_flags`: `CREATE_SUSPENDED` and friends, as `CreateThread`.
+/// * `thread_id_out`: Receives the new thread's id.
+/// * `run_start`: The bitness crate's trampoline that enters the guest
+///   routine with the right calling convention.
+///
+/// # Safety
+/// `process` must name a process of the run; `start_address` must be a
+/// readable guest entry point of the caller's bitness.
+///
+/// # Returns
+/// A thread handle for the run's own process; `HANDLE::NULL` with
+/// `ERROR_INVALID_HANDLE` for any other process, or for a null start
+/// address.
+///
+/// # Notes
+/// Missing implementation features:
+/// - Creating a thread in a second process is not modeled: a handle for
+///   the run's own process starts the thread here, and the access rights
+///   `PROCESS_CREATE_THREAD` would gate are not checked.
+pub fn create_remote_thread<F>(
+    process: HANDLE,
+    start_address: usize,
+    parameter: usize,
+    creation_flags: u32,
+    thread_id_out: Option<&mut u32>,
+    run_start: F,
+) -> HANDLE
+where
+    F: FnOnce(usize, usize) -> u32 + Send + 'static,
+{
+    if process != crate::process::get_current_process() {
+        crate::process::set_last_error(rine_types::errors::ERROR_INVALID_HANDLE);
+        warn!("CreateRemoteThread: a handle naming no process of the run answers failure");
+        return HANDLE::NULL;
+    }
+
+    create_thread(
+        start_address,
+        parameter,
+        creation_flags,
+        thread_id_out,
+        run_start,
+    )
 }
 
 /// Allocate a TLS index.
@@ -463,6 +532,403 @@ fn wait_for_any(waitables: &[Waitable], duration: Duration) -> u32 {
     }
 }
 
+// ── Thread suspension, termination, and exit ─────────────────────
+
+/// Suspend the execution of a thread, answering with its new suspend count.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to suspend.
+///
+/// # Safety
+/// `thread` must name a `CreateThread` row of the kernel handle space, or
+/// the `GetCurrentThread` pseudo-handle.
+///
+/// # Returns
+/// `(DWORD)-1`: every call fails, because rine cannot stop a host thread
+/// part way through its instructions.
+///
+/// # Notes
+/// Missing implementation features:
+/// - Suspending a host thread at a safe point is not implemented, so the
+///   call answers `ERROR_NOT_SUPPORTED` instead of pausing the thread.
+/// - `CreateThread` starts a `CREATE_SUSPENDED` thread immediately, so the
+///   suspend count the call would return never exists.
+pub fn suspend_thread(thread: HANDLE) -> u32 {
+    if !thread_row(thread) {
+        crate::process::set_last_error(ERROR_INVALID_HANDLE);
+        return INVALID_THREAD_ANSWER;
+    }
+
+    crate::process::set_last_error(ERROR_NOT_SUPPORTED);
+    INVALID_THREAD_ANSWER
+}
+
+/// Resume a suspended thread, answering with its previous suspend count.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to resume.
+///
+/// # Safety
+/// `thread` must name a `CreateThread` row of the kernel handle space.
+///
+/// # Returns
+/// `0` for a thread row — no thread of the run ever waits suspended.
+/// `(DWORD)-1` with `ERROR_INVALID_HANDLE` for a handle naming no thread.
+///
+/// # Notes
+/// Missing implementation features:
+/// - No host thread is ever held suspended, so the resume has nothing to
+///   release and the suspend count it reports stays zero.
+pub fn resume_thread(thread: HANDLE) -> u32 {
+    if !thread_row(thread) {
+        crate::process::set_last_error(ERROR_INVALID_HANDLE);
+        return INVALID_THREAD_ANSWER;
+    }
+
+    0
+}
+
+/// End a thread, storing its exit code.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to end.
+/// * `exit_code`: Exit code the thread answers with.
+///
+/// # Safety
+/// `thread` must name a `CreateThread` row of the kernel handle space;
+/// `exit_code` needs no contract beyond its value.
+///
+/// # Returns
+/// `BOOL::TRUE` for a thread row, whose stored exit code becomes
+/// `exit_code`; `BOOL::FALSE` with `ERROR_INVALID_HANDLE` otherwise.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The host thread keeps running: rine has no way to stop a guest thread
+///   part way through its instructions, so only the exit code lands.
+/// - A terminated thread keeps signalling its wait rows on its own
+///   schedule, not at the call.
+pub fn terminate_thread(thread: HANDLE, exit_code: u32) -> BOOL {
+    if handle_table().set_thread_exit_code(thread, exit_code) {
+        BOOL::TRUE
+    } else {
+        crate::process::set_last_error(ERROR_INVALID_HANDLE);
+        BOOL::FALSE
+    }
+}
+
+/// End the calling thread, storing its exit code.
+///
+/// # Arguments
+/// * `exit_code`: Exit code the thread answers with.
+///
+/// # Safety
+/// The guest contract is the calling thread's own: nothing to check.
+///
+/// # Notes
+/// Missing implementation features:
+/// - Ending the calling host thread is not implemented: the call answers
+///   and the guest thread runs on. The run's own exit lane lands the exit
+///   code once the guest reaches process exit.
+pub fn exit_thread(exit_code: u32) {
+    // The calling thread's row is the run's, and the run's exit code lands
+    // at process exit; the exit code has nowhere to go until then.
+    let _ = exit_code;
+}
+
+// ── Thread priority and processor placement ──────────────────────
+
+/// Read a thread's scheduling priority.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to read.
+///
+/// # Safety
+/// `thread` must name a `CreateThread` row of the kernel handle space, or
+/// the `GetCurrentThread` pseudo-handle.
+///
+/// # Returns
+/// `THREAD_PRIORITY_NORMAL` (1) for a thread row, the priority rine leaves
+/// every host thread at; `THREAD_PRIORITY_ERROR_RETURN` (-1) with
+/// `ERROR_INVALID_HANDLE` for any other handle.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The host scheduler's per-thread priority is not read, so the answer
+///   stays the default priority rather than one `SetThreadPriority` landed.
+pub fn get_thread_priority(thread: HANDLE) -> i32 {
+    if thread_row(thread) {
+        THREAD_PRIORITY_NORMAL
+    } else {
+        crate::process::set_last_error(ERROR_INVALID_HANDLE);
+        THREAD_PRIORITY_ERROR_RETURN
+    }
+}
+
+/// Set a thread's scheduling priority.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to steer.
+/// * `priority`: Priority class value, `THREAD_PRIORITY_IDLE` (-15) through
+///   `THREAD_PRIORITY_TIME_CRITICAL` (15).
+///
+/// # Safety
+/// `thread` must name a `CreateThread` row of the kernel handle space, or
+/// the `GetCurrentThread` pseudo-handle.
+///
+/// # Returns
+/// `BOOL::TRUE` for a thread row and a priority inside the class range;
+/// `BOOL::FALSE` with `ERROR_INVALID_HANDLE` or `ERROR_INVALID_PRIORITY`.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The host scheduler is not steered: the call records success without
+///   moving the thread's real priority, and a later `GetThreadPriority`
+///   answers the default rather than the value stored here.
+pub fn set_thread_priority(thread: HANDLE, priority: i32) -> BOOL {
+    if !thread_row(thread) {
+        crate::process::set_last_error(ERROR_INVALID_HANDLE);
+        return BOOL::FALSE;
+    }
+    if !(THREAD_PRIORITY_IDLE..=THREAD_PRIORITY_TIME_CRITICAL).contains(&priority) {
+        crate::process::set_last_error(ERROR_INVALID_PRIORITY);
+        return BOOL::FALSE;
+    }
+
+    BOOL::TRUE
+}
+
+/// Suggest a processor for a thread, answering with the previous suggestion.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to steer.
+/// * `ideal_processor`: Processor number to suggest, `MAXIMUM_PROCESSORS`
+///   (31) meaning "no preference".
+///
+/// # Safety
+/// `thread` must name a `CreateThread` row of the kernel handle space, or
+/// the `GetCurrentThread` pseudo-handle.
+///
+/// # Returns
+/// `0` — the previous suggestion — for a thread row; `(DWORD)-1` with
+/// `ERROR_INVALID_HANDLE` otherwise.
+///
+/// # Notes
+/// Missing implementation features:
+/// - Processor affinity is not steered, so the suggested processor number
+///   is recorded nowhere and the answer names processor 0 as the previous
+///   suggestion.
+pub fn set_thread_ideal_processor(thread: HANDLE, ideal_processor: u32) -> u32 {
+    if !thread_row(thread) {
+        crate::process::set_last_error(ERROR_INVALID_HANDLE);
+        return INVALID_THREAD_ANSWER;
+    }
+    let _ = ideal_processor;
+
+    0
+}
+
+/// Set a thread's processor affinity mask, answering with the previous mask.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to steer.
+/// * `affinity_mask`: Bitmask of processors the thread may run on.
+///
+/// # Safety
+/// `thread` must name a `CreateThread` row of the kernel handle space, or
+/// the `GetCurrentThread` pseudo-handle.
+///
+/// # Returns
+/// The previous mask, one per processor the run's host answers, for a
+/// thread row; `0` with `ERROR_INVALID_HANDLE` for a bad handle or a mask
+/// of zero.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The host scheduler is not steered: the mask is checked, not applied,
+///   and the answer describes the run's processors rather than a mask the
+///   thread was ever limited to.
+pub fn set_thread_affinity_mask(thread: HANDLE, affinity_mask: u32) -> usize {
+    if !thread_row(thread) {
+        crate::process::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if affinity_mask == 0 {
+        crate::process::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    process_affinity_mask()
+}
+
+/// Read the process and system processor affinity masks.
+///
+/// # Arguments
+/// * `process`: Handle of the process to read, or the `GetCurrentProcess`
+///   pseudo-handle.
+/// * `process_mask`: Receives the process mask.
+/// * `system_mask`: Receives the system mask.
+///
+/// # Safety
+/// `process` must name the current process; both output pointers must be
+/// writable when given.
+///
+/// # Returns
+/// `BOOL::TRUE` with both outputs written for the current process;
+/// `BOOL::FALSE` with `ERROR_INVALID_HANDLE` otherwise.
+///
+/// # Notes
+/// Missing implementation features:
+/// - Only the emulated run's own process answers: the mask counts the
+///   host's processors rather than a mask the Windows loader handed the
+///   guest process.
+pub fn get_process_affinity_mask(
+    process: HANDLE,
+    process_mask: Option<&mut usize>,
+    system_mask: Option<&mut usize>,
+) -> BOOL {
+    if process != crate::process::get_current_process() {
+        crate::process::set_last_error(ERROR_INVALID_HANDLE);
+        return BOOL::FALSE;
+    }
+
+    let mask = process_affinity_mask();
+    if let Some(process_mask) = process_mask {
+        *process_mask = mask;
+    }
+    if let Some(system_mask) = system_mask {
+        *system_mask = mask;
+    }
+    BOOL::TRUE
+}
+
+/// Read a thread's creation, exit, kernel, and user times.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to read.
+/// * `creation_time`: Receives the thread's creation time.
+/// * `exit_time`: Receives the thread's exit time.
+/// * `kernel_time`: Receives the thread's kernel-mode time.
+/// * `user_time`: Receives the thread's user-mode time.
+///
+/// # Safety
+/// `thread` must name a `CreateThread` row of the kernel handle space; the
+/// four output pointers must be writable `FILETIME` slots when given.
+///
+/// # Returns
+/// `BOOL::TRUE` with the four outputs written; `BOOL::FALSE` with
+/// `ERROR_INVALID_HANDLE` for any other handle.
+///
+/// # Notes
+/// Missing implementation features:
+/// - Per-thread CPU clocks are not read from the host, so the four times
+///   land as zero rather than the thread's real creation, exit, kernel, and
+///   user times.
+pub fn get_thread_times(
+    thread: HANDLE,
+    creation_time: Option<&mut u64>,
+    exit_time: Option<&mut u64>,
+    kernel_time: Option<&mut u64>,
+    user_time: Option<&mut u64>,
+) -> BOOL {
+    if !thread_row(thread) {
+        crate::process::set_last_error(ERROR_INVALID_HANDLE);
+        return BOOL::FALSE;
+    }
+
+    for slot in [creation_time, exit_time, kernel_time, user_time]
+        .into_iter()
+        .flatten()
+    {
+        *slot = 0;
+    }
+
+    BOOL::TRUE
+}
+
+// ── Thread context and selector entries ──────────────────────────
+
+/// Check the handle the thread-context family shares.
+///
+/// The three Windows calls that read or write a guest thread's `CONTEXT`
+/// structure need the same handle answer, so the bitness crates cross here
+/// before decoding the bitness-specific structure.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread the caller would read or write.
+///
+/// # Safety
+/// `thread` must name a `CreateThread` row of the kernel handle space, or
+/// the `GetCurrentThread` pseudo-handle.
+///
+/// # Returns
+/// `true` when the handle names a thread row; `false` after
+/// `ERROR_INVALID_HANDLE` lands.
+///
+/// # Notes
+/// Missing implementation features:
+/// - Windows reads the `CONTEXT` of a suspended thread only, so every
+///   thread-context call still fails with `ERROR_NOT_SUPPORTED` once this
+///   check passes.
+pub fn thread_context_handle_ok(thread: HANDLE) -> bool {
+    if !thread_row(thread) {
+        crate::process::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
+
+    crate::process::set_last_error(ERROR_NOT_SUPPORTED);
+    false
+}
+
+/// Check the handle the thread-selector calls share.
+///
+/// `GetThreadSelectorEntry` needs the same handle answer as the context
+/// family, and the same rule about a suspended thread.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread whose segment register would be read.
+///
+/// # Safety
+/// `thread` must name a `CreateThread` row of the kernel handle space.
+///
+/// # Returns
+/// `true` when the handle names a thread row; `false` after
+/// `ERROR_INVALID_HANDLE` lands.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The emulator answers no Windows segment-descriptor table, so the
+///   selector entry lookup lands nowhere even once this check passes.
+pub fn thread_selector_handle_ok(thread: HANDLE) -> bool {
+    thread_context_handle_ok(thread)
+}
+
+// ── Process-wide helpers the thread family reads ─────────────────
+
+/// The process mask the run's host answers: one bit per usable processor.
+pub(crate) fn process_affinity_mask() -> usize {
+    let cpus = processor_count() as usize;
+    match cpus {
+        0 => 0,
+        count if count >= usize::BITS as usize => usize::MAX,
+        count => (1usize << count) - 1,
+    }
+}
+
+/// The processor count the run's host answers.
+pub(crate) fn processor_count() -> u32 {
+    std::thread::available_parallelism()
+        .map(|count| count.get() as u32)
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// True when the handle names a `CreateThread` row or the calling thread's
+/// pseudo-handle.
+fn thread_row(thread: HANDLE) -> bool {
+    thread == current_thread() || handle_table().is_thread_handle(thread)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,5 +1178,130 @@ mod tests {
         );
         handle_table().remove(h1);
         handle_table().remove(h2);
+    }
+
+    // ── suspend, resume, terminate, and priority ──────────────────
+
+    /// A `CreateThread` row the caller owns, for the shape the thread
+    /// family answers without suspending a host thread.
+    fn thread_row_handle() -> HANDLE {
+        let completed = Arc::new((Mutex::new(false), Condvar::new()));
+        handle_table().insert(HandleEntry::Thread(ThreadWaitable {
+            exit_code: Arc::new(AtomicU32::new(STILL_ACTIVE)),
+            completed: Arc::clone(&completed),
+        }))
+    }
+
+    #[test]
+    fn suspend_thread_answers_failure_without_pausing_the_host_thread() {
+        let thread = thread_row_handle();
+        assert_eq!(suspend_thread(thread), INVALID_THREAD_ANSWER);
+        assert_eq!(
+            suspend_thread(HANDLE::from_raw(0xDEAD)),
+            INVALID_THREAD_ANSWER,
+            "a handle naming no thread answers the same failure",
+        );
+        handle_table().remove(thread);
+    }
+
+    #[test]
+    fn resume_thread_reports_no_suspend_count_for_a_thread_row() {
+        let thread = thread_row_handle();
+        assert_eq!(resume_thread(thread), 0);
+        assert_eq!(
+            resume_thread(HANDLE::from_raw(0xDEAD)),
+            INVALID_THREAD_ANSWER
+        );
+        handle_table().remove(thread);
+    }
+
+    #[test]
+    fn terminate_thread_lands_the_exit_code_the_thread_row_reads_back() {
+        let thread = thread_row_handle();
+        assert!(terminate_thread(thread, 99).is_true());
+        let mut exit_code = 0;
+        assert!(get_exit_code_thread(thread, Some(&mut exit_code)).is_true());
+        assert_eq!(exit_code, 99);
+        assert!(terminate_thread(HANDLE::from_raw(0xDEAD), 1).is_false());
+        handle_table().remove(thread);
+    }
+
+    #[test]
+    fn thread_priority_reads_normal_and_validates_the_class_range() {
+        assert_eq!(
+            get_thread_priority(current_thread()),
+            THREAD_PRIORITY_NORMAL
+        );
+        assert_eq!(
+            get_thread_priority(HANDLE::from_raw(0xDEAD)),
+            THREAD_PRIORITY_ERROR_RETURN
+        );
+        assert!(
+            set_thread_priority(current_thread(), THREAD_PRIORITY_IDLE).is_true(),
+            "a priority inside the class range answers success"
+        );
+        assert!(set_thread_priority(current_thread(), 24).is_false());
+        handle_table().remove(handle_table().insert(HandleEntry::Thread(ThreadWaitable {
+            exit_code: Arc::new(AtomicU32::new(STILL_ACTIVE)),
+            completed: Arc::new((Mutex::new(false), Condvar::new())),
+        })));
+    }
+
+    #[test]
+    fn affinity_masks_answer_the_run_processors_and_reject_zero() {
+        let previous = set_thread_affinity_mask(current_thread(), 1);
+        assert_ne!(previous, 0, "the run answers at least one processor");
+        assert_eq!(set_thread_affinity_mask(current_thread(), 0), 0);
+
+        let mut process_mask = 0;
+        let mut system_mask = 0;
+        assert!(
+            get_process_affinity_mask(
+                crate::process::get_current_process(),
+                Some(&mut process_mask),
+                Some(&mut system_mask),
+            )
+            .is_true()
+        );
+        assert_eq!(process_mask, system_mask);
+        assert_ne!(process_mask, 0);
+        assert!(
+            get_process_affinity_mask(HANDLE::from_raw(0xDEAD), None, None).is_false(),
+            "a handle naming no process of the run answers failure",
+        );
+    }
+
+    #[test]
+    fn thread_times_land_zero_for_now_and_reject_a_bad_handle() {
+        let thread = thread_row_handle();
+        let (mut creation, mut exit, mut kernel, mut user) = (1, 1, 1, 1);
+        assert!(
+            get_thread_times(
+                thread,
+                Some(&mut creation),
+                Some(&mut exit),
+                Some(&mut kernel),
+                Some(&mut user),
+            )
+            .is_true()
+        );
+        assert_eq!((creation, exit, kernel, user), (0, 0, 0, 0));
+        assert!(
+            get_thread_times(HANDLE::from_raw(0xDEAD), None, None, None, None).is_false(),
+            "a handle naming no thread answers failure"
+        );
+        handle_table().remove(thread);
+    }
+
+    #[test]
+    fn thread_context_and_selector_handles_check_the_row_before_answering() {
+        let thread = thread_row_handle();
+        assert!(
+            !thread_context_handle_ok(thread),
+            "rine reads no suspended thread context, so the handle check \
+             passes and the call still fails",
+        );
+        assert!(!thread_selector_handle_ok(HANDLE::from_raw(0xDEAD)));
+        handle_table().remove(thread);
     }
 }

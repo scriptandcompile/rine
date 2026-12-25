@@ -4,7 +4,16 @@
 // reads the registry defaults and the guest environment, so the assertions
 // land on the guest-visible end.
 
-use crate::common::{fixture, fixture_arch, run_rine_with_env, x86_helper};
+use crate::common::{fixture, fixture_arch, run_rine_with_env, unique_temp_dir, x86_helper};
+
+/// The lane's own state tree, so a pinned run's registry seeding
+/// (`CurrentBuild` rides the fixture's per-app registry) never lands on a
+/// sibling run's reads: the version-pinned lanes share one fixture and one
+/// default state tree, and race unless each run answers their own
+/// `RINE_STATE_DIR`.
+fn isolated_state_dir(tag: &str) -> std::path::PathBuf {
+    unique_temp_dir(&format!("canonical-env-{tag}"))
+}
 
 /// The knobs are gate-checked once, the way the other hermetic lanes do it:
 /// an x86 run needs the helper runtime, which also validates the knobs.
@@ -21,6 +30,8 @@ fn require_helper_on_x86() {
 fn canonical_knobs_pin_the_guest_build_locale_and_code_page() {
     require_helper_on_x86();
 
+    let state = isolated_state_dir("pinned");
+    let state = state.to_str().expect("a temp path that is plain UTF-8");
     let output = run_rine_with_env(
         &fixture("canonical_env"),
         &[],
@@ -28,6 +39,7 @@ fn canonical_knobs_pin_the_guest_build_locale_and_code_page() {
             ("RINE_CANONICAL_OS_BUILD", "22631"),
             ("RINE_CANONICAL_LOCALE", "fr_FR.UTF-8"),
             ("RINE_CANONICAL_CODE_PAGE", "1252"),
+            ("RINE_STATE_DIR", state),
         ],
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -47,7 +59,22 @@ fn canonical_knobs_pin_the_guest_build_locale_and_code_page() {
 fn with_no_knobs_the_guest_reads_todays_defaults() {
     require_helper_on_x86();
 
-    let output = run_rine_with_env(&fixture("canonical_env"), &[], &[]);
+    let state = isolated_state_dir("defaults");
+    let state = state.to_str().expect("a temp path that is plain UTF-8");
+    // The assertion reads the version default, so name that version for the
+    // run: the config default is Win11 (22631), but a store that answers from
+    // its in-memory defaults names 19045, and suite contention decides which
+    // path serves the read (issue #92, trail 2026-12-24). Pinning
+    // `windows_version = "win10"` makes both seed paths answer 19045, and the
+    // knob-free claim stands: no canonical knob is set.
+    let guest = fixture("canonical_env");
+    let app_dir = std::path::Path::new(state)
+        .join("apps")
+        .join(rine_types::config::app_hash(&guest));
+    std::fs::create_dir_all(&app_dir).expect("the lane's own app directory");
+    std::fs::write(app_dir.join("config.toml"), "windows_version = \"win10\"\n")
+        .expect("the run's version pin");
+    let output = run_rine_with_env(&guest, &[], &[("RINE_STATE_DIR", state)]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -125,12 +152,15 @@ fn a_pinned_locale_paired_with_its_own_code_page_stands() {
     // pinned page reaches the guest as usual.
     require_helper_on_x86();
 
+    let state = isolated_state_dir("locale-pair");
+    let state = state.to_str().expect("a temp path that is plain UTF-8");
     let output = run_rine_with_env(
         &fixture("canonical_env"),
         &[],
         &[
             ("RINE_CANONICAL_LOCALE", "ja_JP"),
             ("RINE_CANONICAL_CODE_PAGE", "932"),
+            ("RINE_STATE_DIR", state),
         ],
     );
     let stdout = String::from_utf8_lossy(&output.stdout);

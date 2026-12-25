@@ -44,7 +44,7 @@ fn args_cell() -> &'static ArgsCell {
 
 pub fn cached_main_args() -> &'static MainArgs {
     args_cell().narrow.get_or_init(|| {
-        let args: Vec<String> = std::env::args().collect();
+        let args: Vec<String> = rine_types::guest_argv::guest_argv();
         let argv_strings: Vec<CString> = args
             .iter()
             .map(|arg| CString::new(arg.as_str()).unwrap_or_default())
@@ -124,8 +124,8 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 /// Returns the cached wide-character main arguments and environment,
-/// initializing them from [`std::env::args`] and [`std::env::vars`] on
-/// first access.
+/// initializing them from [`guest_argv`](rine_types::guest_argv::guest_argv)
+/// and [`std::env::vars`] on first access.
 ///
 /// # Notes
 /// - The returned pointers remain valid for the lifetime of the process.
@@ -133,7 +133,7 @@ fn to_wide(s: &str) -> Vec<u16> {
 /// - Environment variables are formatted as `"KEY=VALUE"` wide strings.
 pub fn cached_wide_main_args() -> &'static MainArgsW {
     cached_wide_main_args_cell().get_or_init(|| {
-        let args: Vec<String> = std::env::args().collect();
+        let args: Vec<String> = rine_types::guest_argv::guest_argv();
 
         let argv_strings: Vec<Vec<u16>> = args.iter().map(|arg| to_wide(arg.as_str())).collect();
         let mut argv_ptrs: Vec<*mut u16> = argv_strings

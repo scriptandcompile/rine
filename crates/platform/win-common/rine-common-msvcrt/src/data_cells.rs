@@ -21,6 +21,9 @@ struct DataCells {
     fmode: SyncPtr<*mut i32>,
     initenv: SyncPtr<*mut usize>,
     winitenv: SyncPtr<*mut usize>,
+    // The `__mb_cur_max` cell the old 32-bit msvcrt exports as data, not a
+    // function: the maximum multibyte length the run's locale answers.
+    mb_cur_max: SyncPtr<*mut i32>,
     // The wide command-line block stays a leaked block on purpose: the
     // `_wcmdln` export hands its pointer to emulated CRT code, which may
     // hand it back to `free`, so the cell must never hand out an
@@ -41,6 +44,7 @@ impl DataCells {
             winitenv: SyncPtr(leaked_usize(0)),
             wcmdln: SyncPtr(wcmdln),
             wcmdln_ptr,
+            mb_cur_max: SyncPtr(leaked_i32(1)),
         }
     }
 }
@@ -50,9 +54,9 @@ fn data_cells() -> &'static DataCells {
 }
 
 /// The `_wcmdln` string itself: the joined command line, built once per
-/// run from `std::env::args()`, space-containing arguments quoted.
+/// run from the guest's own argv, space-containing arguments quoted.
 fn build_wcmdln() -> Box<[u16]> {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = rine_types::guest_argv::guest_argv();
     let joined = args
         .iter()
         .map(|a| {
@@ -83,6 +87,12 @@ fn build_wcmdln() -> Box<[u16]> {
 /// Currently, this is just a stub that returns a pointer to a variable that is not actually used.
 pub fn commode_ptr() -> *mut i32 {
     data_cells().commode.0
+}
+
+/// Gets a pointer to the run's `__mb_cur_max` data cell, the maximum
+/// multibyte-character length for the run's locale.
+pub fn mb_cur_max_ptr() -> *mut i32 {
+    data_cells().mb_cur_max.0
 }
 
 /// Gets a pointer to the file mode variable.
@@ -125,7 +135,7 @@ pub fn winitenv_ptr() -> *mut usize {
 ///
 /// # Returns
 /// A pointer to a null-terminated UTF-16LE command line string,
-/// reconstructed from `std::env::args()` with space-containing arguments
+/// reconstructed from the guest's own argv with space-containing arguments
 /// quoted. The returned pointer is valid for the lifetime of the run.
 ///
 /// # Notes
