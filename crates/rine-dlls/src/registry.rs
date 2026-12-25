@@ -210,9 +210,8 @@ pub struct DllRegistry {
     /// pins: a forced DLL registers no provider factory or built-in
     /// plugin, and every lookup of its exports lands on the registry's
     /// fallback stub (issue #61). A plain `Vec` because the list is short,
-    /// the probes in `forced_stub_probe` stay hashless, and a hashbrown
-    /// probe on the DLL load path miscompiles in debug-built plugin images
-    /// on i586 (LLVM drops an aligned SSE spill into an unaligned frame).
+    /// the probes in `forced_stub_probe` stay hashless, and a forced DLL
+    /// consults none of the provider tables.
     forced_stub_dlls: Vec<String>,
     /// Map from lowercase DLL name -> per-DLL table of the `role: Override`
     /// entries that providers declared (issue #58). The registry consults
@@ -437,9 +436,9 @@ impl DllRegistry {
     }
 
     /// True when the normalized DLL name sits in the forced-stub list. The
-    /// config file's list is short, so the linear scan is plenty and it
-    /// keeps the probe off hashbrown, whose SSE probe crashes on
-    /// debug-built i586 plugin images.
+    /// config file's list is short, so the linear scan is plenty and the
+    /// probe stays hashless. (Issue #61 pins the guard ahead of every
+    /// provider probe.)
     fn forced_stub_probe(&self, dll_key: &str) -> bool {
         self.forced_stub_dlls
             .iter()
@@ -522,7 +521,7 @@ impl DllRegistry {
             return result;
         }
         note_unimplemented_slot(key.as_str(), name);
-        LookupResult::Unimplemented(unimplemented_fallback())
+        LookupResult::Unimplemented(unimplemented_fallback(name))
     }
 
     /// Look up a function by DLL name and ordinal number.
@@ -556,7 +555,7 @@ impl DllRegistry {
             return LookupResult::Found(func);
         }
         note_unimplemented_slot(key.as_str(), &format!("#{ordinal}"));
-        LookupResult::Unimplemented(unimplemented_fallback())
+        LookupResult::Unimplemented(unimplemented_fallback(&format!("#{ordinal}")))
     }
 
     /// Every lookup of a forced DLL answers the fallback stub: the
@@ -567,7 +566,10 @@ impl DllRegistry {
     /// `docs/standards.md` documents under "Fail loudly at import time").
     fn answer_forced_stub(&self, key: &str, function: &str) -> LookupResult {
         note_unimplemented_slot(key, function);
-        LookupResult::Stub(unimplemented_fallback())
+        // The forced slot answers the shape published for the export name, so
+        // a guest calling through it cleans its stack like the real export
+        // would have (issue #98).
+        LookupResult::Stub(unimplemented_fallback(function))
     }
 
     /// Returns the list of DLL names this registry knows about.
@@ -1102,6 +1104,82 @@ unsafe extern "win64" fn unimplemented_export_stub() -> u64 {
     answer_stub()
 }
 
+/// The x86 fallback thunk answers a guest that calls the Win32 API as the
+/// interface declares it — an `stdcall` call whose arguments the callee pops.
+/// A thunk that pops nothing leaks the guest's pushed argument across the
+/// stubbed call: the guest carries on with its stack one word off, and the
+/// next host call it enters faults on its misaligned stack (issue #98). So
+/// the x86 thunk is shape-selected from the arity the plugin crates publish
+/// for the export name, and answers with the same cleanup the real export
+/// would have done.
+#[cfg(not(target_arch = "x86_64"))]
+const UNIMPLEMENTED_EXPORT_SHAPES: &[(&str, u8)] =
+    include!(concat!(env!("OUT_DIR"), "/export_shapes.rs"));
+
+/// The published arity of an x86 export name. Names the table lack — an
+/// ordinal lookup, an export no plugin crate published — have no shape, and
+/// the slot takes the thunk that pops no arguments.
+#[cfg(not(target_arch = "x86_64"))]
+fn stub_shape_arity(function: &str) -> Option<u8> {
+    UNIMPLEMENTED_EXPORT_SHAPES
+        .iter()
+        .find_map(|&(name, arity)| (name == function).then_some(arity))
+}
+
+/// One x86 fallback thunk: the `extern "stdcall"` cleanup of one published
+/// arity, `arity` parameter words dropped for the disposition's answer.
+#[cfg(not(target_arch = "x86_64"))]
+macro_rules! stub_shape_thunk {
+    ($name:ident $(, $arg:ident)* $(,)?) => {
+        #[allow(
+            clippy::missing_safety_doc,
+            clippy::too_many_arguments,
+            unused_variables,
+            reason = "one thunk per published x86 export shape"
+        )]
+        unsafe extern "stdcall" fn $name( $( $arg: usize ),* ) -> u32 {
+            answer_stub() as u32
+        }
+    };
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+stub_shape_thunk!(stub_shape_arity0);
+#[cfg(not(target_arch = "x86_64"))]
+stub_shape_thunk!(stub_shape_arity1, arg0);
+#[cfg(not(target_arch = "x86_64"))]
+stub_shape_thunk!(stub_shape_arity2, arg0, arg1);
+#[cfg(not(target_arch = "x86_64"))]
+stub_shape_thunk!(stub_shape_arity3, arg0, arg1, arg2);
+#[cfg(not(target_arch = "x86_64"))]
+stub_shape_thunk!(stub_shape_arity4, arg0, arg1, arg2, arg3);
+#[cfg(not(target_arch = "x86_64"))]
+stub_shape_thunk!(stub_shape_arity5, arg0, arg1, arg2, arg3, arg4);
+#[cfg(not(target_arch = "x86_64"))]
+stub_shape_thunk!(stub_shape_arity6, arg0, arg1, arg2, arg3, arg4, arg5);
+#[cfg(not(target_arch = "x86_64"))]
+stub_shape_thunk!(stub_shape_arity7, arg0, arg1, arg2, arg3, arg4, arg5, arg6);
+#[cfg(not(target_arch = "x86_64"))]
+stub_shape_thunk!(stub_shape_arity8, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7);
+#[cfg(not(target_arch = "x86_64"))]
+stub_shape_thunk!(stub_shape_arity9, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8);
+#[cfg(not(target_arch = "x86_64"))]
+stub_shape_thunk!(stub_shape_arity10, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9);
+#[cfg(not(target_arch = "x86_64"))]
+stub_shape_thunk!(stub_shape_arity11, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10);
+#[cfg(not(target_arch = "x86_64"))]
+stub_shape_thunk!(stub_shape_arity12, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11);
+#[cfg(not(target_arch = "x86_64"))]
+stub_shape_thunk!(stub_shape_arity13, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12);
+#[cfg(not(target_arch = "x86_64"))]
+stub_shape_thunk!(stub_shape_arity14, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13);
+#[cfg(not(target_arch = "x86_64"))]
+stub_shape_thunk!(stub_shape_arity15, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14);
+
+/// The fallback thunk for a shape the plugin crates never published: the
+/// host never learned the parameter words to pop, so the thunk pops none.
+/// Published x86 exports all carry a shape; the shape-free thunk answers
+/// ordinal lookups and names no plugin publishes.
 #[cfg(not(target_arch = "x86_64"))]
 unsafe extern "C" fn unimplemented_export_stub() -> u32 {
     answer_stub() as u32
@@ -1149,13 +1227,44 @@ fn raise_unimplemented_export_fault() -> u64 {
 /// never spells. The transmute follows the precedent `as_win_api!` sets
 /// for plugin exports: the PE caller invokes through the IAT with its own
 /// argument layout either way.
-fn unimplemented_fallback() -> WinApiFunc {
+fn unimplemented_fallback(function: &str) -> WinApiFunc {
     #[cfg(target_arch = "x86_64")]
-    let stub: unsafe extern "win64" fn() -> u64 = unimplemented_export_stub;
+    {
+        // x64 Win32 knows no callee-cleaned ABI: the thunk is shape-free, and
+        // no stubbed call ever leaves a 64-bit guest stack short a word.
+        let _ = function;
+        let stub: unsafe extern "win64" fn() -> u64 = unimplemented_export_stub;
+        // SAFETY: all function pointers are pointer-sized.
+        unsafe { core::mem::transmute::<*const (), WinApiFunc>(stub as *const ()) }
+    }
     #[cfg(not(target_arch = "x86_64"))]
-    let stub: unsafe extern "C" fn() -> u32 = unimplemented_export_stub;
-    // SAFETY: all function pointers are pointer-sized.
-    unsafe { core::mem::transmute::<*const (), WinApiFunc>(stub as *const ()) }
+    {
+        // The published shape answers its thunk, the guest's `stdcall` call
+        // balanced by the thunk popping the parameter words (issue #98). The
+        // shape-free thunk answers an ordinal lookup, or a name no plugin
+        // crate publishes.
+        let stub: *const () = match stub_shape_arity(function) {
+            Some(0) => stub_shape_arity0 as *const (),
+            Some(1) => stub_shape_arity1 as *const (),
+            Some(2) => stub_shape_arity2 as *const (),
+            Some(3) => stub_shape_arity3 as *const (),
+            Some(4) => stub_shape_arity4 as *const (),
+            Some(5) => stub_shape_arity5 as *const (),
+            Some(6) => stub_shape_arity6 as *const (),
+            Some(7) => stub_shape_arity7 as *const (),
+            Some(8) => stub_shape_arity8 as *const (),
+            Some(9) => stub_shape_arity9 as *const (),
+            Some(10) => stub_shape_arity10 as *const (),
+            Some(11) => stub_shape_arity11 as *const (),
+            Some(12) => stub_shape_arity12 as *const (),
+            Some(13) => stub_shape_arity13 as *const (),
+            Some(14) => stub_shape_arity14 as *const (),
+            Some(15) => stub_shape_arity15 as *const (),
+            _ => unimplemented_export_stub as *const (),
+        };
+        // SAFETY: all function pointers are pointer-sized.
+        unsafe { core::mem::transmute::<*const (), WinApiFunc>(stub) }
+    }
 }
 
 #[cfg(test)]
@@ -2461,7 +2570,7 @@ mod tests {
         reg.apply_force_stub(&dll_config);
         reg.register_plugin_factory(|| Box::new(ForcedPlugin));
 
-        let fallback = unimplemented_fallback() as usize;
+        let fallback = unimplemented_fallback("ForcedFunc") as usize;
         let result = reg.resolve_by_name("Forced.dll", "ForcedFunc");
         match result {
             LookupResult::Stub(func) => assert_eq!(
@@ -2516,7 +2625,7 @@ mod tests {
         );
         let result = reg.resolve_by_name("forced.dll", "Anything");
         assert!(
-            matches!(result, LookupResult::Stub(func) if func as usize == unimplemented_fallback() as usize),
+            matches!(result, LookupResult::Stub(func) if func as usize == unimplemented_fallback("Anything") as usize),
             "the forced DLL still answers on the fallback stub"
         );
     }
@@ -2573,12 +2682,27 @@ mod tests {
         );
         let result = reg.resolve_by_name("forced.dll", "ForcedFunc");
         assert!(
-            matches!(result, LookupResult::Stub(func) if func as usize == unimplemented_fallback() as usize),
+            matches!(result, LookupResult::Stub(func) if func as usize == unimplemented_fallback("ForcedFunc") as usize),
             "the provider keeps the forced DLL off its own slots"
         );
         assert!(
             reg.has_dll("unforced.dll"),
             "the same provider still supplies the DLLs it may name"
         );
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "x86_64"))]
+    fn published_x86_exports_answer_their_arity_to_the_fallback_stub() {
+        // Issue #98: an x86 guest calls the Win32 API `stdcall`, its callee
+        // popping its parameter words, so the fallback thunk for a plugin
+        // crate's export names lands on the arity that signature spells.
+        assert_eq!(stub_shape_arity("GetStockObject"), Some(1));
+        assert_eq!(stub_shape_arity("CreateCompatibleDC"), Some(1));
+        assert_eq!(stub_shape_arity("DeleteDC"), Some(1));
+        // Ordinal lookups and names no plugin crate publishes keep the
+        // shape-free thunk.
+        assert_eq!(stub_shape_arity("#42"), None);
+        assert_eq!(stub_shape_arity("ForcedFunc"), None);
     }
 }
