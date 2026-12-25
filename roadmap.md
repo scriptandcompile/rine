@@ -40,7 +40,7 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
 | R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | next vendored ports stay picked by the lane's own reports (#97 landed the power port) |
-| R11 | **Dashboard field maps** — PE headers and the fake TEB/PEB blocks name their bytes in the snapshot hex view | `rine-dev`, `rine`, `rine32` | R8 | loader computes the `{name, offset, size}` field list at map time |
+| R11 | **Dashboard field maps** — PE headers and the fake TEB/PEB blocks name their bytes in the snapshot hex view | `rine-dev`, `rine`, `rine32` | R8 | spec filed as #99; the loader computes the `{name, offset, size}` field list at map time |
 
 ## Ordering rationale
 
@@ -309,7 +309,7 @@ or replay-from-recorded-events track restores into.
 
 ### R11 — Dashboard field maps
 
-Not picked up; no issue yet. The memory tab's snapshot viewer already renders a
+Picked up as #99. The memory tab's snapshot viewer already renders a
 region's bytes — address, hex, ASCII — for the region the dropdown names, and the
 region list comes from the region-map answer (#76). For one region, the loader's
 own image, those bytes are a header the loader just parsed; nothing names them.
