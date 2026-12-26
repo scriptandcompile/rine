@@ -242,6 +242,23 @@
   font-size: 11px;
 }
 
+/* Hovering a field row lights the bytes that field names in the grid, and
+   a click keeps the highlight after the pointer leaves (issue #101,
+   roadmap R11b). The grid marks the field with its existing selection
+   classes; the row's own hover and selected states just spell out which
+   field the pointer is over. */
+.memory-field-map-row {
+  cursor: pointer;
+}
+.memory-field-map-row:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+}
+.memory-field-map-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
 /* Region info card */
 .memory-info-card {
   display: grid;

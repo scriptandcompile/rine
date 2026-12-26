@@ -229,6 +229,19 @@ function formatSnapshotRegionLabel(region, index) {
 }
 
 const SNAPSHOT_MAX_RENDER_BYTES = 2048;
+
+// The width of a rendered line. A field's bytes sit on a line multiple of
+// this, and an off-window field anchors its chunk there (issue #101,
+// roadmap R11b).
+const SNAPSHOT_LINE_WIDTH = 16;
+
+// The window of region-relative bytes the hex view holds right now: where
+// the fetched chunk starts in the region and how many of its bytes landed
+// on the grid. All offsets in the viewer — byte cells, line spans, field
+// descriptors — live in this one region-relative space (issue #101,
+// roadmap R11b).
+const snapshotRenderWindow = { anchor: 0, length: 0 };
+
 const snapshotHexSelection = {
   mode: null,
   offset: null,
@@ -243,6 +256,28 @@ function resetSnapshotHexSelection() {
   snapshotHexSelection.lineEnd = null;
 }
 
+// The field row the pointer is over, and the field a click selected: both
+// name a row of the current region's field map, and both drive the hex
+// view's existing selection rather than a second highlight mechanism
+// (issue #101, roadmap R11b).
+const snapshotFieldSelection = { offset: null, size: null };
+let snapshotHoveredFieldKey = null;
+let snapshotHoverPriorSelection = null;
+let snapshotFieldHighlightSeq = 0;
+
+function resetSnapshotFieldSelection() {
+  snapshotFieldSelection.offset = null;
+  snapshotFieldSelection.size = null;
+  snapshotHoveredFieldKey = null;
+  snapshotHoverPriorSelection = null;
+}
+
+// A field row spells the clicked field's descriptor, and the class it
+// carries keeps that selection lit across re-renders of the list.
+function snapshotFieldSelected(offset, size) {
+  return snapshotFieldSelection.offset === offset && snapshotFieldSelection.size === size;
+}
+
 function escapeHtmlChar(ch) {
   if (ch === '&') return '&amp;';
   if (ch === '<') return '&lt;';
@@ -250,21 +285,25 @@ function escapeHtmlChar(ch) {
   return ch;
 }
 
-function renderSnapshotGridHtml(bytes, startAddress) {
+// The grid's byte cells carry region-relative offsets, and a chunk anchored
+// elsewhere in the region carries them relative to the region's start as
+// well, so a field descriptor and a byte cell agree on one offset space
+// (issue #101, roadmap R11b).
+function renderSnapshotGridHtml(bytes, startAddress, anchorOffset = 0) {
   const rows = [];
-  const width = 16;
+  const width = SNAPSHOT_LINE_WIDTH;
   for (let i = 0; i < bytes.length; i += width) {
     const chunk = bytes.slice(i, i + width);
-    const lineStart = i;
-    const lineEnd = i + chunk.length - 1;
-    const address = hex(startAddress + i);
+    const lineStart = anchorOffset + i;
+    const lineEnd = anchorOffset + i + chunk.length - 1;
+    const address = hex(startAddress + anchorOffset + i);
     const hexCells = [];
     const asciiCells = [];
 
     for (let j = 0; j < width; j += 1) {
       if (j < chunk.length) {
         const byte = chunk[j];
-        const offset = i + j;
+        const offset = anchorOffset + i + j;
         const printable = byte >= 32 && byte <= 126 ? String.fromCharCode(byte) : '.';
         hexCells.push(`<span class="memory-byte-cell" data-byte-offset="${offset}">${byte.toString(16).padStart(2, '0')}</span>`);
         asciiCells.push(`<span class="memory-byte-cell" data-byte-offset="${offset}">${escapeHtmlChar(printable)}</span>`);
@@ -328,7 +367,10 @@ function applySnapshotSelectionClasses() {
     hexView.querySelectorAll('.memory-addr-cell').forEach(el => {
       const rowStart = Number(el.dataset.lineStart);
       const rowEnd = Number(el.dataset.lineEnd);
-      if (rowStart === start && rowEnd === end) {
+      // A line whose span intersects the selection marks its address:
+      // a click selects exactly one line, and a field's range covers
+      // every line it spans (issue #101, roadmap R11b).
+      if (rowStart <= end && rowEnd >= start) {
         el.classList.add('memory-addr-selected');
       }
     });
@@ -385,6 +427,8 @@ async function loadSnapshotMetaAndRegions() {
     if (regions.length > 0) {
       viewer.hidden = false;
       regionSelect.value = '0';
+      resetSnapshotFieldSelection();
+      resetSnapshotHexSelection();
       loadSnapshotHexChunk();
     } else {
       viewer.hidden = true;
@@ -395,7 +439,11 @@ async function loadSnapshotMetaAndRegions() {
   }
 }
 
-async function loadSnapshotHexChunk() {
+// `anchor` names the region-relative offset the fetched chunk starts at:
+// a plain load starts at the region's beginning, and an off-window field
+// anchors the chunk on its line-aligned offset through the bytes lane
+// (issue #101, roadmap R11b).
+async function loadSnapshotHexChunk(anchor = 0) {
   const hexView = document.getElementById('memory-hex-view');
   const regionSelect = document.getElementById('memory-snapshot-region');
 
@@ -417,18 +465,20 @@ async function loadSnapshotHexChunk() {
   if (totalLength <= 0) {
     hexView.innerHTML = '<div class="memory-hex-empty">Region is empty.</div>';
     resetSnapshotHexSelection();
+    snapshotRenderWindow.anchor = 0;
+    snapshotRenderWindow.length = 0;
     return;
   }
 
-  const displayLength = Math.min(totalLength, SNAPSHOT_MAX_RENDER_BYTES);
+  const lineAnchor = Math.floor((Number(anchor) || 0) / SNAPSHOT_LINE_WIDTH) * SNAPSHOT_LINE_WIDTH;
+  const displayLength = Math.max(0, Math.min(totalLength - lineAnchor, SNAPSHOT_MAX_RENDER_BYTES));
   const truncated = totalLength > displayLength;
-  resetSnapshotHexSelection();
   hexView.innerHTML = '<div class="memory-hex-empty">Loading snapshot preview…</div>';
 
   try {
     const chunk = await invoke('read_memory_snapshot_chunk', {
       binPath: state.memory_snapshot.bin_path,
-      offset: Number(region.file_offset || 0),
+      offset: Number(region.file_offset || 0) + lineAnchor,
       length: displayLength,
     });
 
@@ -459,17 +509,29 @@ async function loadSnapshotHexChunk() {
       toolbar.insertAdjacentHTML('afterend', metaCard);
     }
 
-    hexView.innerHTML = renderSnapshotGridHtml(chunk, Number(region.address || 0));
+    snapshotRenderWindow.anchor = lineAnchor;
+    snapshotRenderWindow.length = chunk.length;
+    hexView.innerHTML = renderSnapshotGridHtml(chunk, Number(region.address || 0), lineAnchor);
     applySnapshotFieldMap(region);
+    // A re-anchored grid re-lights the selection it lands on: the field
+    // whose fetch anchored the chunk lights as its bytes come into view.
+    applySnapshotSelectionClasses();
   } catch (err) {
     console.error('Failed to read snapshot chunk:', err);
+    snapshotRenderWindow.anchor = 0;
+    snapshotRenderWindow.length = 0;
+    resetSnapshotHexSelection();
     hexView.innerHTML = `<div class="memory-hex-empty">Failed to read snapshot chunk: ${esc(String(err))}</div>`;
   }
 }
 
 // The field map the manifest row named for this region (issue #100,
-// roadmap R11a): a bare list of the field names beside the hex grid. The
-// list names; it does not highlight the grid — that step rides R11b.
+// roadmap R11a): a list of the field names beside the hex grid. Hovering a
+// row lights the bytes that field names in the hex and ASCII columns, and
+// clicking one keeps the highlight after the pointer leaves — the rows
+// drive the hex view's existing selection classes, and a field whose bytes
+// sit past the fetched window re-anchors the grid first (issue #101,
+// roadmap R11b).
 function applySnapshotFieldMap(region) {
   const panel = document.getElementById('memory-field-map');
   if (!panel) return;
@@ -484,16 +546,141 @@ function applySnapshotFieldMap(region) {
     <div class="memory-field-map-title">Fields</div>
     <ul class="memory-field-map-list">
       ${rows
-        .map(
-          (row) => `
-        <li class="memory-field-map-row">
+        .map((row) => {
+          const offset = Number(row.offset || 0);
+          const size = Number(row.size || 0);
+          const selected = snapshotFieldSelected(offset, size)
+            ? ' memory-field-map-selected'
+            : '';
+          return `
+        <li class="memory-field-map-row${selected}"
+            data-field-offset="${offset}"
+            data-field-size="${size}">
           <span class="memory-field-map-name">${esc(row.name)}</span>
-          <span class="memory-field-map-range">+0x${Number(row.offset || 0).toString(16)} · 0x${Number(row.size || 0).toString(16)} bytes</span>
-        </li>`
-        )
+          <span class="memory-field-map-range">+0x${offset.toString(16)} · 0x${size.toString(16)} bytes</span>
+        </li>`;
+        })
         .join('')}
     </ul>
   `;
+}
+
+// One field row's identity, keyed on the descriptor the row carries: a
+// re-rendered list still spells the hovered row under the same key.
+function snapshotFieldKey(row) {
+  return `${row.dataset.fieldOffset}:${row.dataset.fieldSize}`;
+}
+
+function snapshotFieldRowFromEvent(event) {
+  const target = event.target;
+  if (!(target instanceof Element)) return null;
+  return target.closest('.memory-field-map-row');
+}
+
+// The field's bytes light through the hex view's line selection: the byte
+// cells whose region-relative offsets fall in the descriptor's range, in
+// both columns, plus the line and address marking line selection gives.
+// The selection state moves with the newest hover, before any off-window
+// fetch: a grid that fetch lands re-lights the current selection, so an
+// in-flight fetch cannot strand a newer hover's grid without it.
+async function highlightSnapshotField(offset, size) {
+  const seq = ++snapshotFieldHighlightSeq;
+  // A field naming no bytes lights nothing: with no line range spelled,
+  // the line-selection branch finds nothing to mark, addresses included.
+  const empty = !(Number(size) > 0);
+  snapshotHexSelection.mode = 'line';
+  snapshotHexSelection.offset = null;
+  snapshotHexSelection.lineStart = empty ? null : offset;
+  snapshotHexSelection.lineEnd = empty ? null : offset + Number(size) - 1;
+  applySnapshotSelectionClasses();
+  await ensureSnapshotFieldWindow(offset);
+  if (seq !== snapshotFieldHighlightSeq) return;
+  applySnapshotSelectionClasses();
+}
+
+// A field whose offset falls outside the fetched 2048-byte window fetches
+// a chunk anchored at its line-aligned offset through the bytes lane,
+// re-rendering the grid before it lights (issue #101, roadmap R11b).
+async function ensureSnapshotFieldWindow(offset) {
+  const windowEnd = snapshotRenderWindow.anchor + snapshotRenderWindow.length;
+  if (offset >= snapshotRenderWindow.anchor && offset < windowEnd) return;
+  const lineAligned = Math.floor(offset / SNAPSHOT_LINE_WIDTH) * SNAPSHOT_LINE_WIDTH;
+  await loadSnapshotHexChunk(lineAligned);
+}
+
+function handleSnapshotFieldHoverIn(event) {
+  const row = snapshotFieldRowFromEvent(event);
+  if (!row) return;
+  const key = snapshotFieldKey(row);
+  if (key === snapshotHoveredFieldKey) return;
+  if (snapshotHoveredFieldKey === null) {
+    // A hover overlays the hex view's selection: the byte or line the grid
+    // already holds comes back when the hover leaves, unless a field row
+    // click has pinned a selection behind the hover (issue #101).
+    snapshotHoverPriorSelection = {
+      mode: snapshotHexSelection.mode,
+      offset: snapshotHexSelection.offset,
+      lineStart: snapshotHexSelection.lineStart,
+      lineEnd: snapshotHexSelection.lineEnd,
+    };
+  }
+  snapshotHoveredFieldKey = key;
+  // The pointer handler does not await: the selection state and sequence
+  // counter inside the highlight let the newest hover win, and a grid an
+  // off-window fetch lands re-lights whatever selection is current.
+  highlightSnapshotField(Number(row.dataset.fieldOffset), Number(row.dataset.fieldSize));
+}
+
+function handleSnapshotFieldHoverOut(event) {
+  const row = snapshotFieldRowFromEvent(event);
+  if (!row || snapshotFieldKey(row) !== snapshotHoveredFieldKey) return;
+  if (event.relatedTarget instanceof Node && row.contains(event.relatedTarget)) return;
+  snapshotHoveredFieldKey = null;
+  if (snapshotFieldSelection.offset != null) {
+    // Moving off a hovered row uncovers the clicked field's highlight.
+    snapshotHoverPriorSelection = null;
+    highlightSnapshotField(snapshotFieldSelection.offset, snapshotFieldSelection.size);
+  } else {
+    // Moving off uncovers what the hover overlaid: a byte or line the grid
+    // already selected comes back, and an abandoned field's bytes stay dark
+    // because the aborted hover left its selection behind.
+    snapshotFieldHighlightSeq += 1;
+    restoreSnapshotHoverPriorSelection();
+  }
+}
+
+function restoreSnapshotHoverPriorSelection() {
+  if (snapshotHoverPriorSelection) {
+    snapshotHexSelection.mode = snapshotHoverPriorSelection.mode;
+    snapshotHexSelection.offset = snapshotHoverPriorSelection.offset;
+    snapshotHexSelection.lineStart = snapshotHoverPriorSelection.lineStart;
+    snapshotHexSelection.lineEnd = snapshotHoverPriorSelection.lineEnd;
+    snapshotHoverPriorSelection = null;
+  } else {
+    resetSnapshotHexSelection();
+  }
+  applySnapshotSelectionClasses();
+}
+
+function handleSnapshotFieldSelect(event) {
+  const row = snapshotFieldRowFromEvent(event);
+  if (!row) return;
+  snapshotFieldSelection.offset = Number(row.dataset.fieldOffset);
+  snapshotFieldSelection.size = Number(row.dataset.fieldSize);
+  markSnapshotFieldRows();
+  highlightSnapshotField(snapshotFieldSelection.offset, snapshotFieldSelection.size);
+}
+
+function markSnapshotFieldRows() {
+  const panel = document.getElementById('memory-field-map');
+  if (!panel) return;
+  panel.querySelectorAll('.memory-field-map-row').forEach(row => {
+    const selected = snapshotFieldSelected(
+      Number(row.dataset.fieldOffset),
+      Number(row.dataset.fieldSize),
+    );
+    row.classList.toggle('memory-field-map-selected', selected);
+  });
 }
 
 // The region-map answer the backend read off the dev connection (issue
@@ -562,7 +749,18 @@ function bindMemoryUi() {
   document.getElementById('memory-export-json').addEventListener('click', exportMemoryJson);
   document.getElementById('memory-export-text').addEventListener('click', exportMemoryText);
   document.getElementById('memory-snapshot-region').addEventListener('change', () => {
+    // A new region's grid starts with no selection: the field selection and
+    // the hex selection ride the previous region, not this one.
+    resetSnapshotFieldSelection();
+    resetSnapshotHexSelection();
     loadSnapshotHexChunk();
   });
   document.getElementById('memory-hex-view').addEventListener('click', handleSnapshotHexClick);
+  // The field list hovers and clicks through delegation onto the panel:
+  // re-rendering the list between regions keeps these listeners (issue
+  // #101, roadmap R11b).
+  const fieldMapPanel = document.getElementById('memory-field-map');
+  fieldMapPanel.addEventListener('mouseover', handleSnapshotFieldHoverIn);
+  fieldMapPanel.addEventListener('mouseout', handleSnapshotFieldHoverOut);
+  fieldMapPanel.addEventListener('click', handleSnapshotFieldSelect);
 }
