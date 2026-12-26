@@ -208,6 +208,17 @@ failure at the port's priority sites (`thread.c:690` through
 baseline entry retired, for the same reason as #107 — the captures
 part lines further up.
 
+Landed as #109 (R9h.5): the `TlsFree` export sets the error its
+bad-argument answer names. A free of an index `TlsAlloc` never handed
+out or of an already-freed index answers `FALSE` with
+`ERROR_INVALID_PARAMETER`. The failed free overwrites the port's
+`0xCAFEF00D` sentinel at `thread.c:494`; a successful free leaves the
+last-error value where it stands. Neither arch's capture names a
+failure at the port's TLS sites (`thread.c:487` through
+`thread.c:494`) anymore and the run still dies at `thread.c:902`: no
+baseline entry retired, for the same reason as #107 and #108 — the
+captures part lines further up.
+
 ## Endgame — definition of done for the oracle objective
 
 The objective is met when calxgloss points `CALXGLOSS_WINE` at a rine

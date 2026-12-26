@@ -11,7 +11,7 @@ RINE_CONFORMANCE_REPORT=$PWD/target/conformance/report.json \
     cargo test -p rine --test conformance -- --nocapture
 ```
 
-Snapshot taken at issue #108's fix (`6fad575` plus #106, #107 and #108),
+Snapshot taken at issue #109's fix (`c1acaee` plus #107, #108 and #109),
 wine-11.0, both arches built (the x64 guests ride the CLI process seam,
 the x86 guests the helper runtime). Report format `conformance-report-v4`.
 
@@ -53,16 +53,21 @@ upstream `#ifdef __i386__` tests (issue #95).
   exports the run crossed: `GDI32.dll!GetStockObject` and
   `kernel32.dll!GetDateFormatA` carry `stubbed` tags — those two are the
   coverage picks this case puts on the table.
-- `wine_thread` — on both arches rine's run survives its first eight
-  capture lines and then dies: at `thread.c:902` it calls a
+- `wine_thread` — on both arches rine's run survives its opening capture
+  lines and then dies: at `thread.c:902` it calls a
   `pNtSetInformationThread` the port pulls by `GetProcAddress`, ntdll
   answers 0, and the guest takes an `unhandled exception c0000005` at
   address 0 (x64 fault address `0000000000000000`, x86 `00000000`),
-  exiting 139. Before that, both arches' captures name thread-test
-  failures wine doesn't show — at `thread.c:494` (the TLS test's
-  `GetLastError` answer) and the `SetThreadAffinityMask` bad-argument
-  pass-through at `thread.c:891`. The captures no longer name the
-  priority pair's failures: no `thread.c:690` through `thread.c:748`
+  exiting 139. Before that, both arches' captures name one thread-test
+  failure wine doesn't show: the `SetThreadAffinityMask` bad-argument
+  pass-through at `thread.c:891`. The captures no longer name the TLS
+  bad-argument failure: no `thread.c:493` or `thread.c:494` row reaches
+  either capture. `TlsFree` answers an already-freed or never-allocated
+  index `FALSE`, and the failed free now sets `ERROR_INVALID_PARAMETER`,
+  so the port's `0xCAFEF00D` sentinel stops surviving `thread.c:494`
+  (issue #109). A successful free leaves the last-error value alone. The
+  captures no longer name the priority pair's failures: no
+  `thread.c:690` through `thread.c:748`
   rows reach either capture, because the pair now validates its
   arguments — `SetThreadPriority` answers `FALSE` with
   `ERROR_INVALID_PARAMETER` for a priority outside the documented set

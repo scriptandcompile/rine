@@ -159,7 +159,7 @@ pub unsafe extern "stdcall" fn TlsAlloc() -> u32 {
 /// The caller is responsible for ensuring that no threads are currently using the TLS index before freeing it.
 ///
 /// # Returns
-/// `BOOL::TRUE` on success, `BOOL::FALSE` on failure (e.g., invalid index).
+/// `BOOL::TRUE` on success; `BOOL::FALSE` with `ERROR_INVALID_PARAMETER` for an index `TlsAlloc` never handed out or already freed.
 #[rine_dlls::implemented]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]

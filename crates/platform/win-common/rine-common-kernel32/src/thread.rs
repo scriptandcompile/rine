@@ -330,12 +330,18 @@ pub fn tls_alloc() -> u32 {
 /// The caller is responsible for ensuring that no threads are currently using the TLS index before freeing it.
 ///
 /// # Returns
-/// `BOOL::TRUE` on success, `BOOL::FALSE` on failure (e.g., invalid index).
+/// `BOOL::TRUE` on success; `BOOL::FALSE` with `ERROR_INVALID_PARAMETER`
+/// for an index `TlsAlloc` never handed out or already freed.
 pub fn tls_free(tls_index: u32) -> BOOL {
     if rine_types::session_state::tls_free(tls_index) {
         rine_types::dev_notify!(on_tls_freed(tls_index));
         BOOL::TRUE
     } else {
+        crate::process::set_last_error(ERROR_INVALID_PARAMETER);
+        warn!(
+            index = tls_index,
+            "TlsFree: no live TLS slot answers this index"
+        );
         BOOL::FALSE
     }
 }
@@ -1661,6 +1667,52 @@ mod tests {
         );
 
         handle_table().remove(thread);
+    }
+
+    #[test]
+    fn tls_free_free_again_and_a_bogus_index_answer_false_with_invalid_parameter() {
+        // The port's thread.c:485-:495 shape (issue #109): a call seeds
+        // `GetLastError` with its `0xCAFEF00D` sentinel, the first free of
+        // an allocated index lands, and the sentinel survives that
+        // success. The second free of the same index answers `FALSE` with
+        // `ERROR_INVALID_PARAMETER`, overwriting the sentinel, and an
+        // index `TlsAlloc` never handed out answers the same way.
+        let index = tls_alloc();
+        assert_ne!(
+            index, TLS_OUT_OF_INDEXES,
+            "the fresh index space hands out an index"
+        );
+
+        crate::process::set_last_error(0xCAFE_F00D);
+        assert!(
+            tls_free(index).is_true(),
+            "the port's thread.c:487 shape: the first free of the index succeeds",
+        );
+        assert_eq!(
+            crate::process::get_last_error(),
+            0xCAFE_F00D,
+            "the port's thread.c:494 shape: the successful free leaves the sentinel",
+        );
+
+        assert!(
+            tls_free(index).is_false(),
+            "the port's thread.c:493 shape: the second free of the index fails",
+        );
+        assert_eq!(
+            crate::process::get_last_error(),
+            ERROR_INVALID_PARAMETER,
+            "the port's thread.c:494 shape: the failed free sets ERROR_INVALID_PARAMETER",
+        );
+
+        assert!(
+            tls_free(TLS_OUT_OF_INDEXES).is_false(),
+            "an index TlsAlloc never handed out fails the free outright",
+        );
+        assert_eq!(
+            crate::process::get_last_error(),
+            ERROR_INVALID_PARAMETER,
+            "the bad index sets its error too",
+        );
     }
 
     #[test]
