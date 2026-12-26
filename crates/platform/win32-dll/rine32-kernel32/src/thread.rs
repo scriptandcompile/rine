@@ -515,7 +515,7 @@ pub unsafe extern "stdcall" fn GetThreadPriority(thread: HANDLE) -> i32 {
 ///
 /// # Arguments
 /// * `thread`: Handle of the thread to steer.
-/// * `priority`: Priority class value.
+/// * `priority`: A priority value the call accepts.
 ///
 /// # Safety
 /// `thread` must name a thread row or the `GetCurrentThread` pseudo-handle.

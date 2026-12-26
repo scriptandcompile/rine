@@ -4,7 +4,7 @@
 //! kernel32 threading, synchronization, and the `Wait*` family.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -49,6 +49,10 @@ pub struct ThreadWaitable {
     pub exit_code: Arc<AtomicU32>,
     /// (`done` flag, condvar) — signalled when the thread exits.
     pub completed: Arc<(Mutex<bool>, Condvar)>,
+    /// The priority the `SetThreadPriority`/`GetThreadPriority` pair
+    /// lands on the row and answers from, `THREAD_PRIORITY_NORMAL` (0)
+    /// where the pair has landed none yet (issue #108).
+    pub priority: Arc<AtomicI32>,
     /// The row's suspend-count state, counted by the
     /// `SuspendThread`/`ResumeThread` pair (issue #107).
     pub suspension: Arc<ThreadSuspension>,

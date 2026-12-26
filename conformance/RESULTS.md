@@ -11,7 +11,7 @@ RINE_CONFORMANCE_REPORT=$PWD/target/conformance/report.json \
     cargo test -p rine --test conformance -- --nocapture
 ```
 
-Snapshot taken at issue #107's fix (`6fad575` plus #106 and #107),
+Snapshot taken at issue #108's fix (`6fad575` plus #106, #107 and #108),
 wine-11.0, both arches built (the x64 guests ride the CLI process seam,
 the x86 guests the helper runtime). Report format `conformance-report-v4`.
 
@@ -53,21 +53,29 @@ upstream `#ifdef __i386__` tests (issue #95).
   exports the run crossed: `GDI32.dll!GetStockObject` and
   `kernel32.dll!GetDateFormatA` carry `stubbed` tags — those two are the
   coverage picks this case puts on the table.
-- `wine_thread` — on both arches rine's run survives its first 21 lines
-  and then dies: at `thread.c:902` it calls a `pNtSetInformationThread`
-  the port pulls by `GetProcAddress`, ntdll answers 0, and the guest
-  takes an `unhandled exception c0000005` at address 0 (x64 fault
-  address `0000000000000000`, x86 `00000000`), exiting 139. Before that,
-  both arches' captures name thread-test failures wine doesn't show —
-  starting at `thread.c:494` (the TLS test's `GetLastError` answer),
-  then the priority rows from `thread.c:690` through `thread.c:748` and
-  the `SetThreadAffinityMask` bad-argument pass-through at
-  `thread.c:891`. The captures no longer name the failures of the
-  suspension family: no `thread.c:527`, `:528`, `:533`, `:536`, `:578`,
-  `:591`, `:594`, `:603`, `:636` or `:812` rows reach either capture,
-  because a `CREATE_SUSPENDED` thread now waits out its start gate until
-  the resume landing its suspend count to zero releases it, the pair
-  counts the row and answers the count it found before it moved, a
+- `wine_thread` — on both arches rine's run survives its first eight
+  capture lines and then dies: at `thread.c:902` it calls a
+  `pNtSetInformationThread` the port pulls by `GetProcAddress`, ntdll
+  answers 0, and the guest takes an `unhandled exception c0000005` at
+  address 0 (x64 fault address `0000000000000000`, x86 `00000000`),
+  exiting 139. Before that, both arches' captures name thread-test
+  failures wine doesn't show — at `thread.c:494` (the TLS test's
+  `GetLastError` answer) and the `SetThreadAffinityMask` bad-argument
+  pass-through at `thread.c:891`. The captures no longer name the
+  priority pair's failures: no `thread.c:690` through `thread.c:748`
+  rows reach either capture, because the pair now validates its
+  arguments — `SetThreadPriority` answers `FALSE` with
+  `ERROR_INVALID_PARAMETER` for a priority outside the documented set
+  and leaves the row's stored priority alone, `GetThreadPriority`
+  answers the priority stored on the thread row, and a handle naming no
+  thread row answers `THREAD_PRIORITY_ERROR_RETURN` or `FALSE` with
+  `ERROR_INVALID_HANDLE` (issue #108). The captures no longer name the
+  failures of the suspension family: no `thread.c:527`, `:528`, `:533`,
+  `:536`, `:578`, `:591`, `:594`, `:603`, `:636` or `:812` rows reach
+  either capture, because a `CREATE_SUSPENDED` thread now waits out its
+  start gate until the resume landing its suspend count to zero releases
+  it, the pair counts the row and answers the count it found before it
+  moved, a
   thread that suspends its current thread parks in the call until that
   resume, and `TerminateThread` lands the exit code and signals the
   row's wait rows at the call (issue #107). The earlier snapshots'

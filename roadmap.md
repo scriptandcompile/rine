@@ -187,6 +187,27 @@ anymore, and the run still dies at `thread.c:902`: no baseline entry
 retired, because the captures part lines further up and every numbered
 site through the run's length still diverges.
 
+Landed as #108 (R9h.4): the `GetThreadPriority` and `SetThreadPriority`
+exports validate the arguments they answer. The thread row records the
+priority the pair lands on it and `GetThreadPriority` answers that back
+— `THREAD_PRIORITY_NORMAL` (0) where no call has landed yet;
+`SetThreadPriority` accepts `THREAD_PRIORITY_IDLE` (-15), the relative
+values -2 through 2, and `THREAD_PRIORITY_TIME_CRITICAL` (15), answers
+`FALSE` with `ERROR_INVALID_PARAMETER` for anything else and leaves the
+row's priority where it stands, and a handle naming no thread row fails
+both calls with `ERROR_INVALID_HANDLE`, the read with
+`THREAD_PRIORITY_ERROR_RETURN` (`0x7FFFFFFF`). The priority rides
+`ThreadWaitable` as an `AtomicI32`, the handle table lends it to the
+pair without a held table lock, and the `GetCurrentThread`
+pseudo-handle answers the priority of the row cell or, where no
+`CreateThread` row started the host thread, of a thread-local cell.
+Both bitnesses keep the `partial` tag: neither call steers the host
+scheduler, only the row's record. Neither arch's capture names a
+failure at the port's priority sites (`thread.c:690` through
+`thread.c:748`) anymore and the run still dies at `thread.c:902`: no
+baseline entry retired, for the same reason as #107 — the captures
+part lines further up.
+
 ## Endgame — definition of done for the oracle objective
 
 The objective is met when calxgloss points `CALXGLOSS_WINE` at a rine

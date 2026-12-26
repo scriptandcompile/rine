@@ -1,11 +1,10 @@
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rine_types::errors::{
-    BOOL, ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    ERROR_INVALID_PRIORITY, ERROR_NOT_SUPPORTED,
+    BOOL, ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
 };
 use rine_types::handles::{HANDLE, HandleEntry, handle_table};
 use rine_types::threading::{
@@ -22,14 +21,31 @@ const INVALID_THREAD_ANSWER: u32 = u32::MAX;
 
 /// `THREAD_PRIORITY_NORMAL`, the priority a Windows thread runs at inside
 /// its priority class.
-const THREAD_PRIORITY_NORMAL: i32 = 1;
-/// `THREAD_PRIORITY_IDLE`, the lowest priority class value.
+const THREAD_PRIORITY_NORMAL: i32 = 0;
+/// `THREAD_PRIORITY_IDLE`, the lowest documented priority value.
 const THREAD_PRIORITY_IDLE: i32 = -15;
-/// `THREAD_PRIORITY_TIME_CRITICAL`, the highest priority class value.
+/// `THREAD_PRIORITY_LOWEST`, the lowest relative priority value.
+const THREAD_PRIORITY_LOWEST: i32 = -2;
+/// `THREAD_PRIORITY_HIGHEST`, the highest relative priority value.
+const THREAD_PRIORITY_HIGHEST: i32 = 2;
+/// `THREAD_PRIORITY_TIME_CRITICAL`, the highest documented priority value.
 const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
-/// `THREAD_PRIORITY_ERROR_RETURN`, the `(LONG)-1` `GetThreadPriority`
-/// answers for a failed read.
-const THREAD_PRIORITY_ERROR_RETURN: i32 = -1;
+/// `THREAD_PRIORITY_ERROR_RETURN`, the `GetThreadPriority` answer for a
+/// failed read.
+const THREAD_PRIORITY_ERROR_RETURN: i32 = 0x7FFF_FFFF;
+
+/// True when a priority names a value `SetThreadPriority` accepts: the
+/// documented extremes `THREAD_PRIORITY_IDLE` and
+/// `THREAD_PRIORITY_TIME_CRITICAL`, or a relative priority from
+/// `THREAD_PRIORITY_LOWEST` through `THREAD_PRIORITY_HIGHEST`
+/// (issue #108).
+fn settable_priority(priority: i32) -> bool {
+    matches!(
+        priority,
+        THREAD_PRIORITY_IDLE | THREAD_PRIORITY_LOWEST
+            ..=THREAD_PRIORITY_HIGHEST | THREAD_PRIORITY_TIME_CRITICAL
+    )
+}
 
 /// The fake thread id the run's first `CreateThread` answers with, beside
 /// the kernel handle space's thread rows.
@@ -70,6 +86,13 @@ thread_local! {
     // its row; it stays `None` for any host thread no `CreateThread`
     // row started, the run's main thread among them.
     static CURRENT_THREAD_ROW: Cell<Option<HANDLE>> = const { Cell::new(None) };
+
+    // The priority the `GetCurrentThread` pseudo-handle answers for a
+    // host thread no `CreateThread` row started, the run's main thread
+    // among them — where the thread has a row, the pair answers that
+    // row's priority instead (issue #108). No other handle names this
+    // cell: the pseudo-handle is the current thread's own.
+    static CURRENT_THREAD_PRIORITY: Cell<i32> = const { Cell::new(THREAD_PRIORITY_NORMAL) };
 }
 
 /// The number this host thread runs as on the host OS. The dev socket
@@ -141,6 +164,7 @@ where
     let waitable = ThreadWaitable {
         exit_code: Arc::clone(&exit_code),
         completed: Arc::clone(&completed),
+        priority: Arc::new(AtomicI32::new(THREAD_PRIORITY_NORMAL)),
         suspension: Arc::clone(&suspension),
     };
     let h = handle_table().insert(HandleEntry::Thread(waitable));
@@ -732,6 +756,27 @@ pub fn exit_thread(exit_code: u32) {
 
 // ── Thread priority and processor placement ──────────────────────
 
+/// Read the priority the `GetCurrentThread` pseudo-handle answers: its
+/// own row's when a `CreateThread` row started this host thread, the
+/// thread-local cell's otherwise (issue #108).
+fn current_thread_priority() -> Option<i32> {
+    match CURRENT_THREAD_ROW.get() {
+        Some(row) => handle_table().get_thread_priority(row),
+        None => Some(CURRENT_THREAD_PRIORITY.get()),
+    }
+}
+
+/// Land the priority the `GetCurrentThread` pseudo-handle answers, on
+/// its row or the thread-local cell (issue #108).
+fn land_current_thread_priority(priority: i32) {
+    match CURRENT_THREAD_ROW.get() {
+        Some(row) => {
+            handle_table().set_thread_priority(row, priority);
+        }
+        None => CURRENT_THREAD_PRIORITY.set(priority),
+    }
+}
+
 /// Read a thread's scheduling priority.
 ///
 /// # Arguments
@@ -742,51 +787,68 @@ pub fn exit_thread(exit_code: u32) {
 /// the `GetCurrentThread` pseudo-handle.
 ///
 /// # Returns
-/// `THREAD_PRIORITY_NORMAL` (1) for a thread row, the priority rine leaves
-/// every host thread at; `THREAD_PRIORITY_ERROR_RETURN` (-1) with
+/// The priority of the thread the handle names — `SetThreadPriority`'s
+/// last answer on it, or `THREAD_PRIORITY_NORMAL` (0) where the pair has
+/// landed no call yet; `THREAD_PRIORITY_ERROR_RETURN` with
 /// `ERROR_INVALID_HANDLE` for any other handle.
 ///
 /// # Notes
 /// Missing implementation features:
-/// - The host scheduler's per-thread priority is not read, so the answer
-///   stays the default priority rather than one `SetThreadPriority` landed.
+/// - The host scheduler is not steered: the row records the priority the
+///   pair moves and answers, while the host thread behind a guest thread
+///   runs at the priority the host answers for it.
 pub fn get_thread_priority(thread: HANDLE) -> i32 {
-    if thread_row(thread) {
-        THREAD_PRIORITY_NORMAL
+    let stored = if thread == current_thread() {
+        current_thread_priority()
     } else {
-        crate::process::set_last_error(ERROR_INVALID_HANDLE);
-        THREAD_PRIORITY_ERROR_RETURN
+        handle_table().get_thread_priority(thread)
+    };
+    match stored {
+        Some(priority) => priority,
+        None => {
+            crate::process::set_last_error(ERROR_INVALID_HANDLE);
+            THREAD_PRIORITY_ERROR_RETURN
+        }
     }
 }
 
 /// Set a thread's scheduling priority.
 ///
 /// # Arguments
-/// * `thread`: Handle of the thread to steer.
-/// * `priority`: Priority class value, `THREAD_PRIORITY_IDLE` (-15) through
-///   `THREAD_PRIORITY_TIME_CRITICAL` (15).
+/// * `thread`: Handle of the thread to land the priority on.
+/// * `priority`: A priority `SetThreadPriority` accepts:
+///   `THREAD_PRIORITY_IDLE` (-15), `THREAD_PRIORITY_LOWEST` (-2) through
+///   `THREAD_PRIORITY_HIGHEST` (2), or `THREAD_PRIORITY_TIME_CRITICAL` (15).
 ///
 /// # Safety
 /// `thread` must name a `CreateThread` row of the kernel handle space, or
 /// the `GetCurrentThread` pseudo-handle.
 ///
 /// # Returns
-/// `BOOL::TRUE` for a thread row and a priority inside the class range;
-/// `BOOL::FALSE` with `ERROR_INVALID_HANDLE` or `ERROR_INVALID_PRIORITY`.
+/// `BOOL::TRUE` for a thread row and a priority the pair accepts, the
+/// priority landing on the row a later `GetThreadPriority` answers;
+/// `BOOL::FALSE` with `ERROR_INVALID_HANDLE` for a handle naming no
+/// thread row or `ERROR_INVALID_PARAMETER` for any other priority, the
+/// call leaving the row's priority where it stands.
 ///
 /// # Notes
 /// Missing implementation features:
-/// - The host scheduler is not steered: the call records success without
-///   moving the thread's real priority, and a later `GetThreadPriority`
-///   answers the default rather than the value stored here.
+/// - The host scheduler is not steered: the call lands the priority on
+///   the thread row, where a later `GetThreadPriority` answers it,
+///   without moving the host thread's real priority.
 pub fn set_thread_priority(thread: HANDLE, priority: i32) -> BOOL {
     if !thread_row(thread) {
         crate::process::set_last_error(ERROR_INVALID_HANDLE);
         return BOOL::FALSE;
     }
-    if !(THREAD_PRIORITY_IDLE..=THREAD_PRIORITY_TIME_CRITICAL).contains(&priority) {
-        crate::process::set_last_error(ERROR_INVALID_PRIORITY);
+    if !settable_priority(priority) {
+        crate::process::set_last_error(ERROR_INVALID_PARAMETER);
         return BOOL::FALSE;
+    }
+    if thread == current_thread() {
+        land_current_thread_priority(priority);
+    } else {
+        handle_table().set_thread_priority(thread, priority);
     }
 
     BOOL::TRUE
@@ -1338,6 +1400,7 @@ mod tests {
         handle_table().insert(HandleEntry::Thread(ThreadWaitable {
             exit_code: Arc::new(AtomicU32::new(STILL_ACTIVE)),
             completed: Arc::new((Mutex::new(false), Condvar::new())),
+            priority: Arc::new(AtomicI32::new(THREAD_PRIORITY_NORMAL)),
             suspension: Arc::new(ThreadSuspension::new()),
         }))
     }
@@ -1528,25 +1591,76 @@ mod tests {
     }
 
     #[test]
-    fn thread_priority_reads_normal_and_validates_the_class_range() {
+    fn thread_priority_pair_reads_the_row_priority_it_stored_and_validates_the_call() {
+        // The port's thread.c:690-:748 shape (issue #108): the row answers
+        // the priority `SetThreadPriority` landed on it, `GetThreadPriority`
+        // reads that back, and a priority outside the documented set lands
+        // `ERROR_INVALID_PARAMETER` without touching the stored priority.
+        let thread = thread_row_handle();
         assert_eq!(
-            get_thread_priority(current_thread()),
-            THREAD_PRIORITY_NORMAL
+            get_thread_priority(thread),
+            THREAD_PRIORITY_NORMAL,
+            "a fresh thread row answers the priority a thread starts at",
         );
+
+        for priority in [
+            THREAD_PRIORITY_IDLE,
+            THREAD_PRIORITY_LOWEST,
+            -1,
+            0,
+            1,
+            THREAD_PRIORITY_HIGHEST,
+            THREAD_PRIORITY_TIME_CRITICAL,
+        ] {
+            assert!(
+                set_thread_priority(thread, priority).is_true(),
+                "{priority} names a documented priority",
+            );
+            assert_eq!(
+                get_thread_priority(thread),
+                priority,
+                "the pair answers the priority it landed",
+            );
+        }
+
+        for priority in [-16, -14, -3, 3, 14, 16] {
+            assert!(
+                set_thread_priority(thread, priority).is_false(),
+                "{priority} names no documented priority",
+            );
+            assert_eq!(
+                crate::process::get_last_error(),
+                ERROR_INVALID_PARAMETER,
+                "the port's thread.c:732 shape: the rejected call answers \
+                 ERROR_INVALID_PARAMETER",
+            );
+            assert_eq!(
+                get_thread_priority(thread),
+                THREAD_PRIORITY_TIME_CRITICAL,
+                "the rejected call left the stored priority alone",
+            );
+        }
+
         assert_eq!(
             get_thread_priority(HANDLE::from_raw(0xDEAD)),
-            THREAD_PRIORITY_ERROR_RETURN
+            THREAD_PRIORITY_ERROR_RETURN,
+            "a handle naming no thread row fails the read outright",
         );
+        assert_eq!(crate::process::get_last_error(), ERROR_INVALID_HANDLE);
         assert!(
-            set_thread_priority(current_thread(), THREAD_PRIORITY_IDLE).is_true(),
-            "a priority inside the class range answers success"
+            set_thread_priority(HANDLE::from_raw(0xDEAD), 1).is_false(),
+            "a handle naming no thread row fails the write outright",
         );
-        assert!(set_thread_priority(current_thread(), 24).is_false());
-        handle_table().remove(handle_table().insert(HandleEntry::Thread(ThreadWaitable {
-            exit_code: Arc::new(AtomicU32::new(STILL_ACTIVE)),
-            completed: Arc::new((Mutex::new(false), Condvar::new())),
-            suspension: Arc::new(ThreadSuspension::new()),
-        })));
+        assert_eq!(crate::process::get_last_error(), ERROR_INVALID_HANDLE);
+
+        assert_eq!(
+            get_thread_priority(current_thread()),
+            THREAD_PRIORITY_NORMAL,
+            "the `GetCurrentThread` pseudo-handle names the priority the \
+             host thread this call answers runs at",
+        );
+
+        handle_table().remove(thread);
     }
 
     #[test]

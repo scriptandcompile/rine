@@ -244,6 +244,36 @@ impl HandleTable {
         }
     }
 
+    /// Read a thread row's priority, which the `GetThreadPriority` and
+    /// `SetThreadPriority` exports answer on and land without holding the
+    /// table lock (issue #108).
+    ///
+    /// None for a handle naming no thread row of this table.
+    pub fn get_thread_priority(&self, h: HANDLE) -> Option<i32> {
+        let inner = self.inner.lock().unwrap();
+        match inner.map.get(&h.as_raw()) {
+            Some(HandleEntry::Thread(t)) => {
+                Some(t.priority.load(std::sync::atomic::Ordering::Acquire))
+            }
+            _ => None,
+        }
+    }
+
+    /// Land a thread row's priority, as `SetThreadPriority` does.
+    ///
+    /// False when the handle names no thread row of this table.
+    pub fn set_thread_priority(&self, h: HANDLE, priority: i32) -> bool {
+        let inner = self.inner.lock().unwrap();
+        match inner.map.get(&h.as_raw()) {
+            Some(HandleEntry::Thread(t)) => {
+                t.priority
+                    .store(priority, std::sync::atomic::Ordering::Release);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Signal a thread row's wait rows, as `TerminateThread` does when
     /// the row terminates before its host thread ever exits.
     ///
@@ -380,13 +410,14 @@ mod tests {
 
     #[test]
     fn handle_table_thread_entry() {
-        use std::sync::atomic::AtomicU32;
+        use std::sync::atomic::{AtomicI32, AtomicU32};
         use std::sync::{Arc, Condvar, Mutex};
 
         let table = HandleTable::new();
         let tw = ThreadWaitable {
             exit_code: Arc::new(AtomicU32::new(STILL_ACTIVE)),
             completed: Arc::new((Mutex::new(false), Condvar::new())),
+            priority: Arc::new(AtomicI32::default()),
             suspension: Arc::new(ThreadSuspension::new()),
         };
         let h = table.insert(HandleEntry::Thread(tw));
@@ -395,6 +426,9 @@ mod tests {
         assert_eq!(table.get_thread_exit_code(h), Some(STILL_ACTIVE));
         assert!(matches!(table.get_waitable(h), Some(Waitable::Thread(_))));
         assert!(table.get_thread_suspension(h).is_some());
+        assert_eq!(table.get_thread_priority(h), Some(0));
+        assert!(table.set_thread_priority(h, 15));
+        assert_eq!(table.get_thread_priority(h), Some(15));
     }
 
     #[test]
@@ -425,13 +459,14 @@ mod tests {
 
     #[test]
     fn handle_table_remove_thread() {
-        use std::sync::atomic::AtomicU32;
+        use std::sync::atomic::{AtomicI32, AtomicU32};
         use std::sync::{Arc, Condvar, Mutex};
 
         let table = HandleTable::new();
         let tw = ThreadWaitable {
             exit_code: Arc::new(AtomicU32::new(STILL_ACTIVE)),
             completed: Arc::new((Mutex::new(false), Condvar::new())),
+            priority: Arc::new(AtomicI32::default()),
             suspension: Arc::new(ThreadSuspension::new()),
         };
         let h = table.insert(HandleEntry::Thread(tw));
