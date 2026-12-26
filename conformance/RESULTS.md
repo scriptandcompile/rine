@@ -11,7 +11,7 @@ RINE_CONFORMANCE_REPORT=$PWD/target/conformance/report.json \
     cargo test -p rine --test conformance -- --nocapture
 ```
 
-Snapshot taken at issue #109's fix (`c1acaee` plus #107, #108 and #109),
+Snapshot taken at issue #110's fix (`93d6dfb` plus #108, #109 and #110),
 wine-11.0, both arches built (the x64 guests ride the CLI process seam,
 the x86 guests the helper runtime). Report format `conformance-report-v4`.
 
@@ -35,15 +35,18 @@ outright. Everything below is a case where wine and rine *still disagree*
 | `engine_answer` | x64, x86 | `stdout/line-2` — `GetTickCount` answers a different clock on each engine | 0 | 0 |
 | `fallback_stub` | x64, x86 | `exit` — the fallback-stub run dies at the `terminate` disposition | 0 | 134 |
 | `wine_power` | x64, x86 | `stdout/line-2` — the tally line's `%04x:` prefix is the host pid, an environmental value | 0 | 0 |
-| `wine_thread` | x64 | `exit`, `stdout/line-1` … `stdout/line-49` | 3 | 139 |
-| `wine_thread` | x86 | `exit`, `stdout/line-1` … `stdout/line-50` | 4 | 139 |
+| `wine_thread` | x64 | `exit`, `stdout/line-1` … `stdout/line-49` | 3 | 38 |
+| `wine_thread` | x86 | `exit`, `stdout/line-1` … `stdout/line-67` | 4 | — |
 
 The site-by-site list for `wine_thread` stands exactly as written in
 `baseline/divergences.txt`; the two captures have drifted apart from
 line 1 on, so every numbered line through the run's length diverges.
 Wine's x86 run prints one more chatter line (line 50, the framework's
 tally) and exits 4, not 3, because the cross-build registers the
-upstream `#ifdef __i386__` tests (issue #95).
+upstream `#ifdef __i386__` tests (issue #95). The x86 rine run answers
+no exit code: the helper runtime panics mid-run, as the next section
+tells. Issue #110's affinity fix grew the x86 leg's list to line 67:
+the run now walks past where it used to die.
 
 ## Where the rine runs die, and what it costs
 
@@ -53,14 +56,34 @@ upstream `#ifdef __i386__` tests (issue #95).
   exports the run crossed: `GDI32.dll!GetStockObject` and
   `kernel32.dll!GetDateFormatA` carry `stubbed` tags — those two are the
   coverage picks this case puts on the table.
-- `wine_thread` — on both arches rine's run survives its opening capture
-  lines and then dies: at `thread.c:902` it calls a
-  `pNtSetInformationThread` the port pulls by `GetProcAddress`, ntdll
-  answers 0, and the guest takes an `unhandled exception c0000005` at
-  address 0 (x64 fault address `0000000000000000`, x86 `00000000`),
-  exiting 139. Before that, both arches' captures name one thread-test
-  failure wine doesn't show: the `SetThreadAffinityMask` bad-argument
-  pass-through at `thread.c:891`. The captures no longer name the TLS
+- `wine_thread` — since issue #110's affinity validation the
+  `SetThreadAffinityMask` bad-argument pass-through no longer names
+  either capture, and neither rine run dies at `thread.c:902` anymore.
+  Wine-11.0 answers the `thread.c:894` all-ones "all processors" flag
+  with `ERROR_INVALID_PARAMETER` — how its `broken()` arm reads — and
+  rine now matches, so the port's `retMask == processMask` gate at
+  `thread.c:898` keeps both engines out of the `NtSetInformationThread`
+  block whose NULL call killed the guest.
+  - On x64 the rine run completes the port and exits on its framework
+    tally: 38, where wine's 822-check run exits 3. Its capture names
+    failures wine doesn't — `GetThreadContext` flag checks at
+    `thread.c:2092`/`:2096`/`:2097`, `GetCurrentActCtx` rows at
+    `thread.c:2174`/`:2175`, `:310`, `:311` and the wrong thread-context
+    answer at `thread.c:2185`, `DeactivateActCtx` at `thread.c:2225`,
+    and the thread-pool skip at `thread.c:2243`. The `exit` entry waits
+    on the framework tallies agreeing, no longer on the ntdll rows.
+  - On x86 the rine run walks into the port's `#ifdef __i386__` and
+    threading regions — the context-triple failures (`GetThreadSelectorEntry`
+    at `thread.c:1282` through `thread.c:1330`, `GetThreadContext` at
+    `thread.c:1234`, debug-register `Dr0` rows at `thread.c:1236`/`:1237`),
+    the TLS threading failures at `thread.c:1648` through
+    `thread.c:1724`, and the framework waits at `thread.c:177` — and
+    dies on a helper-runtime panic: the `rine32-kernel32` TEB install
+    takes a fresh kernel `set_thread_area` slot for every guest thread,
+    and the port's threading tests exhaust those slots
+    (`crates/platform/win32-dll/rine32-kernel32/src/thread.rs:69`).
+    This is the coverage pick the next coverage work steers by.
+  The captures no longer name the TLS
   bad-argument failure: no `thread.c:493` or `thread.c:494` row reaches
   either capture. `TlsFree` answers an already-freed or never-allocated
   index `FALSE`, and the failed free now sets `ERROR_INVALID_PARAMETER`,
@@ -89,8 +112,9 @@ upstream `#ifdef __i386__` tests (issue #95).
   `SetThreadContext`, `_isnan`, `_clearfp` rows, while the
   `setvbuf`/`fflush` rows it crosses now carry `partial` tags
   (issue #106). Issue #104 (R9h) carries the ordering of the
-  coverage picks these sites name, and the ntdll thread family the exit
-  entry waits on.
+  coverage picks these sites name; the `exit` entry waits on the
+  framework tallies agreeing, the x86 `set_thread_area` fix, and the
+  deep-failure coverage picks above.
 - The interleaved line fragments earlier snapshots showed on the rine
   side (`thread.c:536` on x64, `thread.c:594`/`thread.c:603` bleeding
   into one another on x86) are gone: the msvcrt shim no longer hands
@@ -102,11 +126,13 @@ upstream `#ifdef __i386__` tests (issue #95).
 
 ## Baseline entries ready to retire
 
-- x64: `wine_thread:stdout/line-50` — this snapshot's x64 run stopped
-  diverging at that site only because its wine reference itself ended at
-  line 49 (the reference's own test count varies, 822 where an earlier
-  snapshot's reference ran 876); **do not cut it**, because the x86 run
-  still lists it.
+- x64: `wine_thread:stdout/line-50` … `stdout/line-67` — this snapshot's
+  x64 run stopped diverging at those sites only because its captures end
+  before them: the x64 rine capture ends at line 48, the x64 wine
+  reference at line 49 (the reference's own test count varies, 822 where
+  an earlier snapshot's reference ran 876); **do not cut**, because the
+  x86 run still lists every one of them, and the newest 17 entries
+  (issue #110) record where that run now walks.
 - x86: none.
 
 No baseline entry was unobserved (no case that never ran), and no

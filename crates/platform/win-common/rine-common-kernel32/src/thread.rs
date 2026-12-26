@@ -902,8 +902,9 @@ pub fn set_thread_ideal_processor(thread: HANDLE, ideal_processor: u32) -> u32 {
 ///
 /// # Returns
 /// The previous mask, one per processor the run's host answers, for a
-/// thread row; `0` with `ERROR_INVALID_HANDLE` for a bad handle or a mask
-/// of zero.
+/// thread row; `0` with `ERROR_INVALID_HANDLE` for a bad handle, and `0`
+/// with `ERROR_INVALID_PARAMETER` for a mask of zero or naming processors
+/// outside the process affinity mask.
 ///
 /// # Notes
 /// Missing implementation features:
@@ -915,12 +916,17 @@ pub fn set_thread_affinity_mask(thread: HANDLE, affinity_mask: u32) -> usize {
         crate::process::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     }
-    if affinity_mask == 0 {
+
+    // A mask outside the process affinity applies to no processor the run
+    // can answer for: wine-11.0 pins the whole illegal set — zero, one bit
+    // past the process mask, and the all-ones flag — to the same error.
+    let process_mask = process_affinity_mask();
+    if affinity_mask == 0 || (affinity_mask as usize) & !process_mask != 0 {
         crate::process::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
 
-    process_affinity_mask()
+    process_mask
 }
 
 /// Read the process and system processor affinity masks.
@@ -1736,6 +1742,64 @@ mod tests {
         assert!(
             get_process_affinity_mask(HANDLE::from_raw(0xDEAD), None, None).is_false(),
             "a handle naming no process of the run answers failure",
+        );
+    }
+
+    #[test]
+    fn illegal_affinity_masks_answer_zero_with_the_documented_error() {
+        // The port's thread.c:891 shape (issue #110), pinned by a
+        // wine-11.0 probe on both arches: a mask one past the process
+        // affinity mask answers 0 with ERROR_INVALID_PARAMETER, and so
+        // does the port's thread.c:894 all-ones "all processors" flag —
+        // no mask outside the process affinity applies.
+        let (mut process_mask, mut system_mask) = (0, 0);
+        assert!(
+            get_process_affinity_mask(
+                crate::process::get_current_process(),
+                Some(&mut process_mask),
+                Some(&mut system_mask),
+            )
+            .is_true(),
+            "the run answers a process affinity mask",
+        );
+
+        assert_eq!(
+            set_thread_affinity_mask(current_thread(), 1),
+            process_mask,
+            "the port's thread.c:888 shape: a legal mask answers the previous mask",
+        );
+
+        assert_eq!(
+            set_thread_affinity_mask(current_thread(), (process_mask + 1) as u32),
+            0,
+            "the port's thread.c:891 shape: one bit past the process mask fails",
+        );
+        assert_eq!(
+            crate::process::get_last_error(),
+            ERROR_INVALID_PARAMETER,
+            "the illegal mask sets the documented error",
+        );
+
+        assert_eq!(
+            set_thread_affinity_mask(current_thread(), u32::MAX),
+            0,
+            "the port's thread.c:894 shape: the all-ones flag is no subset either",
+        );
+        assert_eq!(
+            crate::process::get_last_error(),
+            ERROR_INVALID_PARAMETER,
+            "the all-ones flag sets the documented error too",
+        );
+
+        assert_eq!(
+            set_thread_affinity_mask(current_thread(), 0),
+            0,
+            "the zero mask fails as it always did",
+        );
+        assert_eq!(
+            crate::process::get_last_error(),
+            ERROR_INVALID_PARAMETER,
+            "the zero mask lands the same documented error",
         );
     }
 

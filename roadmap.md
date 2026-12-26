@@ -219,6 +219,22 @@ failure at the port's TLS sites (`thread.c:487` through
 baseline entry retired, for the same reason as #107 and #108 — the
 captures part lines further up.
 
+Landed as #110 (R9h.6): the `SetThreadAffinityMask` export rejects the
+illegal masks a wine-11.0 probe pins down — a zero mask, one bit past
+the process affinity mask, and the all-ones "all processors" flag all
+answer `0` with `ERROR_INVALID_PARAMETER` on both arches, while a legal
+mask answers the previous mask. The flag's answer is the one that
+moves: wine fails it too (how the port's `broken()` arm reads), and
+rine now matches, so the port's `retMask == processMask` gate at
+`thread.c:898` keeps both engines out of the `NtSetInformationThread`
+block and the `c0000005` death at `thread.c:902` is gone — the x64 rine
+run completes the port on a 38-failure tally, and the x86 run reaches
+the context-triple and TLS threading sites before the helper runtime
+panics on `set_thread_area` slot exhaustion. 17 new baseline entries
+(`wine_thread:stdout/line-51` … `line-67`) record the x86 run's new
+sites; no entry retired, because the captures still part lines
+further up.
+
 ## Endgame — definition of done for the oracle objective
 
 The objective is met when calxgloss points `CALXGLOSS_WINE` at a rine
