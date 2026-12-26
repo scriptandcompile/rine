@@ -42,6 +42,8 @@ mod memory_snapshot;
 mod random;
 #[path = "integration/run_record.rs"]
 mod run_record;
+#[path = "integration/stdio_buffer.rs"]
+mod stdio_buffer;
 #[path = "integration/system.rs"]
 mod system;
 #[path = "integration/ui.rs"]

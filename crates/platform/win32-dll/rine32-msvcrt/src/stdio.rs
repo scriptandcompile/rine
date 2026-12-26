@@ -188,8 +188,13 @@ pub static __mb_cur_max: i32 = 1;
 /// `stream` must be a fake `FILE` of the run's iob table, or null.
 ///
 /// # Returns
-/// `0` (success).
-#[rine_dlls::stubbed]
+/// `0` on success, nonzero when the host flush fails.
+///
+/// # Notes
+/// Missing implementation features:
+/// - Guest-built streams have no msvcrt-side buffering behind this call:
+///   their writes already landed straight on the descriptor.
+#[rine_dlls::partial]
 pub unsafe extern "C" fn fflush(stream: *mut c_void) -> c_int {
     unsafe { common::fflush(stream) }
 }
@@ -223,8 +228,16 @@ pub unsafe extern "C" fn fputc(char: c_int, stream: *mut c_void) -> c_int {
 /// caller-supplied buffer; `stream` must name a stream of the run.
 ///
 /// # Returns
-/// `0` (success).
-#[rine_dlls::stubbed]
+/// `0` when the run found the stream and the mode, `-1` for a null
+/// stream or a mode outside the MSVCRT set.
+///
+/// # Notes
+/// Missing implementation features:
+/// - A stream the guest built itself keeps its straight write-through,
+///   so the mode and its buffer land nowhere.
+/// - A standard stream asked `_IONBF` keeps the host libc's buffering
+///   for the guest's own `printf`: those bytes land at the next flush.
+#[rine_dlls::partial]
 pub unsafe extern "C" fn setvbuf(
     stream: *mut c_void,
     buffer: *mut c_char,

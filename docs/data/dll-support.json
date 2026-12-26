@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-25T02:22:49.867479+00:00",
+  "generatedAt": "2026-12-26T08:56:37.029159+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -3042,12 +3042,12 @@
         {
           "name": "fflush",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "stdio::fflush",
             "source": "msvcrt - stdio.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "stdio::fflush",
             "source": "msvcrt - stdio.rs"
           }
@@ -3250,12 +3250,12 @@
         {
           "name": "setvbuf",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "stdio::setvbuf",
             "source": "msvcrt - stdio.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "stdio::setvbuf",
             "source": "msvcrt - stdio.rs"
           }
@@ -4793,14 +4793,14 @@
     "functions": 364,
     "x64": {
       "implemented": 124,
-      "partial": 201,
-      "stubbed": 33,
+      "partial": 203,
+      "stubbed": 31,
       "unimplemented": 6
     },
     "x86": {
       "implemented": 124,
-      "partial": 203,
-      "stubbed": 36,
+      "partial": 205,
+      "stubbed": 34,
       "unimplemented": 1
     }
   }

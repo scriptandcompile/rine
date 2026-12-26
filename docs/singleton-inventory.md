@@ -200,6 +200,7 @@ The run-claim guard `FIRST_SESSION_RUN` (`crates/rine/src/session.rs`) retired w
 | `CURSOR_PROVIDER`, `ENABLED` (user32 log toggles) | user32 files above | Host-environment switches, chosen outside the run; no run-state rows |
 | `HOST_ACCESSORS` | `crates/rine-types/src/last_error.rs` | Already threaded: one host binary owns the shared thread-local last-error storage per process |
 | `SNAPSHOT_WRITE_SEQ` | `crates/rine-dev-bridge/src/provider.rs` | Counter disambiguating the exit-time snapshot's temp directories inside one process: one run writes its snapshot at the exit seam, and two writers inside the suite (the manifest lanes, issue #100) must never share a directory |
+| `STDOUT_UNBUFFERED` + `STDERR_UNBUFFERED` | `crates/platform/win-common/rine-common-msvcrt/src/stdio.rs` | The msvcrt stdio `_IONBF` flag (issue #106) names its answer on the host libc's own buffers for the process's standard streams: the host libc owns what the flag steers, so the mode state stays with it |
 
 
 ## Already-threaded last-error storage

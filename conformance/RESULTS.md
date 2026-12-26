@@ -11,7 +11,7 @@ RINE_CONFORMANCE_REPORT=$PWD/target/conformance/report.json \
     cargo test -p rine --test conformance -- --nocapture
 ```
 
-Snapshot taken at `0bef83e` plus issue #105's fix, wine-11.0, both arches
+Snapshot taken at `6fad575` plus issue #106's fix, wine-11.0, both arches
 built (the x64 guests ride the CLI process seam, the x86 guests the
 helper runtime). Report format `conformance-report-v4`.
 
@@ -63,20 +63,26 @@ upstream `#ifdef __i386__` tests (issue #95).
   `thread.c:480` failures are gone, because the created guest threads now
   answer the id their creation handed out (issue #105) —
   and the x86 leg crosses `stubbed`-tagged `GetThreadContext`,
-  `GetThreadSelectorEntry`, `SetThreadContext`, `_isnan`, `_clearfp` and
-  `setvbuf`/`fflush` rows. Issue #104 (R9h) carries the ordering of the
+  `GetThreadSelectorEntry`, `SetThreadContext`, `_isnan`, `_clearfp`
+  rows, while the `setvbuf`/`fflush` rows it crosses now carry `partial`
+  tags (issue #106). Issue #104 (R9h) carries the ordering of the
   coverage picks these sites name, and the ntdll thread family the exit
   entry waits on.
-- The `wine_thread` stdout captures also show interleaved line fragments
-  on the rine side (`thread.c:536` on x64, `thread.c:594`/`thread.c:603`
-  bleeding into one another on x86), a capture-interleaving artifact that
-  shifts the positional `stdout/line-N` sites and inflates the divergence
-  list.
+- The interleaved line fragments earlier snapshots showed on the rine
+  side (`thread.c:536` on x64, `thread.c:594`/`thread.c:603` bleeding
+  into one another on x86) are gone: the msvcrt shim no longer hands
+  `_IONBF` to the host libc's `FILE` (issue #106), so every guest
+  `printf` reaches the capture as one write and no line is split across
+  writes. Every remaining `wine_thread` divergence is now a content
+  divergence, not an interleaving one.
 
 ## Baseline entries ready to retire
 
-- x64: `wine_thread:stdout/line-50` — the x64 run stopped diverging at
-  that site; **do not cut it**, because the x86 run still lists it.
+- x64: `wine_thread:stdout/line-50` — this snapshot's x64 run stopped
+  diverging at that site only because its wine reference itself ended at
+  line 49 (the reference's own test count varies, 822 where an earlier
+  snapshot's reference ran 876); **do not cut it**, because the x86 run
+  still lists it.
 - x86: none.
 
 No baseline entry was unobserved (no case that never ran), and no
