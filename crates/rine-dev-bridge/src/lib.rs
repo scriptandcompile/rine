@@ -433,6 +433,11 @@ impl DevHook for ChannelDevHook {
             size,
             source: source.to_owned(),
             region,
+            // The dev-hook traffic this seam folds names no field map: a
+            // map belongs to the run's laid-out regions, and the producers
+            // that carry one — the launcher's image row — hand the event to
+            // the channel directly (issue #100, roadmap R11a).
+            field_map: Vec::new(),
         });
     }
 

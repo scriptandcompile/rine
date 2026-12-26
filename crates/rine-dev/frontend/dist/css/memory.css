@@ -186,6 +186,62 @@
   font-size: 12px;
 }
 
+/* Field map list: bare names beside the hex grid, naming the fields
+   the manifest row named for the region (issue #100, roadmap R11a). */
+.memory-snapshot-body {
+  display: flex;
+  flex: 1;
+  gap: 10px;
+  min-height: 0;
+}
+.memory-snapshot-body .memory-hex-view {
+  margin-right: 0;
+}
+.memory-field-map {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text);
+  flex: 0 0 220px;
+  font-family: var(--mono);
+  margin-right: 10px;
+  overflow: auto;
+  padding: 6px 8px;
+}
+.memory-field-map[hidden] {
+  display: none;
+}
+.memory-field-map-title {
+  color: var(--text-muted);
+  font-size: 11px;
+  margin-bottom: 6px;
+  text-transform: uppercase;
+}
+.memory-field-map-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.memory-field-map-row {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  padding: 4px 6px;
+}
+.memory-field-map-name {
+  color: var(--text);
+  font-size: 12px;
+}
+.memory-field-map-range {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
 /* Region info card */
 .memory-info-card {
   display: grid;

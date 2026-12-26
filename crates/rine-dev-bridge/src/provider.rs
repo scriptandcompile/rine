@@ -21,6 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use rine_channel::{
@@ -31,6 +32,12 @@ use rine_channel::{
 use rine_types::session_state::SessionState;
 
 use crate::{DevBridgeObserver, DevEventSink};
+
+// Owner: the exit-time snapshot writer names its process's snapshot
+// directories with it, so two writers in one process — the suite's two
+// manifest tests, say — never share one directory. Stays process-wide:
+// one run claims the store once and writes its snapshot at the exit seam.
+static SNAPSHOT_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The run's provider tables, one family cell of the session's state
 /// bundle (issue #90, roadmap R10c): the region, handle, window, GDI,
@@ -118,6 +125,11 @@ struct TrackedMemoryRegion {
     state: Option<u32>,
     region_type: Option<u32>,
     allocation_base: Option<u64>,
+    /// The *field map* the alloc traffic carried beside this region (issue
+    /// #100, roadmap R11a): the `{name, offset, size}` descriptors naming
+    /// the region's known layout, region-relative. Empty for a region
+    /// nobody laid out.
+    field_map: Vec<rine_types::dev_hooks::FieldMapDescriptor>,
     /// Whether the region's bytes live in this process: rows relayed from
     /// the x86 helper runtime describe the helper's address space, so
     /// their bytes never join the exit-time snapshot.
@@ -127,7 +139,11 @@ struct TrackedMemoryRegion {
 impl ProviderStore {
     /// Fold one alloc into the region table, in the lane its bytes belong
     /// to, beside the region record `VirtualQuery` answers for it (issue
-    /// #78, roadmap R8g).
+    /// #78, roadmap R8g) and the field map its traffic carries for a
+    /// region the run laid out (issue #100, roadmap R11a).
+    // One row, seven parts: the region record and the field map are the
+    // pair of things the alloc traffic carries beside the address.
+    #[allow(clippy::too_many_arguments)]
     fn track(
         &self,
         address: u64,
@@ -135,6 +151,7 @@ impl ProviderStore {
         source: &str,
         host_local: bool,
         region: Option<rine_types::dev_hooks::MemoryRegionTelemetry>,
+        field_map: Vec<rine_types::dev_hooks::FieldMapDescriptor>,
     ) {
         if address == 0 || size == 0 {
             return;
@@ -149,6 +166,7 @@ impl ProviderStore {
                 state: region.map(|region| region.state),
                 region_type: region.map(|region| region.region_type),
                 allocation_base: region.map(|region| region.allocation_base),
+                field_map,
                 host_local,
             },
         );
@@ -194,14 +212,17 @@ impl ProviderStore {
 /// the bytes, so the exit-time snapshot may carry them. `region` names
 /// the record the run's `VirtualQuery` answers for the region (issue #78,
 /// roadmap R8g); traffic naming no region the region table knows — a heap
-/// block, a C runtime allocation — passes `None`.
+/// block, a C runtime allocation — passes `None`. `field_map` names the
+/// region's layout descriptors beside the record, empty for a region
+/// nobody laid out (issue #100, roadmap R11a).
 pub fn track_alloc(
     address: u64,
     size: u64,
     source: &str,
     region: Option<rine_types::dev_hooks::MemoryRegionTelemetry>,
+    field_map: Vec<rine_types::dev_hooks::FieldMapDescriptor>,
 ) {
-    active_store().track(address, size, source, true, region);
+    active_store().track(address, size, source, true, region, field_map);
 }
 
 /// The global dev hook's `on_memory_freed` seam.
@@ -230,7 +251,15 @@ impl ProviderStore {
                 size,
                 source,
                 region,
-            } => self.track(*address, *size, source, false, *region),
+                field_map,
+            } => self.track(
+                *address,
+                *size,
+                source,
+                false,
+                *region,
+                field_map.clone(),
+            ),
             DevEvent::MemoryFreed { address, .. } => self.free(*address, false),
             DevEvent::HandleCreated {
                 handle,
@@ -753,6 +782,14 @@ struct SnapshotRegion {
     state: Option<u32>,
     region_type: Option<u32>,
     allocation_base: Option<u64>,
+    /// The region's *field map* rows (issue #100, roadmap R11a): the
+    /// `{name, offset, size}` descriptors naming the region's known
+    /// layout, offsets region-relative, so the dashboard's hex viewer
+    /// names them beside the grid. The field is additive and default-
+    /// empty — a manifest an older build wrote still parses, and the
+    /// format string stays `rine-memory-snapshot-v1`. A region nobody
+    /// laid out names an empty list, and no guest byte rides a row.
+    field_map: Vec<rine_types::dev_hooks::FieldMapDescriptor>,
     file_offset: u64,
 }
 
@@ -791,7 +828,12 @@ impl ProviderStore {
             .ok()?
             .as_millis();
         let pid = std::process::id();
-        let out_dir = std::env::temp_dir().join(format!("rine-memory-snapshot-{pid}-{ts}"));
+        // One sequence per write in a process: a timestamp to the
+        // millisecond can repeat if two writers race, and the writer
+        // behind a snapshot test is the same process as every other.
+        let seq = SNAPSHOT_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let out_dir =
+            std::env::temp_dir().join(format!("rine-memory-snapshot-{pid}-{ts}-{seq}"));
         std::fs::create_dir_all(&out_dir).ok()?;
 
         let bin_path = out_dir.join("snapshot.bin");
@@ -827,6 +869,7 @@ impl ProviderStore {
                 state: region.state,
                 region_type: region.region_type,
                 allocation_base: region.allocation_base,
+                field_map: region.field_map,
                 file_offset: offset,
             });
             offset = offset.saturating_add(region.size);
@@ -925,7 +968,7 @@ impl DevBridgeObserver for SnapshotObserver {
         source: &str,
         region: Option<rine_types::dev_hooks::MemoryRegionTelemetry>,
     ) {
-        track_alloc(address, size, source, region);
+        track_alloc(address, size, source, region, Vec::new());
     }
 
     fn on_memory_freed(
@@ -1307,7 +1350,7 @@ mod tests {
             region_type: 0x2_0000,
             allocation_base: address,
         };
-        store.track(address, 64, "VirtualAlloc", true, Some(region));
+        store.track(address, 64, "VirtualAlloc", true, Some(region), Vec::new());
         let live = store.region_map_answer(usize::MAX);
         let row = live
             .rows
@@ -1329,7 +1372,7 @@ mod tests {
         let store = ProviderStore::default();
         let bytes = Box::into_raw(Box::new([0u8; 32]));
         let address = bytes as u64;
-        store.track(address, 32, "HeapAlloc", true, None);
+        store.track(address, 32, "HeapAlloc", true, None, Vec::new());
         let live = store.region_map_answer(usize::MAX);
         let row = live
             .rows
@@ -1364,12 +1407,13 @@ mod tests {
             region_type: 0x1_000000,
             allocation_base: address,
         };
-        store.track(address, 16, "VirtualAlloc", true, Some(host_region));
+        store.track(address, 16, "VirtualAlloc", true, Some(host_region), Vec::new());
         store.fold_relayed(&DevEvent::MemoryAllocated {
             address,
             size: 16,
             source: "VirtualAlloc".to_owned(),
             region: Some(relayed_region),
+            field_map: Vec::new(),
         });
 
         let live = store.region_map_answer(usize::MAX);
@@ -1418,9 +1462,9 @@ mod tests {
             region_type: 0x2_0000,
             allocation_base: with_record,
         };
-        store.track(with_record, 4096, "VirtualAlloc", true, Some(region));
+        store.track(with_record, 4096, "VirtualAlloc", true, Some(region), Vec::new());
         let without_record = Box::into_raw(Box::new([0u8; 8])) as u64;
-        store.track(without_record, 8, "HeapAlloc", true, None);
+        store.track(without_record, 8, "HeapAlloc", true, None, Vec::new());
 
         let (json_path, _bin_path, region_count, _total) = store
             .write_snapshot_files()
@@ -1453,6 +1497,117 @@ mod tests {
         store.free(without_record, true);
         let _ = unsafe { Box::from_raw(with_record as *mut u8) };
         let _ = unsafe { Box::from_raw(without_record as *mut u8) };
+    }
+
+    #[test]
+    fn the_exit_time_manifest_rows_carry_a_regions_field_map() {
+        // Issue #100 (roadmap R11a): the exit-time manifest writer writes
+        // the field map into each region row, and the field is additive
+        // and default-empty: a region nobody laid out names an empty list.
+        let store = ProviderStore::default();
+        let with_map = Box::into_raw(Box::new([0u8; 64])) as u64;
+        store.track(
+            with_map,
+            64,
+            "PE Image",
+            true,
+            None,
+            vec![
+                rine_types::dev_hooks::FieldMapDescriptor {
+                    name: "DOS header".to_owned(),
+                    offset: 0,
+                    size: 0x40,
+                },
+                rine_types::dev_hooks::FieldMapDescriptor {
+                    name: ".text".to_owned(),
+                    offset: 0x58 + 224,
+                    size: 40,
+                },
+            ],
+        );
+        let without_map = Box::into_raw(Box::new([0u8; 8])) as u64;
+        store.track(without_map, 8, "HeapAlloc", true, None, Vec::new());
+
+        let (json_path, _bin_path, _region_count, _total) = store
+            .write_snapshot_files()
+            .expect("the snapshot files were written");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).expect("the manifest JSON"))
+                .expect("the manifest parses");
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&json_path).parent().unwrap());
+
+        let rows = manifest["regions"]
+            .as_array()
+            .expect("manifest region rows");
+        let row = rows
+            .iter()
+            .find(|row| row["address"] == with_map)
+            .expect("the laid-out region's manifest row");
+        let field_map = row["field_map"]
+            .as_array()
+            .expect("the row writes its field map");
+        assert_eq!(field_map.len(), 2);
+        assert_eq!(field_map[0]["name"], "DOS header");
+        assert_eq!(field_map[0]["offset"], 0);
+        assert_eq!(field_map[0]["size"], 0x40);
+        assert_eq!(field_map[1]["name"], ".text");
+        let plain = rows
+            .iter()
+            .find(|row| row["address"] == without_map)
+            .expect("the heap region's manifest row");
+        let plain_map = plain["field_map"]
+            .as_array()
+            .expect("a default-empty field");
+        assert!(
+            plain_map.is_empty(),
+            "a region nobody laid out names an empty field map"
+        );
+
+        store.free(with_map, true);
+        store.free(without_map, true);
+        let _ = unsafe { Box::from_raw(with_map as *mut u8) };
+        let _ = unsafe { Box::from_raw(without_map as *mut u8) };
+    }
+
+    #[test]
+    fn a_relayed_alloc_row_keeps_its_layout_on_its_own_lane() {
+        // Issue #100 (roadmap R11a): a relayed `MemoryAllocated` folds the
+        // row onto the lane its bytes belong to: the relayed row carries
+        // its field map with it, while the host row sharing the address
+        // names no map of its own.
+        let store = ProviderStore::default();
+        let bytes = Box::into_raw(Box::new([0u8; 16]));
+        let address = bytes as u64;
+        store.track(address, 16, "VirtualAlloc", true, None, Vec::new());
+        store.fold_relayed(&DevEvent::MemoryAllocated {
+            address,
+            size: 16,
+            source: "PE Image".to_owned(),
+            region: None,
+            field_map: vec![rine_types::dev_hooks::FieldMapDescriptor {
+                name: "DOS header".to_owned(),
+                offset: 0,
+                size: 0x40,
+            }],
+        });
+
+        let rows = store.regions.lock().unwrap();
+        let relayed = rows
+            .get(&(false, address))
+            .expect("the relayed row keeps its region row");
+        assert_eq!(relayed.field_map.len(), 1, "the layout rides its own lane");
+        assert_eq!(relayed.field_map[0].name, "DOS header");
+        let host = rows
+            .get(&(true, address))
+            .expect("the host row beside it");
+        assert!(
+            host.field_map.is_empty(),
+            "the host row beside it names no layout"
+        );
+        drop(rows);
+
+        store.free(address, true);
+        let _ = unsafe { Box::from_raw(bytes) };
     }
 
     #[test]

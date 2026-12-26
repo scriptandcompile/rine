@@ -107,6 +107,16 @@ pub enum DevEvent {
         /// room issue #72 reserved open.
         #[serde(default)]
         region: Option<rine_types::dev_hooks::MemoryRegionTelemetry>,
+        /// The *field map* this region's known layout carries beside the
+        /// region record (issue #100, roadmap R11a): the `{name, offset,
+        /// size}` descriptors the loader computed at map time, region-
+        /// relative. Traffic for a region nobody laid out names no map,
+        /// and a row written before maps joined keeps parsing. The
+        /// descriptors name no guest bytes: the value each field carries
+        /// reads out of the snapshot blob, not this row (the bytes lane
+        /// rule).
+        #[serde(default)]
+        field_map: Vec<rine_types::dev_hooks::FieldMapDescriptor>,
     },
     MemoryFreed {
         address: u64,
@@ -1269,6 +1279,7 @@ mod tests {
             size: 4096,
             source: "VirtualAlloc".to_owned(),
             region: Some(record),
+            field_map: Vec::new(),
         })
         .expect("the alloc event serializes");
         assert_eq!(event["region"]["protect"], 0x40);
@@ -1292,6 +1303,56 @@ mod tests {
     }
 
     #[test]
+    fn an_alloc_row_carries_its_regions_field_map_and_names_no_guest_bytes() {
+        // Issue #100 (roadmap R11a): the field map rides the alloc traffic
+        // beside the region record, descriptors only.
+        let map = vec![
+            rine_types::dev_hooks::FieldMapDescriptor {
+                name: "DOS header".to_owned(),
+                offset: 0,
+                size: 0x40,
+            },
+            rine_types::dev_hooks::FieldMapDescriptor {
+                name: ".text".to_owned(),
+                offset: 0x58 + 224,
+                size: 40,
+            },
+        ];
+        let event = serde_json::to_value(&DevEvent::MemoryAllocated {
+            address: 0x40_00,
+            size: 4096,
+            source: "PE Image".to_owned(),
+            region: None,
+            field_map: map.clone(),
+        })
+        .expect("the alloc event serializes");
+        let rows = event["field_map"]
+            .as_array()
+            .expect("the field map rides the row");
+        assert_eq!(rows[0]["name"], "DOS header");
+        assert_eq!(rows[0]["offset"], 0);
+        assert_eq!(rows[0]["size"], 0x40);
+        assert_eq!(rows[1]["name"], ".text");
+        let mut keys: Vec<&str> = rows[0]
+            .as_object()
+            .expect("a descriptor row")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["name", "offset", "size"],
+            "a descriptor names its three fields and no value: no guest byte crosses"
+        );
+        let back: DevEvent = serde_json::from_value(event).expect("the alloc event round-trips");
+        match back {
+            DevEvent::MemoryAllocated { field_map, .. } => assert_eq!(field_map, map),
+            _ => panic!("the alloc event survives its round-trip"),
+        }
+    }
+
+    #[test]
     fn traffic_and_rows_that_name_no_region_record_keep_parsing_as_before() {
         // Issue #72 reserved schema room for the added fields: heap
         // traffic and a consumer's old rows keep parsing, and the region
@@ -1301,7 +1362,12 @@ mod tests {
         )
         .expect("today's alloc rows still parse");
         match old_alloc {
-            DevEvent::MemoryAllocated { region, .. } => assert!(region.is_none()),
+            DevEvent::MemoryAllocated {
+                region, field_map, ..
+            } => {
+                assert!(region.is_none());
+                assert!(field_map.is_empty(), "an old row names no field map");
+            }
             _ => panic!("the alloc event parses"),
         }
         let old_freed: DevEvent = serde_json::from_str(

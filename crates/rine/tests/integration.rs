@@ -36,6 +36,8 @@ mod host_seam;
 mod loader;
 #[path = "integration/logging.rs"]
 mod logging;
+#[path = "integration/memory_snapshot.rs"]
+mod memory_snapshot;
 #[path = "integration/random.rs"]
 mod random;
 #[path = "integration/run_record.rs"]

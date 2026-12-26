@@ -77,6 +77,27 @@ pub struct MemoryRegionTelemetry {
     pub allocation_base: u64,
 }
 
+/// One row of a region's *field map* (issue #100, roadmap R11a): a named
+/// range of bytes in a region the runtime laid out itself, offset relative
+/// to the region's base address. A descriptor names no value: a viewer
+/// reads out the value each field carries from the snapshot blob the
+/// manifest already points at, so a field map never carries guest bytes
+/// over the wire (the bytes lane rule). Only the regions a runtime laid
+/// out — the loader's mapped image, the threading layer's fake blocks —
+/// carry a map; a heap block, a `VirtualAlloc` region or a stack names
+/// no fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct FieldMapDescriptor {
+    /// The field's name, spelled from the layout's own vocabulary: the
+    /// name of a PE header structure, or a section's name.
+    pub name: String,
+    /// The field's offset from the region's base address.
+    pub offset: u64,
+    /// The number of bytes the field names.
+    pub size: u64,
+}
+
 /// Trait implemented by the dev-channel bridge in `rine`.
 ///
 /// All methods take `&self` — implementations must use interior

@@ -406,6 +406,7 @@ async function loadSnapshotHexChunk() {
 
   const idx = Number(regionSelect.value || 0);
   const region = state.memory_snapshot_meta.regions[idx];
+  applySnapshotFieldMap(null);
   if (!region) {
     hexView.innerHTML = '<div class="memory-hex-empty">No region selected.</div>';
     resetSnapshotHexSelection();
@@ -459,10 +460,40 @@ async function loadSnapshotHexChunk() {
     }
 
     hexView.innerHTML = renderSnapshotGridHtml(chunk, Number(region.address || 0));
+    applySnapshotFieldMap(region);
   } catch (err) {
     console.error('Failed to read snapshot chunk:', err);
     hexView.innerHTML = `<div class="memory-hex-empty">Failed to read snapshot chunk: ${esc(String(err))}</div>`;
   }
+}
+
+// The field map the manifest row named for this region (issue #100,
+// roadmap R11a): a bare list of the field names beside the hex grid. The
+// list names; it does not highlight the grid — that step rides R11b.
+function applySnapshotFieldMap(region) {
+  const panel = document.getElementById('memory-field-map');
+  if (!panel) return;
+  const rows = region && Array.isArray(region.field_map) ? region.field_map : [];
+  if (rows.length === 0) {
+    panel.hidden = true;
+    panel.innerHTML = '';
+    return;
+  }
+  panel.hidden = false;
+  panel.innerHTML = `
+    <div class="memory-field-map-title">Fields</div>
+    <ul class="memory-field-map-list">
+      ${rows
+        .map(
+          (row) => `
+        <li class="memory-field-map-row">
+          <span class="memory-field-map-name">${esc(row.name)}</span>
+          <span class="memory-field-map-range">+0x${Number(row.offset || 0).toString(16)} · 0x${Number(row.size || 0).toString(16)} bytes</span>
+        </li>`
+        )
+        .join('')}
+    </ul>
+  `;
 }
 
 // The region-map answer the backend read off the dev connection (issue

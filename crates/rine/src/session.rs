@@ -808,6 +808,14 @@ impl GuestSession {
             pe_loaded_event(&self.guest_path, &parsed, &image)
         );
 
+        // The loader read these headers at map time, so it computes the
+        // mapped image's field map beside the parse it already performed:
+        // the `{name, offset, size}` descriptors name every header the
+        // snapshot viewer reads out of the image region's bytes (issue
+        // #100, roadmap R11a).
+        #[cfg(feature = "dev")]
+        let field_map = rine_runtime_core::pe::field_map::image_field_map(&parsed.pe, parsed.format);
+
         dev_emit!(
             _dev_channel,
             rine_channel::DevEvent::MemoryAllocated {
@@ -819,6 +827,7 @@ impl GuestSession {
                 // the mapping here is the loader's, not the memory API's
                 // (issue #78, roadmap R8g).
                 region: None,
+                field_map: field_map.clone(),
             }
         );
         #[cfg(feature = "dev")]
@@ -827,6 +836,7 @@ impl GuestSession {
             image.size() as u64,
             "PE Image",
             None,
+            field_map,
         );
 
         // 3. Resolve imports (write function pointers into the IAT).
