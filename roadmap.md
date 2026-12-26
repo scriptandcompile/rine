@@ -39,7 +39,7 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
-| R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | next vendored ports stay picked by the lane's own reports (#97 landed the power port) |
+| R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | the thread port's baseline entries retire behind #104, picked from the lane's own report (#104 lists the run in `conformance/RESULTS.md`) |
 
 ## Ordering rationale
 
@@ -285,6 +285,22 @@ reads — so the case's five checks agree line-for-line under both engines,
 and the one baseline entry names the framework tally line's per-process pid
 prefix. With the export landed, a vendored case loads and runs clean under
 rine for the first time.
+
+Open as #104 (R9h): the lane's results, snapshotted in
+`conformance/RESULTS.md`, name this slice's coverage work. Three baseline
+entries pin engine-dependent or environmental answers and so never retire
+(`engine_answer`, `fallback_stub`, `wine_power`); the `wine_thread`
+cluster is the coverage work. Rine's runs of the thread port fail the same
+check sites on both arches and die at the same place: guest threads never
+run their start routine (`thread.c:480`), suspend/resume/terminate never
+stop or kill the guest thread they aim at, the priority pair answers
+without validating its arguments, the TLS and affinity rows pass bad
+arguments through, and the run then dies at `thread.c:902` calling a
+`NtSetInformationThread` that `GetProcAddress` on ntdll answers 0 — a
+NULL call, exit 139 where wine ends clean. The report's `crosses` rows
+name the stubbed exports the same runs cross, and the entries retire in
+the order the captures' lines agree again, the exit entry last, after the
+ntdll rows land.
 
 
 ### R10 — Per-session context
