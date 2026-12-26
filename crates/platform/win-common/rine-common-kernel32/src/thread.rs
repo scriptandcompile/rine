@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -54,6 +55,27 @@ impl ThreadIdCell {
 /// as [`rine_types::session_state::state_cell`] spells out.
 fn thread_id_cell() -> &'static ThreadIdCell {
     rine_types::session_state::state_cell(ThreadIdCell::new)
+}
+
+thread_local! {
+    // The fake thread id of the row whose guest thread this host thread
+    // runs (issue #105). Stays `None` for any host thread no `CreateThread`
+    // row started — the run's main thread among them — and
+    // `current_thread_id` answers that thread's own OS number instead.
+    static FAKE_THREAD_ID: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// The number this host thread runs as on the host OS. The dev socket
+/// stamps it onto `ThreadCreated` and `ApiCall` events beside the run's
+/// thread rows (issue #47).
+///
+/// # Safety
+///
+/// The syscall reads only this process's own kernel state, never guest
+/// memory, and the Linux thread id answers a `u32` while the thread lives.
+pub(crate) fn os_thread_id() -> u32 {
+    // Linux tid mapped to DWORD.
+    unsafe { libc::syscall(libc::SYS_gettid) as u32 }
 }
 
 /// Create and start a new thread.
@@ -125,11 +147,16 @@ where
     }
 
     let result = std::thread::Builder::new().spawn(move || {
-        // The dev socket joins its threads by the OS number that
-        // `current_thread_id` answers and that `ApiCall` events stamp, so
-        // the child names itself with it before its entry point runs — the
-        // logical counter stays in the handle table's bookkeeping (issue #47).
-        let os_tid = current_thread_id();
+        // A guest thread installed under this host thread answers its
+        // `GetCurrentThreadId` with the row's fake thread id: the id
+        // `CreateThread` writes into `thread_id_out` and the id the start
+        // routine names spell one and the same thread (issue #105). The
+        // dev socket keeps joining threads by the OS number this host
+        // thread runs as, the stamp `ApiCall` events carry beside it
+        // (issue #47); the fake thread-id space stays in the handle
+        // table's bookkeeping.
+        FAKE_THREAD_ID.with(|cell| cell.set(Some(tid)));
+        let os_tid = os_thread_id();
         rine_types::dev_notify!(on_thread_created(
             h.as_raw() as i64,
             os_tid,
@@ -341,16 +368,18 @@ pub fn current_thread() -> HANDLE {
 /// # Safety
 /// This is a unique identifier for the thread that can be used with certain APIs and for debugging purposes.
 /// It is not a handle and cannot be used with handle-based APIs.
-/// The ID is unique within the process and names the OS thread the caller's
-/// code runs on.
+/// The ID is unique within the process and names a thread in the run's
+/// fake thread-id space.
 ///
 /// # Returns
-/// The current thread's ID as a `u32`. The returned number is the OS thread
-/// id, the number the dev socket's `ApiCall` and `ThreadCreated` events also
-/// stamp.
+/// The current thread's ID as a `u32`. When the caller is a guest thread a
+/// `CreateThread` row started, the answer is that row's fake thread id:
+/// the number `CreateThread` wrote into `thread_id_out` (issue #105). Any
+/// other host thread, the run's main thread among them, answers the host
+/// OS number — the stamp the dev socket's `ThreadCreated` and `ApiCall`
+/// events carry.
 pub fn current_thread_id() -> u32 {
-    // Linux tid mapped to DWORD.
-    unsafe { libc::syscall(libc::SYS_gettid) as u32 }
+    FAKE_THREAD_ID.with(|cell| cell.get().unwrap_or_else(os_thread_id))
 }
 
 /// Get the exit code of a thread.
@@ -956,6 +985,42 @@ mod tests {
             FIRST_FAKE_THREAD_ID + 1,
             "the failed attempt's cell keeps its own count"
         );
+    }
+
+    #[test]
+    fn a_created_thread_answers_the_thread_id_its_creation_handed_out() {
+        // The port's thread.c:480 shape (issue #105): the start routine's
+        // GetCurrentThreadId and the id CreateThread wrote beside the
+        // thread row spell one and the same thread. The closure reads the
+        // id from inside the child and returns it as the thread's exit
+        // code, and the wait and exit-code rows land the same shape the
+        // vendored port's waits read back.
+        let mut thread_id_out = 0;
+        let thread = create_thread(
+            0x1000,
+            7,
+            0,
+            Some(&mut thread_id_out),
+            |_, _| current_thread_id(),
+        );
+        assert_ne!(thread, HANDLE::NULL, "the run starts the thread");
+        assert_eq!(
+            wait_for_single_object(thread, Duration::from_secs(5)),
+            WaitStatus::WAIT_OBJECT_0.0,
+            "the start routine ran to completion"
+        );
+        let mut exit_code = 0;
+        assert!(get_exit_code_thread(thread, Some(&mut exit_code)).is_true());
+        assert_eq!(
+            exit_code, thread_id_out,
+            "the child named itself with the id CreateThread answered",
+        );
+        assert_ne!(
+            current_thread_id(),
+            thread_id_out,
+            "the run's implicit main thread answers its own id",
+        );
+        handle_table().remove(thread);
     }
 
     fn signaled_event() -> Waitable {
