@@ -996,13 +996,9 @@ mod tests {
         // code, and the wait and exit-code rows land the same shape the
         // vendored port's waits read back.
         let mut thread_id_out = 0;
-        let thread = create_thread(
-            0x1000,
-            7,
-            0,
-            Some(&mut thread_id_out),
-            |_, _| current_thread_id(),
-        );
+        let thread = create_thread(0x1000, 7, 0, Some(&mut thread_id_out), |_, _| {
+            current_thread_id()
+        });
         assert_ne!(thread, HANDLE::NULL, "the run starts the thread");
         assert_eq!(
             wait_for_single_object(thread, Duration::from_secs(5)),

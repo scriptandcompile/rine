@@ -43,13 +43,9 @@ pub fn image_field_map(pe: &PE<'_>, format: PeFormat) -> Vec<FieldMapDescriptor>
     let section_table_offset = optional_header_offset + size_of_optional;
     // The declared entry count, not the directories goblin kept: goblin
     // drops the empty slots, and the table's byte range spans all of them.
-    let directory_count = pe
-        .header
-        .optional_header
-        .as_ref()
-        .map_or(0, |optional| {
-            u64::from(optional.windows_fields.number_of_rva_and_sizes.min(16))
-        });
+    let directory_count = pe.header.optional_header.as_ref().map_or(0, |optional| {
+        u64::from(optional.windows_fields.number_of_rva_and_sizes.min(16))
+    });
 
     let mut map = vec![
         FieldMapDescriptor {
@@ -140,11 +136,7 @@ mod tests {
         write_u32(&mut image, E_LFANEW as usize, 0x0000_4550);
         write_u16(&mut image, E_LFANEW as usize + 4, machine);
         write_u16(&mut image, E_LFANEW as usize + 6, 2); // number_of_sections
-        write_u16(
-            &mut image,
-            E_LFANEW as usize + 20,
-            size_of_optional,
-        );
+        write_u16(&mut image, E_LFANEW as usize + 20, size_of_optional);
 
         // The optional header: the magic width, an entry point (the loader
         // validates it), and the data-directory count.
@@ -212,10 +204,7 @@ mod tests {
         // Issue #100 (roadmap R11a): one descriptor per section-table
         // entry, each spelling the section's own name.
         let map = field_map(true);
-        let sections: Vec<&FieldMapDescriptor> = map
-            .iter()
-            .filter(|row| row.size == 40)
-            .collect();
+        let sections: Vec<&FieldMapDescriptor> = map.iter().filter(|row| row.size == 40).collect();
         assert_eq!(
             sections
                 .iter()

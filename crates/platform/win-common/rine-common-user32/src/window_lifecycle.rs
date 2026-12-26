@@ -573,11 +573,7 @@ pub fn child_window_from_point(parent: HWND, pt: Point) -> HWND {
 /// entry above reads the run's manager from its session state bundle,
 /// and this seam lets a moved-family test search its own bundle's child
 /// windows (story 17 of the per-session spec).
-pub(crate) fn child_window_from_point_on(
-    manager: &WindowManager,
-    parent: HWND,
-    pt: Point,
-) -> HWND {
+pub(crate) fn child_window_from_point_on(manager: &WindowManager, parent: HWND, pt: Point) -> HWND {
     manager.child_window_from_point(parent, pt)
 }
 

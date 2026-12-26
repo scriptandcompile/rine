@@ -1160,21 +1160,129 @@ stub_shape_thunk!(stub_shape_arity6, arg0, arg1, arg2, arg3, arg4, arg5);
 #[cfg(not(target_arch = "x86_64"))]
 stub_shape_thunk!(stub_shape_arity7, arg0, arg1, arg2, arg3, arg4, arg5, arg6);
 #[cfg(not(target_arch = "x86_64"))]
-stub_shape_thunk!(stub_shape_arity8, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7);
+stub_shape_thunk!(
+    stub_shape_arity8,
+    arg0,
+    arg1,
+    arg2,
+    arg3,
+    arg4,
+    arg5,
+    arg6,
+    arg7
+);
 #[cfg(not(target_arch = "x86_64"))]
-stub_shape_thunk!(stub_shape_arity9, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8);
+stub_shape_thunk!(
+    stub_shape_arity9,
+    arg0,
+    arg1,
+    arg2,
+    arg3,
+    arg4,
+    arg5,
+    arg6,
+    arg7,
+    arg8
+);
 #[cfg(not(target_arch = "x86_64"))]
-stub_shape_thunk!(stub_shape_arity10, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9);
+stub_shape_thunk!(
+    stub_shape_arity10,
+    arg0,
+    arg1,
+    arg2,
+    arg3,
+    arg4,
+    arg5,
+    arg6,
+    arg7,
+    arg8,
+    arg9
+);
 #[cfg(not(target_arch = "x86_64"))]
-stub_shape_thunk!(stub_shape_arity11, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10);
+stub_shape_thunk!(
+    stub_shape_arity11,
+    arg0,
+    arg1,
+    arg2,
+    arg3,
+    arg4,
+    arg5,
+    arg6,
+    arg7,
+    arg8,
+    arg9,
+    arg10
+);
 #[cfg(not(target_arch = "x86_64"))]
-stub_shape_thunk!(stub_shape_arity12, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11);
+stub_shape_thunk!(
+    stub_shape_arity12,
+    arg0,
+    arg1,
+    arg2,
+    arg3,
+    arg4,
+    arg5,
+    arg6,
+    arg7,
+    arg8,
+    arg9,
+    arg10,
+    arg11
+);
 #[cfg(not(target_arch = "x86_64"))]
-stub_shape_thunk!(stub_shape_arity13, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12);
+stub_shape_thunk!(
+    stub_shape_arity13,
+    arg0,
+    arg1,
+    arg2,
+    arg3,
+    arg4,
+    arg5,
+    arg6,
+    arg7,
+    arg8,
+    arg9,
+    arg10,
+    arg11,
+    arg12
+);
 #[cfg(not(target_arch = "x86_64"))]
-stub_shape_thunk!(stub_shape_arity14, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13);
+stub_shape_thunk!(
+    stub_shape_arity14,
+    arg0,
+    arg1,
+    arg2,
+    arg3,
+    arg4,
+    arg5,
+    arg6,
+    arg7,
+    arg8,
+    arg9,
+    arg10,
+    arg11,
+    arg12,
+    arg13
+);
 #[cfg(not(target_arch = "x86_64"))]
-stub_shape_thunk!(stub_shape_arity15, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14);
+stub_shape_thunk!(
+    stub_shape_arity15,
+    arg0,
+    arg1,
+    arg2,
+    arg3,
+    arg4,
+    arg5,
+    arg6,
+    arg7,
+    arg8,
+    arg9,
+    arg10,
+    arg11,
+    arg12,
+    arg13,
+    arg14
+);
 
 /// The fallback thunk for a shape the plugin crates never published: the
 /// host never learned the parameter words to pop, so the thunk pops none.

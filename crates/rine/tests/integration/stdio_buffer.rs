@@ -24,7 +24,11 @@ fn stdio_buffer_writes_answer_at_their_calls() {
 
     let positions: Vec<usize> = ["P1", "W1", "P2", "W2"]
         .iter()
-        .map(|marker| stdout.find(marker).unwrap_or_else(|| panic!("marker {marker} reached the capture: {stdout}")))
+        .map(|marker| {
+            stdout
+                .find(marker)
+                .unwrap_or_else(|| panic!("marker {marker} reached the capture: {stdout}"))
+        })
         .collect();
     for pair in positions.windows(2) {
         assert!(

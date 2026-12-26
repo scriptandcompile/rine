@@ -157,7 +157,7 @@ fn control_text_render(hwnd: HWND) -> TextRender {
 mod tests {
     use super::*;
     use rine_types::errors::BOOL;
-    use rine_types::windows::{window_style, WindowManager};
+    use rine_types::windows::{WindowManager, window_style};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // The moved-family lane (story 17 of the per-session spec): the test
@@ -293,8 +293,7 @@ mod tests {
 
             // The composed top-level frame shows the child's blit inside the
             // child rect and the untouched background outside it.
-            let frame =
-                compose_top_level_frame_on(&run, top_level).expect("top-level composes");
+            let frame = compose_top_level_frame_on(&run, top_level).expect("top-level composes");
             let inside_child = frame.pixels_argb[(frame.width * 10 + 12) as usize];
             assert_eq!(
                 inside_child, 0xFF00_0000,

@@ -30,7 +30,8 @@ pub fn default_proc(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> isi
             }
             0
         }
-        window_message::WM_GETFONT => font_store().0
+        window_message::WM_GETFONT => font_store()
+            .0
             .lock()
             .unwrap()
             .get(&hwnd)

@@ -29,7 +29,9 @@ fn class_registration_guard() -> &'static ClassRegistrationGuard {
 }
 
 pub(crate) fn ensure_builtin_classes_registered() {
-    class_registration_guard().0.call_once(register_builtin_control_classes);
+    class_registration_guard()
+        .0
+        .call_once(register_builtin_control_classes);
 }
 
 fn register_builtin_control_classes() {

@@ -3,10 +3,10 @@
 //! This module defines structures and constants for Win32 window management,
 //! message handling, and the window class system.
 
-use core::fmt;
-use std::collections::HashMap;
 use crate::errors::BOOL;
 use crate::handles::HMENU;
+use core::fmt;
+use std::collections::HashMap;
 
 mod constants;
 mod manager;

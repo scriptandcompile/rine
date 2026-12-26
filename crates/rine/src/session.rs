@@ -814,7 +814,8 @@ impl GuestSession {
         // snapshot viewer reads out of the image region's bytes (issue
         // #100, roadmap R11a).
         #[cfg(feature = "dev")]
-        let field_map = rine_runtime_core::pe::field_map::image_field_map(&parsed.pe, parsed.format);
+        let field_map =
+            rine_runtime_core::pe::field_map::image_field_map(&parsed.pe, parsed.format);
 
         dev_emit!(
             _dev_channel,

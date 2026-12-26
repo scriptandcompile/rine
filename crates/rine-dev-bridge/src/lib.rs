@@ -175,8 +175,7 @@ fn answer_state_query(query: StateQuery) -> Result<StateAnswer, String> {
             Ok(StateAnswer::RegionMap(region_map_answer(session, max_rows)))
         }
         StateQuery::HandleTable { max_rows } => Ok(StateAnswer::HandleTable(handle_table_answer(
-            session,
-            max_rows,
+            session, max_rows,
         ))),
         StateQuery::Threads { max_rows } => {
             Ok(StateAnswer::Threads(threads_answer(session, max_rows)))
@@ -191,9 +190,9 @@ fn answer_state_query(query: StateQuery) -> Result<StateAnswer, String> {
         StateQuery::Windows { max_rows } => {
             Ok(StateAnswer::Windows(windows_answer(session, max_rows)))
         }
-        StateQuery::GdiObjects { max_rows } => {
-            Ok(StateAnswer::GdiObjects(gdi_objects_answer(session, max_rows)))
-        }
+        StateQuery::GdiObjects { max_rows } => Ok(StateAnswer::GdiObjects(gdi_objects_answer(
+            session, max_rows,
+        ))),
     }
 }
 

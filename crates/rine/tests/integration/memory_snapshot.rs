@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use rine_channel::DevEvent;
 
-use super::common::{fixture_arch, run_captured, Capture};
+use super::common::{Capture, fixture_arch, run_captured};
 
 /// Read the exit-time snapshot files the run streamed: the parsed
 /// manifest and the bytes blob its region rows point into, with the

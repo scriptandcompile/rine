@@ -18,8 +18,8 @@ const MAX_PUBLISHED_ARITY: u8 = 15;
 fn main() {
     // The table drives the x86 callee cleanup; the x64 fallback thunk pops no
     // arguments and needs no shape, so an x64 build scans nothing.
-    let needs_shapes = std::env::var("CARGO_CFG_TARGET_POINTER_WIDTH")
-        .is_ok_and(|width| width == "32");
+    let needs_shapes =
+        std::env::var("CARGO_CFG_TARGET_POINTER_WIDTH").is_ok_and(|width| width == "32");
 
     let out_dir = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");
     let table_path = Path::new(&out_dir).join("export_shapes.rs");
@@ -126,11 +126,7 @@ fn scan_source(path: &Path, shapes: &mut BTreeMap<String, u8>) {
             continue;
         };
         let params = text[name_end + 1..params_end].trim();
-        let arity = if params.is_empty() {
-            0
-        } else {
-            commas + 1
-        };
+        let arity = if params.is_empty() { 0 } else { commas + 1 };
         let arity = arity.min(u8::MAX as usize) as u8;
         if arity > MAX_PUBLISHED_ARITY {
             panic!(

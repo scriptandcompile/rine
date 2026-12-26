@@ -1,7 +1,7 @@
 use rine_types::errors::BOOL;
 use rine_types::handles::HINSTANCE;
 use rine_types::strings::{LPCSTR, LPCWSTR};
-use rine_types::windows::{HWND, LPARAM, LRESULT, window_manager, WPARAM, window_message};
+use rine_types::windows::{HWND, LPARAM, LRESULT, WPARAM, window_manager, window_message};
 use text::{write_ansi_truncating_nul, write_wide_truncating_nul};
 
 use tracing::warn;

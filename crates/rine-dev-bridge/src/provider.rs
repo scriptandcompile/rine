@@ -21,8 +21,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rine_channel::{
     ChildRow, ChildrenAnswer, DevEvent, GdiObjectRow, GdiObjectsAnswer, HandleRow,
@@ -175,10 +175,7 @@ impl ProviderStore {
     /// Drop one region from its lane's half of the table as its free
     /// arrives.
     fn free(&self, address: u64, host_local: bool) {
-        self.regions
-            .lock()
-            .unwrap()
-            .remove(&(host_local, address));
+        self.regions.lock().unwrap().remove(&(host_local, address));
     }
 
     /// Answer the region-map query: the live rows the run has, ordered by
@@ -252,14 +249,7 @@ impl ProviderStore {
                 source,
                 region,
                 field_map,
-            } => self.track(
-                *address,
-                *size,
-                source,
-                false,
-                *region,
-                field_map.clone(),
-            ),
+            } => self.track(*address, *size, source, false, *region, field_map.clone()),
             DevEvent::MemoryFreed { address, .. } => self.free(*address, false),
             DevEvent::HandleCreated {
                 handle,
@@ -832,8 +822,7 @@ impl ProviderStore {
         // millisecond can repeat if two writers race, and the writer
         // behind a snapshot test is the same process as every other.
         let seq = SNAPSHOT_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let out_dir =
-            std::env::temp_dir().join(format!("rine-memory-snapshot-{pid}-{ts}-{seq}"));
+        let out_dir = std::env::temp_dir().join(format!("rine-memory-snapshot-{pid}-{ts}-{seq}"));
         std::fs::create_dir_all(&out_dir).ok()?;
 
         let bin_path = out_dir.join("snapshot.bin");
@@ -1407,7 +1396,14 @@ mod tests {
             region_type: 0x1_000000,
             allocation_base: address,
         };
-        store.track(address, 16, "VirtualAlloc", true, Some(host_region), Vec::new());
+        store.track(
+            address,
+            16,
+            "VirtualAlloc",
+            true,
+            Some(host_region),
+            Vec::new(),
+        );
         store.fold_relayed(&DevEvent::MemoryAllocated {
             address,
             size: 16,
@@ -1462,7 +1458,14 @@ mod tests {
             region_type: 0x2_0000,
             allocation_base: with_record,
         };
-        store.track(with_record, 4096, "VirtualAlloc", true, Some(region), Vec::new());
+        store.track(
+            with_record,
+            4096,
+            "VirtualAlloc",
+            true,
+            Some(region),
+            Vec::new(),
+        );
         let without_record = Box::into_raw(Box::new([0u8; 8])) as u64;
         store.track(without_record, 8, "HeapAlloc", true, None, Vec::new());
 
@@ -1729,9 +1732,7 @@ mod tests {
             .expect("the relayed row keeps its region row");
         assert_eq!(relayed.field_map.len(), 1, "the layout rides its own lane");
         assert_eq!(relayed.field_map[0].name, "DOS header");
-        let host = rows
-            .get(&(true, address))
-            .expect("the host row beside it");
+        let host = rows.get(&(true, address)).expect("the host row beside it");
         assert!(
             host.field_map.is_empty(),
             "the host row beside it names no layout"

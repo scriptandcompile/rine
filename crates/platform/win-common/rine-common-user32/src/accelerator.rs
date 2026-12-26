@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use goblin::pe::PE;
 use rine_types::handles::{HACCEL, HANDLE, HINSTANCE, HandleEntry, handle_table};
@@ -159,7 +159,14 @@ pub unsafe fn translate_accelerator(
     msg: *const Msg,
     call_wnd_proc: impl Fn(usize, HWND, u32, usize, isize) -> isize,
 ) -> i32 {
-    translate_accelerator_on(window_manager(), accelerator_state(), hwnd, haccel, msg, call_wnd_proc)
+    translate_accelerator_on(
+        window_manager(),
+        accelerator_state(),
+        hwnd,
+        haccel,
+        msg,
+        call_wnd_proc,
+    )
 }
 
 /// `TranslateAccelerator` against the window manager and the modifier-key
@@ -249,11 +256,7 @@ fn current_modifier_bits(state: &AcceleratorState) -> u8 {
     bits
 }
 
-fn is_window_or_descendant(
-    manager: &WindowManager,
-    mut candidate: HWND,
-    target: HWND,
-) -> bool {
+fn is_window_or_descendant(manager: &WindowManager, mut candidate: HWND, target: HWND) -> bool {
     if candidate.is_null() || target.is_null() {
         return false;
     }
@@ -521,10 +524,17 @@ mod tests {
 
         let seen = Mutex::new(None);
         let translated = unsafe {
-            translate_accelerator_on(&run, &mods, frame, haccel, &msg, |proc_fn, hwnd, m, wp, lp| {
-                *seen.lock().unwrap() = Some((proc_fn, hwnd, m, wp, lp));
-                0
-            })
+            translate_accelerator_on(
+                &run,
+                &mods,
+                frame,
+                haccel,
+                &msg,
+                |proc_fn, hwnd, m, wp, lp| {
+                    *seen.lock().unwrap() = Some((proc_fn, hwnd, m, wp, lp));
+                    0
+                },
+            )
         };
 
         assert_eq!(translated, 1);
@@ -562,8 +572,9 @@ mod tests {
             pt: rine_types::windows::Point::default(),
         };
 
-        let translated =
-            unsafe { translate_accelerator_on(&run, &mods, frame, haccel, &msg, |_p, _h, _m, _w, _l| 0) };
+        let translated = unsafe {
+            translate_accelerator_on(&run, &mods, frame, haccel, &msg, |_p, _h, _m, _w, _l| 0)
+        };
 
         assert_eq!(translated, 0);
     }
@@ -591,8 +602,9 @@ mod tests {
             pt: rine_types::windows::Point::default(),
         };
 
-        let translated =
-            unsafe { translate_accelerator_on(&run, &mods, frame, haccel, &msg, |_p, _h, _m, _w, _l| 0) };
+        let translated = unsafe {
+            translate_accelerator_on(&run, &mods, frame, haccel, &msg, |_p, _h, _m, _w, _l| 0)
+        };
 
         assert_eq!(translated, 1);
     }
@@ -623,12 +635,16 @@ mod tests {
         };
 
         assert_eq!(
-            unsafe { translate_accelerator_on(&second, &mods, frame, haccel, &msg, |_, _, _, _, _| 0) },
+            unsafe {
+                translate_accelerator_on(&second, &mods, frame, haccel, &msg, |_, _, _, _, _| 0)
+            },
             0,
             "the next bundle never saw the first bundle's frame row"
         );
         assert_eq!(
-            unsafe { translate_accelerator_on(&first, &mods, frame, haccel, &msg, |_, _, _, _, _| 0) },
+            unsafe {
+                translate_accelerator_on(&first, &mods, frame, haccel, &msg, |_, _, _, _, _| 0)
+            },
             1,
         );
     }

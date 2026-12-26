@@ -222,11 +222,7 @@ pub(crate) unsafe fn begin_paint_on(
         client_width,
         client_height,
     ));
-    paint_sessions()
-        .sessions
-        .lock()
-        .unwrap()
-        .insert(hdc, hwnd);
+    paint_sessions().sessions.lock().unwrap().insert(hdc, hwnd);
 
     *paint = PaintStruct {
         hdc,
