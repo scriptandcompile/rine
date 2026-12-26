@@ -26,7 +26,7 @@ pub struct SystemInfo {
 ///
 /// The highest address the x64 guest can address, which the block reports as
 /// `lpMaximumApplicationAddress`.
-const MAXIMUM_APPLICATION_ADDRESS: usize = 0x00007FFF_FFFF_FFFF;
+const MAXIMUM_APPLICATION_ADDRESS: usize = 0x0000_7FFF_FFFF_FFFF;
 
 /// `PROCESSOR_ARCHITECTURE_AMD64`, the value an x64 guest's block names.
 const PROCESSOR_ARCHITECTURE: u16 = 9;
