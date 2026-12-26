@@ -4,12 +4,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rine_types::errors::{
-    BOOL, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_INVALID_PRIORITY,
-    ERROR_NOT_SUPPORTED,
+    BOOL, ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+    ERROR_INVALID_PRIORITY, ERROR_NOT_SUPPORTED,
 };
 use rine_types::handles::{HANDLE, HandleEntry, handle_table};
 use rine_types::threading::{
-    INFINITE, STILL_ACTIVE, TLS_OUT_OF_INDEXES, ThreadWaitable, WaitStatus, Waitable,
+    INFINITE, STILL_ACTIVE, TLS_OUT_OF_INDEXES, ThreadSuspension, ThreadWaitable, WaitStatus,
+    Waitable,
 };
 use threading_runtime as threading;
 use tracing::{debug, warn};
@@ -63,6 +64,12 @@ thread_local! {
     // row started — the run's main thread among them — and
     // `current_thread_id` answers that thread's own OS number instead.
     static FAKE_THREAD_ID: Cell<Option<u32>> = const { Cell::new(None) };
+
+    // The thread row naming the guest thread this host thread runs
+    // (issue #107). The `GetCurrentThread` pseudo-handle reads it as
+    // its row; it stays `None` for any host thread no `CreateThread`
+    // row started, the run's main thread among them.
+    static CURRENT_THREAD_ROW: Cell<Option<HANDLE>> = const { Cell::new(None) };
 }
 
 /// The number this host thread runs as on the host OS. The dev socket
@@ -84,8 +91,10 @@ pub(crate) fn os_thread_id() -> u32 {
 /// * `start_address`: Function pointer to the thread entry point.
 ///   calling convention and return a `DWORD` exit code.
 /// * `parameter`: Argument passed to the thread entry point.
-/// * `creation_flags`: Creation flags, currently ignored except for `CREATE_SUSPENDED` which is not supported but
-///   will prevent a warning.
+/// * `creation_flags`: Creation flags. `CREATE_SUSPENDED` holds the
+///   thread body at its start gate until a `ResumeThread` drops the
+///   row's suspend count to zero; the other flags ride the launch as
+///   the run knows them.
 /// * `thread_id_out`: Optional pointer to receive the new thread's ID.
 /// * `run_start`: Closure that runs the thread entry point and returns the exit code.
 ///   This is where we set up the child thread's TEB before calling the entry point.
@@ -102,7 +111,6 @@ pub(crate) fn os_thread_id() -> u32 {
 ///
 /// # Notes
 /// Missing implementation features:
-/// - `CREATE_SUSPENDED` is not supported; the thread starts immediately.
 /// - `_security_attrs` and `_stack_size` semantics are ignored.
 /// - Most creation flags beyond basic launch are not implemented.
 /// - No Win32-accurate `GetLastError` mapping is provided for failure paths.
@@ -121,8 +129,9 @@ where
         return HANDLE::NULL;
     }
 
+    let suspension = Arc::new(ThreadSuspension::new());
     if creation_flags & CREATE_SUSPENDED != 0 {
-        warn!("CreateThread: CREATE_SUSPENDED not yet supported; starting immediately");
+        suspension.start_suspended();
     }
 
     let exit_code = Arc::new(AtomicU32::new(STILL_ACTIVE));
@@ -132,6 +141,7 @@ where
     let waitable = ThreadWaitable {
         exit_code: Arc::clone(&exit_code),
         completed: Arc::clone(&completed),
+        suspension: Arc::clone(&suspension),
     };
     let h = handle_table().insert(HandleEntry::Thread(waitable));
 
@@ -147,6 +157,21 @@ where
     }
 
     let result = std::thread::Builder::new().spawn(move || {
+        // The row names the guest thread this host thread runs, so the
+        // `GetCurrentThread` pseudo-handle finds its row (issue #107).
+        CURRENT_THREAD_ROW.with(|cell| cell.set(Some(h)));
+
+        // The `CREATE_SUSPENDED` gate closed before the handle went on
+        // the table, so a parent's suspensions land the count and the
+        // body parks in the wait at [`ThreadSuspension::wait_to_start`]
+        // until the row's last resume opens the gate (issue #107).
+        if !suspension.wait_to_start() {
+            // A `TerminateThread` landed before the thread started: the
+            // row already names its exit code and signals its wait rows.
+            debug!(?h, "terminated before it started");
+            return;
+        }
+
         // A guest thread installed under this host thread answers its
         // `GetCurrentThreadId` with the row's fake thread id: the id
         // `CreateThread` writes into `thread_id_out` and the id the start
@@ -164,6 +189,15 @@ where
         ));
 
         let code = run_start(start_address, parameter);
+
+        // The natural exit lands only while the row still stands for it:
+        // a `TerminateThread` that landed first owns the exit code and
+        // the wait rows (issue #107).
+        if !suspension.terminate() {
+            debug!(?h, "terminated by TerminateThread");
+            return;
+        }
+
         exit_code.store(code, Ordering::Release);
 
         // Notify before waking waiters so the event is not lost on process exit.
@@ -563,7 +597,7 @@ fn wait_for_any(waitables: &[Waitable], duration: Duration) -> u32 {
 
 // ── Thread suspension, termination, and exit ─────────────────────
 
-/// Suspend the execution of a thread, answering with its new suspend count.
+/// Suspend the execution of a thread, answering with its previous suspend count.
 ///
 /// # Arguments
 /// * `thread`: Handle of the thread to suspend.
@@ -573,23 +607,35 @@ fn wait_for_any(waitables: &[Waitable], duration: Duration) -> u32 {
 /// the `GetCurrentThread` pseudo-handle.
 ///
 /// # Returns
-/// `(DWORD)-1`: every call fails, because rine cannot stop a host thread
-/// part way through its instructions.
+/// The previous suspend count; `(DWORD)-1` with `ERROR_INVALID_HANDLE`
+/// for a handle naming no thread row, and `(DWORD)-1` with
+/// `ERROR_ACCESS_DENIED` for a thread that terminated.
 ///
 /// # Notes
-/// Missing implementation features:
-/// - Suspending a host thread at a safe point is not implemented, so the
-///   call answers `ERROR_NOT_SUPPORTED` instead of pausing the thread.
-/// - `CreateThread` starts a `CREATE_SUSPENDED` thread immediately, so the
-///   suspend count the call would return never exists.
+/// The row's count answers the suspension, and a host thread parked at
+/// a seam — the start gate a `CreateThread` built with `CREATE_SUSPENDED`
+/// holds, or a `SuspendThread` of the current thread — waits there until
+/// a resume answers zero. A host thread running guest code past a seam
+/// finds no stop at the call.
 pub fn suspend_thread(thread: HANDLE) -> u32 {
-    if !thread_row(thread) {
+    let Some(suspension) = thread_suspension(thread) else {
         crate::process::set_last_error(ERROR_INVALID_HANDLE);
         return INVALID_THREAD_ANSWER;
+    };
+
+    let Some(previous) = suspension.suspend() else {
+        crate::process::set_last_error(ERROR_ACCESS_DENIED);
+        return INVALID_THREAD_ANSWER;
+    };
+
+    // Windows parks a thread that suspends its current thread in the
+    // call, and keeps it parked until a resume answers zero for the
+    // row's suspend count.
+    if names_current_thread(thread) {
+        suspension.wait_until_running();
     }
 
-    crate::process::set_last_error(ERROR_NOT_SUPPORTED);
-    INVALID_THREAD_ANSWER
+    previous
 }
 
 /// Resume a suspended thread, answering with its previous suspend count.
@@ -598,23 +644,31 @@ pub fn suspend_thread(thread: HANDLE) -> u32 {
 /// * `thread`: Handle of the thread to resume.
 ///
 /// # Safety
-/// `thread` must name a `CreateThread` row of the kernel handle space.
+/// `thread` must name a `CreateThread` row of the kernel handle space, or
+/// the `GetCurrentThread` pseudo-handle.
 ///
 /// # Returns
-/// `0` for a thread row — no thread of the run ever waits suspended.
-/// `(DWORD)-1` with `ERROR_INVALID_HANDLE` for a handle naming no thread.
+/// The previous suspend count; `(DWORD)-1` with `ERROR_INVALID_HANDLE`
+/// for a handle naming no thread row, and `(DWORD)-1` with
+/// `ERROR_ACCESS_DENIED` for a thread that terminated.
 ///
 /// # Notes
-/// Missing implementation features:
-/// - No host thread is ever held suspended, so the resume has nothing to
-///   release and the suspend count it reports stays zero.
+/// Reaching zero opens the start gate a `CreateThread` built with
+/// `CREATE_SUSPENDED` holds, and releases every thread parked at a
+/// suspend seam.
 pub fn resume_thread(thread: HANDLE) -> u32 {
-    if !thread_row(thread) {
+    let Some(suspension) = thread_suspension(thread) else {
         crate::process::set_last_error(ERROR_INVALID_HANDLE);
         return INVALID_THREAD_ANSWER;
-    }
+    };
 
-    0
+    match suspension.resume() {
+        Some(previous) => previous,
+        None => {
+            crate::process::set_last_error(ERROR_ACCESS_DENIED);
+            INVALID_THREAD_ANSWER
+        }
+    }
 }
 
 /// End a thread, storing its exit code.
@@ -628,22 +682,33 @@ pub fn resume_thread(thread: HANDLE) -> u32 {
 /// `exit_code` needs no contract beyond its value.
 ///
 /// # Returns
-/// `BOOL::TRUE` for a thread row, whose stored exit code becomes
-/// `exit_code`; `BOOL::FALSE` with `ERROR_INVALID_HANDLE` otherwise.
+/// `BOOL::TRUE` for a thread row: the stored exit code becomes
+/// `exit_code` while the row still stands terminated, and stands as it
+/// was once the row terminated first; `BOOL::FALSE` with
+/// `ERROR_INVALID_HANDLE` otherwise.
 ///
 /// # Notes
-/// Missing implementation features:
-/// - The host thread keeps running: rine has no way to stop a guest thread
-///   part way through its instructions, so only the exit code lands.
-/// - A terminated thread keeps signalling its wait rows on its own
-///   schedule, not at the call.
+/// A terminated row stops counting suspensions — later `SuspendThread`
+/// and `ResumeThread` calls answer `(DWORD)-1` — and its wait rows
+/// signal at the call, with the exit code the read answers. The row's
+/// host thread runs to the end of its own start routine, and its later
+/// natural exit finds the row already terminated, so it lands no second
+/// exit code and signals no second wait (issue #107).
 pub fn terminate_thread(thread: HANDLE, exit_code: u32) -> BOOL {
-    if handle_table().set_thread_exit_code(thread, exit_code) {
-        BOOL::TRUE
-    } else {
+    let Some(suspension) = thread_suspension(thread) else {
         crate::process::set_last_error(ERROR_INVALID_HANDLE);
-        BOOL::FALSE
+        return BOOL::FALSE;
+    };
+
+    // The first to land between this call and the host thread's natural
+    // exit owns the exit-code store and the wait rows: onto an already
+    // terminated row this call leaves no second exit code and no second
+    // signal (issue #107).
+    if suspension.terminate() {
+        handle_table().set_thread_exit_code(thread, exit_code);
+        handle_table().force_thread_completed(thread);
     }
+    BOOL::TRUE
 }
 
 /// End the calling thread, storing its exit code.
@@ -958,6 +1023,30 @@ fn thread_row(thread: HANDLE) -> bool {
     thread == current_thread() || handle_table().is_thread_handle(thread)
 }
 
+/// Clone the suspension state of the thread the handle names, resolving
+/// the `GetCurrentThread` pseudo-handle to the row of the host thread
+/// that runs it (issue #107); None for a handle naming no thread row.
+fn thread_suspension(thread: HANDLE) -> Option<Arc<ThreadSuspension>> {
+    let thread = if thread == current_thread() {
+        CURRENT_THREAD_ROW.get()?
+    } else {
+        thread
+    };
+    handle_table().get_thread_suspension(thread)
+}
+
+/// True when the handle names the thread this host thread runs, by its
+/// row handle or its `GetCurrentThread` pseudo-handle — the shape
+/// `SuspendThread(GetCurrentThread())` lands, where the call parks the
+/// caller until a resume answers zero (issue #107).
+fn names_current_thread(thread: HANDLE) -> bool {
+    if thread == current_thread() {
+        CURRENT_THREAD_ROW.get().is_some()
+    } else {
+        CURRENT_THREAD_ROW.get() == Some(thread)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1246,17 +1335,30 @@ mod tests {
     /// A `CreateThread` row the caller owns, for the shape the thread
     /// family answers without suspending a host thread.
     fn thread_row_handle() -> HANDLE {
-        let completed = Arc::new((Mutex::new(false), Condvar::new()));
         handle_table().insert(HandleEntry::Thread(ThreadWaitable {
             exit_code: Arc::new(AtomicU32::new(STILL_ACTIVE)),
-            completed: Arc::clone(&completed),
+            completed: Arc::new((Mutex::new(false), Condvar::new())),
+            suspension: Arc::new(ThreadSuspension::new()),
         }))
     }
 
     #[test]
-    fn suspend_thread_answers_failure_without_pausing_the_host_thread() {
+    fn suspend_and_resume_answer_the_previous_count_of_the_thread_row() {
+        // The port's thread.c:527 and :528 shape (issue #107): the pair
+        // counts the row and answers the count it found before it moved.
         let thread = thread_row_handle();
-        assert_eq!(suspend_thread(thread), INVALID_THREAD_ANSWER);
+        assert_eq!(suspend_thread(thread), 0, "the row starts unstopped",);
+        assert_eq!(
+            suspend_thread(thread),
+            1,
+            "a second suspend raises the count",
+        );
+        assert_eq!(
+            resume_thread(thread),
+            2,
+            "a resume answers the raised count",
+        );
+        assert_eq!(resume_thread(thread), 1, "the second resume answers one",);
         assert_eq!(
             suspend_thread(HANDLE::from_raw(0xDEAD)),
             INVALID_THREAD_ANSWER,
@@ -1266,24 +1368,162 @@ mod tests {
     }
 
     #[test]
-    fn resume_thread_reports_no_suspend_count_for_a_thread_row() {
-        let thread = thread_row_handle();
-        assert_eq!(resume_thread(thread), 0);
-        assert_eq!(
-            resume_thread(HANDLE::from_raw(0xDEAD)),
-            INVALID_THREAD_ANSWER
-        );
-        handle_table().remove(thread);
-    }
-
-    #[test]
     fn terminate_thread_lands_the_exit_code_the_thread_row_reads_back() {
+        // The port's thread.c:636 shape (issue #107): the wait rows
+        // signal at the call, the exit code reads back, and a
+        // terminated row counts no suspensions.
         let thread = thread_row_handle();
         assert!(terminate_thread(thread, 99).is_true());
         let mut exit_code = 0;
         assert!(get_exit_code_thread(thread, Some(&mut exit_code)).is_true());
         assert_eq!(exit_code, 99);
+        assert_eq!(
+            wait_for_single_object(thread, Duration::from_millis(0)),
+            WaitStatus::WAIT_OBJECT_0.0,
+            "the terminate signals the row's wait rows at the call",
+        );
+        assert_eq!(
+            suspend_thread(thread),
+            INVALID_THREAD_ANSWER,
+            "a terminated thread stops counting suspensions",
+        );
+        assert_eq!(
+            resume_thread(thread),
+            INVALID_THREAD_ANSWER,
+            "a terminated thread stops counting suspensions",
+        );
         assert!(terminate_thread(HANDLE::from_raw(0xDEAD), 1).is_false());
+        handle_table().remove(thread);
+    }
+
+    #[test]
+    fn a_thread_created_suspended_answers_only_the_resume_landing_its_count_to_zero() {
+        // The port's thread.c:527 and :533 shape (issue #107): the
+        // suspended row answers one for the count a suspend raises, and
+        // the wait rows keep timing out until the last resume opens the
+        // start gate.
+        let thread = create_thread(0x1000, 7, CREATE_SUSPENDED, None, |_, _| 99);
+        assert_ne!(thread, HANDLE::NULL, "the run starts the thread");
+        assert_eq!(
+            suspend_thread(thread),
+            1,
+            "the row starts suspended at count one",
+        );
+        assert_eq!(
+            resume_thread(thread),
+            2,
+            "the resume answers the count the suspend raised",
+        );
+        assert_eq!(
+            wait_for_single_object(thread, Duration::from_millis(300)),
+            WaitStatus::WAIT_TIMEOUT.0,
+            "one resume short of zero keeps the row from its start routine",
+        );
+        assert_eq!(
+            resume_thread(thread),
+            1,
+            "the last resume opens the start gate",
+        );
+        assert_eq!(
+            wait_for_single_object(thread, Duration::from_secs(5)),
+            WaitStatus::WAIT_OBJECT_0.0,
+            "the start routine ran to completion",
+        );
+        let mut exit_code = 0;
+        assert!(get_exit_code_thread(thread, Some(&mut exit_code)).is_true());
+        assert_eq!(exit_code, 99);
+        handle_table().remove(thread);
+    }
+
+    #[test]
+    fn a_thread_that_suspends_itself_waits_for_the_resume_that_answers_zero() {
+        // The port's thread.c:577 and :591 shape (issue #107): the
+        // child's `SuspendThread(GetCurrentThread())` parks its host
+        // thread in the call, the parent's polling suspensions find the
+        // count one, and the row stays STILL_ACTIVE until a resume
+        // answers zero.
+        let thread = create_thread(0x1000, 7, 0, None, |_, _| {
+            suspend_thread(current_thread());
+            99
+        });
+        assert_ne!(thread, HANDLE::NULL, "the run starts the thread");
+        let mut found = 0;
+        for _ in 0..100 {
+            found = suspend_thread(thread);
+            resume_thread(thread);
+            if found != 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(found, 1, "SuspendThread did not work");
+        let mut exit_code = 0;
+        assert!(get_exit_code_thread(thread, Some(&mut exit_code)).is_true());
+        assert_eq!(exit_code, STILL_ACTIVE, "the thread did not really suspend",);
+        assert_eq!(
+            resume_thread(thread),
+            1,
+            "the resume releases the self-suspended thread",
+        );
+        assert_eq!(
+            wait_for_single_object(thread, Duration::from_secs(5)),
+            WaitStatus::WAIT_OBJECT_0.0,
+            "the thread never resumed",
+        );
+        let mut exit_code = 0;
+        assert!(get_exit_code_thread(thread, Some(&mut exit_code)).is_true());
+        assert_eq!(exit_code, 99);
+        assert_eq!(
+            suspend_thread(thread),
+            INVALID_THREAD_ANSWER,
+            "suspending a terminated thread fails",
+        );
+        handle_table().remove(thread);
+    }
+
+    #[test]
+    fn terminate_thread_ends_the_running_thread_before_its_natural_exit_lands() {
+        // The port's thread.c:636 and :640 shape (issue #107): the wait
+        // rows signal at the call, the exit code reads back, and the
+        // host thread's later natural exit lands nothing over them.
+        let thread = create_thread(0x1000, 7, 0, None, |_, _| {
+            std::thread::sleep(Duration::from_millis(300));
+            7
+        });
+        assert_ne!(thread, HANDLE::NULL, "the run starts the thread");
+        assert!(terminate_thread(thread, 99).is_true());
+        assert_eq!(
+            wait_for_single_object(thread, Duration::from_secs(5)),
+            WaitStatus::WAIT_OBJECT_0.0,
+            "the wait rows did not signal at the terminate",
+        );
+        // Let the host thread's natural exit run out behind the terminate.
+        std::thread::sleep(Duration::from_millis(500));
+        let mut exit_code = 0;
+        assert!(get_exit_code_thread(thread, Some(&mut exit_code)).is_true());
+        assert_eq!(
+            exit_code, 99,
+            "the natural exit overwrote the terminated row",
+        );
+        handle_table().remove(thread);
+    }
+
+    #[test]
+    fn terminate_thread_after_a_natural_exit_leaves_the_exit_code_it_landed() {
+        // The first-to-land promise behind the port's thread.c:636 (issue
+        // #107): the exit that runs out first owns the exit code, and a
+        // later terminate answers TRUE but lands nothing over it.
+        let thread = create_thread(0x1000, 7, 0, None, |_, _| 7);
+        assert_ne!(thread, HANDLE::NULL, "the run starts the thread");
+        assert_eq!(
+            wait_for_single_object(thread, Duration::from_secs(5)),
+            WaitStatus::WAIT_OBJECT_0.0,
+            "the start routine ran to completion",
+        );
+        assert!(terminate_thread(thread, 99).is_true());
+        let mut exit_code = 0;
+        assert!(get_exit_code_thread(thread, Some(&mut exit_code)).is_true());
+        assert_eq!(exit_code, 7, "a late terminate overwrote the natural exit",);
         handle_table().remove(thread);
     }
 
@@ -1305,6 +1545,7 @@ mod tests {
         handle_table().remove(handle_table().insert(HandleEntry::Thread(ThreadWaitable {
             exit_code: Arc::new(AtomicU32::new(STILL_ACTIVE)),
             completed: Arc::new((Mutex::new(false), Condvar::new())),
+            suspension: Arc::new(ThreadSuspension::new()),
         })));
     }
 

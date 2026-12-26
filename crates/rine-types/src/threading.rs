@@ -49,6 +49,9 @@ pub struct ThreadWaitable {
     pub exit_code: Arc<AtomicU32>,
     /// (`done` flag, condvar) — signalled when the thread exits.
     pub completed: Arc<(Mutex<bool>, Condvar)>,
+    /// The row's suspend-count state, counted by the
+    /// `SuspendThread`/`ResumeThread` pair (issue #107).
+    pub suspension: Arc<ThreadSuspension>,
 }
 
 impl fmt::Debug for ThreadWaitable {
@@ -56,6 +59,131 @@ impl fmt::Debug for ThreadWaitable {
         f.debug_struct("ThreadWaitable")
             .field("exit_code", &self.exit_code.load(Ordering::Relaxed))
             .finish()
+    }
+}
+
+/// The suspend-count state one thread row keeps for its thread.
+///
+/// Windows parks every suspended thread, stopped where it was, until a
+/// `ResumeThread` drops its suspend count to zero. rine parks a guest
+/// thread in the thread seams — the body gate `CreateThread(CREATE_
+/// SUSPENDED)` holds, and `SuspendThread` for the caller's own thread —
+/// and answers the pair from the row's count without stopping the rest
+/// of the guest code a host thread is running (issue #107). A terminated
+/// thread stops being counted, which is where `SuspendThread` answers
+/// `(DWORD)-1`.
+#[derive(Debug)]
+pub struct ThreadSuspension {
+    state: Mutex<SuspensionState>,
+    wake: Condvar,
+}
+
+/// The row's mutable suspension bookkeeping.
+#[derive(Debug)]
+struct SuspensionState {
+    /// The body gate: false while the thread body still waits before its
+    /// start routine, as `CreateThread(CREATE_SUSPENDED)` leaves it.
+    gate_open: bool,
+    /// The suspend count the pair answers: the previous count, as
+    /// `SuspendThread` raises it and `ResumeThread` lowers it.
+    count: u32,
+    /// Set once the thread terminated: ended by `TerminateThread` or by
+    /// running its start routine out.
+    terminated: bool,
+}
+
+impl Default for ThreadSuspension {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThreadSuspension {
+    /// A fresh state, with the gate open for a thread that starts now.
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(SuspensionState {
+                gate_open: true,
+                count: 0,
+                terminated: false,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// Close the gate for a thread `CreateThread` built with
+    /// `CREATE_SUSPENDED`; the body waits in [`Self::wait_to_start`]
+    /// until a resume drops the count to zero.
+    pub fn start_suspended(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.gate_open = false;
+        state.count = state.count.saturating_add(1);
+    }
+
+    /// Raise the suspend count, answering the previous count as
+    /// `SuspendThread` does; `None` names a terminated thread.
+    pub fn suspend(&self) -> Option<u32> {
+        let mut state = self.state.lock().unwrap();
+        if state.terminated {
+            return None;
+        }
+        let previous = state.count;
+        state.count = state.count.saturating_add(1);
+        Some(previous)
+    }
+
+    /// Lower the suspend count, answering the previous count as
+    /// `ResumeThread` does; `None` names a terminated thread. Reaching
+    /// zero opens the body gate and releases every parked thread.
+    pub fn resume(&self) -> Option<u32> {
+        let mut state = self.state.lock().unwrap();
+        if state.terminated {
+            return None;
+        }
+        let previous = state.count;
+        state.count = state.count.saturating_sub(1);
+        if state.count == 0 {
+            state.gate_open = true;
+        }
+        self.wake.notify_all();
+        Some(previous)
+    }
+
+    /// The thread body waits out the body gate, answering false when the
+    /// row terminated before the start routine ever ran. The park holds
+    /// no lock over the state: `Condvar::wait` releases it, so a
+    /// parent's `SuspendThread`/`ResumeThread` on the row reaches the
+    /// gate and releases the park.
+    pub fn wait_to_start(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        while !state.gate_open && !state.terminated {
+            state = self.wake.wait(state).unwrap();
+        }
+        !state.terminated
+    }
+
+    /// Wait until the row's suspend count answers zero — the shape
+    /// `ResumeThread` lands, or the row terminates. The park releases
+    /// the state lock to [`Self::suspend`] and [`Self::resume`], as for
+    /// [`Self::wait_to_start`].
+    pub fn wait_until_running(&self) {
+        let mut state = self.state.lock().unwrap();
+        while !state.terminated && state.count > 0 {
+            state = self.wake.wait(state).unwrap();
+        }
+    }
+
+    /// Land the row's termination, answering false when someone landed
+    /// it first; the second answer names the thread whose exit code and
+    /// wait rows already stand.
+    pub fn terminate(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.terminated {
+            return false;
+        }
+        state.terminated = true;
+        self.wake.notify_all();
+        true
     }
 }
 

@@ -166,6 +166,27 @@ name the stubbed exports the same runs cross, and the entries retire in
 the order the captures' lines agree again, the exit entry last, after the
 ntdll rows land.
 
+Landed as #107 (R9h.3): the `SuspendThread`, `ResumeThread`, and
+`TerminateThread` exports act on the guest thread they aim at. A
+`CREATE_SUSPENDED` thread waits its start gate until a `ResumeThread`
+lands the row's suspend count to zero; the pair counts the row and
+answers the count it found before moving it; a thread suspending its
+current thread parks in the call until that resume; and
+`TerminateThread` lands the exit code, marks the row terminated, and
+signals its wait rows at the call. The row's suspension state rides
+`ThreadWaitable` as a `ThreadSuspension`, the handle table lends it to
+those exports without a held table lock, and a thread-local row names
+the host thread's own row so the `GetCurrentThread` pseudo-handle
+resolves.
+`SuspendThread`, `ResumeThread` and `TerminateThread` move to
+`implemented` on both bitnesses; `CreateThread` stays `partial` while it
+ignores the security-attributes and stack-size rows. Neither arch's
+capture names a failure at the port's suspension sites (`thread.c:527`,
+`:528`, `:533`, `:536`, `:578`, `:591`, `:594`, `:603`, `:636`, `:812`)
+anymore, and the run still dies at `thread.c:902`: no baseline entry
+retired, because the captures part lines further up and every numbered
+site through the run's length still diverges.
+
 ## Endgame — definition of done for the oracle objective
 
 The objective is met when calxgloss points `CALXGLOSS_WINE` at a rine

@@ -13,9 +13,11 @@ use std::sync::Mutex;
 
 use crate::registry::RegistryKeyState;
 use crate::threading::{
-    EventWaitable, MutexWaitable, ProcessWaitable, SemaphoreWaitable, ThreadWaitable, Waitable,
+    EventWaitable, MutexWaitable, ProcessWaitable, SemaphoreWaitable, ThreadSuspension,
+    ThreadWaitable, Waitable,
 };
 use crate::windows::{Accel, HWND};
+use std::sync::Arc;
 
 use super::core::HANDLE;
 
@@ -228,6 +230,36 @@ impl HandleTable {
             _ => false,
         }
     }
+
+    /// Clone a thread row's suspension state, which the
+    /// `SuspendThread`, `ResumeThread`, and `TerminateThread` exports
+    /// count without holding the table lock.
+    ///
+    /// None for a handle naming no thread row of this table.
+    pub fn get_thread_suspension(&self, h: HANDLE) -> Option<Arc<ThreadSuspension>> {
+        let inner = self.inner.lock().unwrap();
+        match inner.map.get(&h.as_raw()) {
+            Some(HandleEntry::Thread(t)) => Some(t.suspension.clone()),
+            _ => None,
+        }
+    }
+
+    /// Signal a thread row's wait rows, as `TerminateThread` does when
+    /// the row terminates before its host thread ever exits.
+    ///
+    /// False when the handle names no thread row of this table.
+    pub fn force_thread_completed(&self, h: HANDLE) -> bool {
+        let inner = self.inner.lock().unwrap();
+        match inner.map.get(&h.as_raw()) {
+            Some(HandleEntry::Thread(t)) => {
+                let (lock, cvar) = &*t.completed;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Access the active session's kernel handle space (issue #87, roadmap R10b).
@@ -291,7 +323,9 @@ pub fn handle_to_fd(h: HANDLE) -> Option<i32> {
 mod tests {
     use crate::handles::FILE_ATTRIBUTE_ARCHIVE;
     use crate::threading::Waitable;
-    use crate::threading::{EventInner, EventWaitable, STILL_ACTIVE, ThreadWaitable};
+    use crate::threading::{
+        EventInner, EventWaitable, STILL_ACTIVE, ThreadSuspension, ThreadWaitable,
+    };
 
     use super::*;
 
@@ -353,12 +387,14 @@ mod tests {
         let tw = ThreadWaitable {
             exit_code: Arc::new(AtomicU32::new(STILL_ACTIVE)),
             completed: Arc::new((Mutex::new(false), Condvar::new())),
+            suspension: Arc::new(ThreadSuspension::new()),
         };
         let h = table.insert(HandleEntry::Thread(tw));
 
         assert!(table.get_fd(h).is_none());
         assert_eq!(table.get_thread_exit_code(h), Some(STILL_ACTIVE));
         assert!(matches!(table.get_waitable(h), Some(Waitable::Thread(_))));
+        assert!(table.get_thread_suspension(h).is_some());
     }
 
     #[test]
@@ -396,6 +432,7 @@ mod tests {
         let tw = ThreadWaitable {
             exit_code: Arc::new(AtomicU32::new(STILL_ACTIVE)),
             completed: Arc::new((Mutex::new(false), Condvar::new())),
+            suspension: Arc::new(ThreadSuspension::new()),
         };
         let h = table.insert(HandleEntry::Thread(tw));
         assert!(matches!(table.remove(h), Some(HandleEntry::Thread(_))));

@@ -11,9 +11,9 @@ RINE_CONFORMANCE_REPORT=$PWD/target/conformance/report.json \
     cargo test -p rine --test conformance -- --nocapture
 ```
 
-Snapshot taken at `6fad575` plus issue #106's fix, wine-11.0, both arches
-built (the x64 guests ride the CLI process seam, the x86 guests the
-helper runtime). Report format `conformance-report-v4`.
+Snapshot taken at issue #107's fix (`6fad575` plus #106 and #107),
+wine-11.0, both arches built (the x64 guests ride the CLI process seam,
+the x86 guests the helper runtime). Report format `conformance-report-v4`.
 
 The lane's own verdict was **green**: every divergence the run caught is
 baselined in `baseline/divergences.txt`, so no case failed the lane
@@ -53,19 +53,29 @@ upstream `#ifdef __i386__` tests (issue #95).
   exports the run crossed: `GDI32.dll!GetStockObject` and
   `kernel32.dll!GetDateFormatA` carry `stubbed` tags — those two are the
   coverage picks this case puts on the table.
-- `wine_thread` — on both arches rine's run survives its first ~31 lines
+- `wine_thread` — on both arches rine's run survives its first 21 lines
   and then dies: at `thread.c:902` it calls a `pNtSetInformationThread`
   the port pulls by `GetProcAddress`, ntdll answers 0, and the guest
   takes an `unhandled exception c0000005` at address 0 (x64 fault
   address `0000000000000000`, x86 `00000000`), exiting 139. Before that,
   both arches' captures name thread-test failures wine doesn't show —
-  starting at `thread.c:494` (the TLS test's `GetLastError` answer): the
-  `thread.c:480` failures are gone, because the created guest threads now
-  answer the id their creation handed out (issue #105) —
-  and the x86 leg crosses `stubbed`-tagged `GetThreadContext`,
-  `GetThreadSelectorEntry`, `SetThreadContext`, `_isnan`, `_clearfp`
-  rows, while the `setvbuf`/`fflush` rows it crosses now carry `partial`
-  tags (issue #106). Issue #104 (R9h) carries the ordering of the
+  starting at `thread.c:494` (the TLS test's `GetLastError` answer),
+  then the priority rows from `thread.c:690` through `thread.c:748` and
+  the `SetThreadAffinityMask` bad-argument pass-through at
+  `thread.c:891`. The captures no longer name the failures of the
+  suspension family: no `thread.c:527`, `:528`, `:533`, `:536`, `:578`,
+  `:591`, `:594`, `:603`, `:636` or `:812` rows reach either capture,
+  because a `CREATE_SUSPENDED` thread now waits out its start gate until
+  the resume landing its suspend count to zero releases it, the pair
+  counts the row and answers the count it found before it moved, a
+  thread that suspends its current thread parks in the call until that
+  resume, and `TerminateThread` lands the exit code and signals the
+  row's wait rows at the call (issue #107). The earlier snapshots'
+  `thread.c:480` id failures are gone (issue #105), and the x86 leg
+  crosses `stubbed`-tagged `GetThreadContext`, `GetThreadSelectorEntry`,
+  `SetThreadContext`, `_isnan`, `_clearfp` rows, while the
+  `setvbuf`/`fflush` rows it crosses now carry `partial` tags
+  (issue #106). Issue #104 (R9h) carries the ordering of the
   coverage picks these sites name, and the ntdll thread family the exit
   entry waits on.
 - The interleaved line fragments earlier snapshots showed on the rine
@@ -73,8 +83,9 @@ upstream `#ifdef __i386__` tests (issue #95).
   into one another on x86) are gone: the msvcrt shim no longer hands
   `_IONBF` to the host libc's `FILE` (issue #106), so every guest
   `printf` reaches the capture as one write and no line is split across
-  writes. Every remaining `wine_thread` divergence is now a content
-  divergence, not an interleaving one.
+  writes, and issue #107 removed the suspension failure lines those
+  fragments stood on. Every remaining `wine_thread` divergence is now a
+  content divergence, not an interleaving one.
 
 ## Baseline entries ready to retire
 

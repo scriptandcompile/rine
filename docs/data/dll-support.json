@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-26T08:56:37.029159+00:00",
+  "generatedAt": "2026-12-26T21:11:39.171742+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -1905,12 +1905,12 @@
         {
           "name": "ResumeThread",
           "x64": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "thread::ResumeThread",
             "source": "kernel32 - thread.rs"
           },
           "x86": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "thread::ResumeThread",
             "source": "kernel32 - thread.rs"
           }
@@ -2087,12 +2087,12 @@
         {
           "name": "SuspendThread",
           "x64": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "thread::SuspendThread",
             "source": "kernel32 - thread.rs"
           },
           "x86": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "thread::SuspendThread",
             "source": "kernel32 - thread.rs"
           }
@@ -2113,12 +2113,12 @@
         {
           "name": "TerminateThread",
           "x64": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "thread::TerminateThread",
             "source": "kernel32 - thread.rs"
           },
           "x86": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "thread::TerminateThread",
             "source": "kernel32 - thread.rs"
           }
@@ -4792,14 +4792,14 @@
   "totals": {
     "functions": 364,
     "x64": {
-      "implemented": 124,
-      "partial": 203,
+      "implemented": 127,
+      "partial": 200,
       "stubbed": 31,
       "unimplemented": 6
     },
     "x86": {
-      "implemented": 124,
-      "partial": 205,
+      "implemented": 127,
+      "partial": 202,
       "stubbed": 34,
       "unimplemented": 1
     }

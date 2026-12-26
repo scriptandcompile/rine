@@ -78,8 +78,10 @@ type ThreadStartRoutine = unsafe extern "win64" fn(usize) -> u32;
 /// * `start_address`: Function pointer to the thread entry point, which must follow the Windows x64
 ///   calling convention and return a `DWORD` exit code.
 /// * `parameter`: Argument passed to the thread entry point.
-/// * `creation_flags`: Creation flags, currently ignored except for `CREATE_SUSPENDED` which is not supported but
-///   will prevent a warning.
+/// * `creation_flags`: Creation flags. `CREATE_SUSPENDED` holds the new
+///   thread at its start gate until a `ResumeThread` drops the row's
+///   suspend count to zero; the other flags ride the launch as the run
+///   knows them.
 /// * `thread_id_out`: Optional pointer to receive the new thread's ID.
 ///
 /// # Safety
@@ -94,7 +96,6 @@ type ThreadStartRoutine = unsafe extern "win64" fn(usize) -> u32;
 ///
 /// # Notes
 /// Missing implementation features:
-/// - `CREATE_SUSPENDED` is not supported; the thread starts immediately.
 /// - `_security_attrs` and `_stack_size` semantics are ignored.
 /// - Most creation flags beyond basic launch are not implemented.
 /// - No Win32-accurate `GetLastError` mapping is provided for failure paths.
@@ -425,8 +426,8 @@ pub unsafe extern "win64" fn CreateRemoteThread(
 /// `thread` must name a `CreateThread` row of the kernel handle space.
 ///
 /// # Returns
-/// `(DWORD)-1` — see [`common_thread::suspend_thread`].
-#[rine_dlls::partial]
+/// The previous suspend count — see [`common_thread::suspend_thread`].
+#[rine_dlls::implemented]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn SuspendThread(thread: HANDLE) -> u32 {
@@ -442,8 +443,8 @@ pub unsafe extern "win64" fn SuspendThread(thread: HANDLE) -> u32 {
 /// `thread` must name a `CreateThread` row of the kernel handle space.
 ///
 /// # Returns
-/// The suspend count — see [`common_thread::resume_thread`].
-#[rine_dlls::partial]
+/// The previous suspend count — see [`common_thread::resume_thread`].
+#[rine_dlls::implemented]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn ResumeThread(thread: HANDLE) -> u32 {
@@ -461,7 +462,7 @@ pub unsafe extern "win64" fn ResumeThread(thread: HANDLE) -> u32 {
 ///
 /// # Returns
 /// `BOOL::TRUE` on success — see [`common_thread::terminate_thread`].
-#[rine_dlls::partial]
+#[rine_dlls::implemented]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn TerminateThread(thread: HANDLE, exit_code: u32) -> BOOL {
