@@ -1743,6 +1743,87 @@ mod tests {
     }
 
     #[test]
+    fn relayed_fake_block_rows_answer_the_live_region_map_beside_the_launchers_own() {
+        // Issue #103 (roadmap R11d): the x86 helper's install site streams
+        // its fake-block rows with their x86-spelled maps, and the relay
+        // keeps each layout on the lane the relayed bytes belong to: the
+        // launcher's live region-map answer shows both arches' fake blocks,
+        // and each row's store copy carries its own arch's map.
+        let store = ProviderStore::default();
+        let launcher_teb = 0x7_0000_0000;
+        store.track(
+            launcher_teb,
+            0x1000,
+            "Fake TEB",
+            true,
+            None,
+            vec![rine_types::dev_hooks::FieldMapDescriptor {
+                name: "StackBase".to_owned(),
+                offset: 0x08,
+                size: 8,
+            }],
+        );
+        let helper_teb = 0x5000_0000;
+        store.fold_relayed(&DevEvent::MemoryAllocated {
+            address: helper_teb,
+            size: 0x1000,
+            source: "Fake TEB".to_owned(),
+            region: None,
+            field_map: vec![rine_types::dev_hooks::FieldMapDescriptor {
+                name: "StackBase".to_owned(),
+                offset: 0x04,
+                size: 4,
+            }],
+        });
+        store.fold_relayed(&DevEvent::MemoryAllocated {
+            address: 0x5000_1000,
+            size: 0x1000,
+            source: "Fake PEB".to_owned(),
+            region: None,
+            field_map: Vec::new(),
+        });
+
+        let live = store.region_map_answer(usize::MAX);
+        let tebs = live
+            .rows
+            .iter()
+            .filter(|row| row.source == "Fake TEB")
+            .collect::<Vec<_>>();
+        let pebs = live
+            .rows
+            .iter()
+            .filter(|row| row.source == "Fake PEB")
+            .count();
+        assert_eq!(
+            tebs.len(),
+            2,
+            "the helper's row answers beside the launcher's own"
+        );
+        assert_eq!(
+            pebs, 1,
+            "the helper's zeroed process block rides the traffic too"
+        );
+
+        let rows = store.regions.lock().unwrap();
+        let relayed = rows
+            .get(&(false, helper_teb))
+            .expect("the relayed fake-thread row keeps its own lane");
+        assert_eq!(
+            (relayed.field_map[0].offset, relayed.field_map[0].size),
+            (0x04, 4),
+            "the relayed row keeps the x86 layout it carried",
+        );
+        let host = rows
+            .get(&(true, launcher_teb))
+            .expect("the launcher keeps its x64 row on the host lane");
+        assert_eq!(
+            (host.field_map[0].offset, host.field_map[0].size),
+            (0x08, 8),
+            "the host row keeps the x64 layout beside the relayed one",
+        );
+    }
+
+    #[test]
     fn the_window_fold_keeps_a_created_window_and_drops_a_destroyed_one() {
         // Issue #79 (roadmap R8h): user32's window traffic already carries
         // the class, title and parent link, so the fold parses that

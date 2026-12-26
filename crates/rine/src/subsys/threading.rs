@@ -30,7 +30,10 @@ const TEB_LAYOUT_X64: TebLayout = TebLayout {
     teb_peb: 0x60,
 };
 
-#[cfg(target_pointer_width = "32")]
+// The x86 layout constants compile under the test that pins them on a
+// host build, and for the 32-bit install site below that writes their
+// fields (issue #103, roadmap R11d).
+#[cfg(any(all(test, feature = "dev"), target_pointer_width = "32"))]
 const TEB_LAYOUT_X86: TebLayout = TebLayout {
     stack_base: 0x04,
     stack_limit: 0x08,
@@ -41,15 +44,17 @@ const TEB_LAYOUT_X86: TebLayout = TebLayout {
 /// Size of the fake PEB allocation.
 const PEB_SIZE: usize = 0x1000;
 
-/// The fake TEB's *field map* (issue #102, roadmap R11c): the four fields
-/// the install site wrote, each sized to the x64 pointer width that wrote
-/// them, their offsets carried by the layout constants above. The zeroed
-/// PEB block the TEB pointer lands on carries no map — the threading layer
-/// writes no field there — but keeps its region row, so those bytes stay
-/// viewable.
+/// The fake TEB's *field map* (issue #102, roadmap R11c; the x86 branch
+/// from issue #103, roadmap R11d): the four fields the install site wrote,
+/// each sized to the pointer width that wrote them, their offsets carried
+/// by the layout constants above. The zeroed PEB block the TEB pointer
+/// lands on carries no map — the threading layer writes no field there —
+/// but keeps its region row, so those bytes stay viewable.
 #[cfg(feature = "dev")]
-fn fake_teb_field_map(layout: TebLayout) -> Vec<rine_types::dev_hooks::FieldMapDescriptor> {
-    let pointer_width = core::mem::size_of::<u64>() as u64;
+fn fake_teb_field_map(
+    layout: TebLayout,
+    pointer_width: u64,
+) -> Vec<rine_types::dev_hooks::FieldMapDescriptor> {
     [
         ("StackBase", layout.stack_base),
         ("StackLimit", layout.stack_limit),
@@ -187,7 +192,7 @@ unsafe fn init_teb_x64() -> Result<(), ThreadingError> {
             TEB_SIZE as u64,
             "Fake TEB",
             None,
-            fake_teb_field_map(TEB_LAYOUT_X64),
+            fake_teb_field_map(TEB_LAYOUT_X64, core::mem::size_of::<u64>() as u64),
         );
         crate::state::track_alloc(peb as u64, PEB_SIZE as u64, "Fake PEB", None, Vec::new());
     }
@@ -264,8 +269,23 @@ unsafe fn init_teb_x86() -> Result<(), ThreadingError> {
 
         // Issue #77 (roadmap R8f): the fake TEB/PEB query answers the scalars
         // of the blocks this install site just installed.
+        //
+        // Issue #103 (roadmap R11d): the x86 branch keeps the x64 site's
+        // shape: `Fake TEB` and `Fake PEB` region rows beside the record,
+        // the four fields written here riding the TEB row at the x86
+        // pointer width the site wrote them with.
         #[cfg(feature = "dev")]
-        crate::state::track_fake_blocks(teb as u64, peb as u64);
+        {
+            crate::state::track_fake_blocks(teb as u64, peb as u64);
+            crate::state::track_alloc(
+                teb as u64,
+                TEB_SIZE as u64,
+                "Fake TEB",
+                None,
+                fake_teb_field_map(TEB_LAYOUT_X86, core::mem::size_of::<u32>() as u64),
+            );
+            crate::state::track_alloc(peb as u64, PEB_SIZE as u64, "Fake PEB", None, Vec::new());
+        }
 
         debug!(
             teb = format_args!("{teb:#p}"),
@@ -295,7 +315,7 @@ mod tests {
         // layout constants — the x64 spelling of StackBase 0x08,
         // StackLimit 0x10, the self-pointer at 0x30, and the PEB pointer
         // at 0x60.
-        let map = fake_teb_field_map(TEB_LAYOUT_X64);
+        let map = fake_teb_field_map(TEB_LAYOUT_X64, core::mem::size_of::<u64>() as u64);
         assert_eq!(
             map.iter()
                 .map(|field| (field.name.as_str(), field.offset, field.size))
@@ -305,6 +325,29 @@ mod tests {
                 ("StackLimit", 0x10u64, 8u64),
                 ("SelfPointer", 0x30u64, 8u64),
                 ("PebPointer", 0x60u64, 8u64),
+            ],
+            "the four written fields, each one pointer wide, in layout order"
+        );
+    }
+
+    #[test]
+    fn the_fake_teb_field_map_pins_the_written_fields_to_the_x86_layout() {
+        // Issue #103 (roadmap R11d): the x86 branch keeps the same shape.
+        // The descriptors name the four fields the site writes, each sized
+        // to the x86 pointer width (a `u32`) that writes them, and the
+        // test pins the offsets against the x86 layout constants — the
+        // x86 spelling of StackBase 0x04, StackLimit 0x08, the self-pointer
+        // at 0x18, and the PEB pointer at 0x30.
+        let map = fake_teb_field_map(TEB_LAYOUT_X86, core::mem::size_of::<u32>() as u64);
+        assert_eq!(
+            map.iter()
+                .map(|field| (field.name.as_str(), field.offset, field.size))
+                .collect::<Vec<_>>(),
+            vec![
+                ("StackBase", 0x04u64, 4u64),
+                ("StackLimit", 0x08u64, 4u64),
+                ("SelfPointer", 0x18u64, 4u64),
+                ("PebPointer", 0x30u64, 4u64),
             ],
             "the four written fields, each one pointer wide, in layout order"
         );

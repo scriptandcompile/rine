@@ -599,6 +599,32 @@ fn run(
     unsafe { std::env::set_var("RINE_MAIN_IMAGE_PATH", resolved.to_string_lossy().as_ref()) };
     dev_emit!(dev_bridge, pe_loaded_event(&resolved, &parsed, &image));
 
+    // Issue #103 (roadmap R11d): the helper read the guest's headers at map
+    // time, so it computes the mapped image's *field map* beside the parse
+    // it already performed — the `{name, offset, size}` descriptors, the
+    // x86 layout's own offsets and widths, since the loader parsed a PE32.
+    // The `PE Image` region row joins the helper's provider store, where
+    // the exit-time snapshot reads its bytes, and rides the alloc traffic
+    // to the launcher, whose live region table folds it beside its own.
+    let field_map = rine_runtime_core::pe::field_map::image_field_map(&parsed.pe, parsed.format);
+    dev_emit!(
+        dev_bridge,
+        rine_channel::DevEvent::MemoryAllocated {
+            address: image.base().as_usize() as u64,
+            size: image.size() as u64,
+            source: "PE Image".to_owned(),
+            region: None,
+            field_map: field_map.clone(),
+        }
+    );
+    rine_dev_bridge::track_alloc(
+        image.base().as_usize() as u64,
+        image.size() as u64,
+        "PE Image",
+        None,
+        field_map,
+    );
+
     let report = match resolver::resolve_imports(&image, &parsed.pe, parsed.format, &registry) {
         Ok(report) => report,
         Err(ResolverError::UnimplementedImports { imports, report }) => {
@@ -633,7 +659,7 @@ fn run(
 
     image.protect(&parsed.pe)?;
 
-    unsafe { init_teb_for_pe32().map_err(|_| Run32Error::TebInit)? };
+    unsafe { init_teb_for_pe32(dev_bridge.as_ref()).map_err(|_| Run32Error::TebInit)? };
 
     // Emit synthetic primary-thread lifecycle telemetry for apps that never
     // call CreateThread but still run on an implicit main thread.
@@ -732,15 +758,39 @@ fn init_version_from_config(ver: WindowsVersion) {
     });
 }
 
-unsafe fn init_teb_for_pe32() -> Result<(), ()> {
-    // Allocate a fake TEB and PEB for CRT reads during startup.
-    const TEB_SIZE: usize = 0x1000;
-    const PEB_SIZE: usize = 0x1000;
-    const TEB_STACK_BASE: usize = 0x04;
-    const TEB_STACK_LIMIT: usize = 0x08;
-    const TEB_SELF: usize = 0x18;
-    const TEB_PEB: usize = 0x30;
+// The fake TEB/PEB install site's block sizes and the x86 layout's own
+// offset constants (issue #103, roadmap R11d): the same constants that
+// spell the install site's writes also spell the fake TEB's field map,
+// each field sized to the x86 pointer width (`u32`) the site writes.
+const TEB_SIZE: usize = 0x1000;
+const PEB_SIZE: usize = 0x1000;
+const TEB_STACK_BASE: usize = 0x04;
+const TEB_STACK_LIMIT: usize = 0x08;
+const TEB_SELF: usize = 0x18;
+const TEB_PEB: usize = 0x30;
 
+/// The fake TEB's *field map* (issue #103, roadmap R11d): the four fields
+/// the install site writes, each one x86 pointer wide, offsets region-
+/// relative beside the TEB base. The zeroed PEB block keeps a region row
+/// beside them but no map — the site writes no field there.
+fn fake_teb_field_map() -> Vec<rine_types::dev_hooks::FieldMapDescriptor> {
+    let pointer_width = core::mem::size_of::<u32>() as u64;
+    [
+        ("StackBase", TEB_STACK_BASE),
+        ("StackLimit", TEB_STACK_LIMIT),
+        ("SelfPointer", TEB_SELF),
+        ("PebPointer", TEB_PEB),
+    ]
+    .map(|(name, offset)| rine_types::dev_hooks::FieldMapDescriptor {
+        name: name.to_owned(),
+        offset: offset as u64,
+        size: pointer_width,
+    })
+    .to_vec()
+}
+
+unsafe fn init_teb_for_pe32(dev_bridge: Option<&DevBridge>) -> Result<(), ()> {
+    // Allocate a fake TEB and PEB for CRT reads during startup.
     let teb_layout = std::alloc::Layout::from_size_align(TEB_SIZE, 16).map_err(|_| ())?;
     let peb_layout = std::alloc::Layout::from_size_align(PEB_SIZE, 16).map_err(|_| ())?;
 
@@ -797,6 +847,39 @@ unsafe fn init_teb_for_pe32() -> Result<(), ()> {
         // guest's segment-based reads land on. The helper process records
         // them beside its own provider store, where its bridge answers.
         rine_dev_bridge::track_fake_blocks(teb as u64, peb as u64);
+
+        // Issue #103 (roadmap R11d): the site grows `Fake TEB` and `Fake PEB`
+        // region rows beside the record — the four fields written here ride
+        // the TEB row at the x86 pointer width that wrote them — so the
+        // blocks' bytes join the exit-time snapshot the helper's store
+        // writes. The rows ride the alloc traffic to the launcher as well:
+        // the relay keeps their layout on its own lane, so the launcher's
+        // live region-map answer shows the helper's blocks beside its own.
+        let field_map = fake_teb_field_map();
+        rine_dev_bridge::track_alloc(
+            teb as u64,
+            TEB_SIZE as u64,
+            "Fake TEB",
+            None,
+            field_map.clone(),
+        );
+        rine_dev_bridge::track_alloc(peb as u64, PEB_SIZE as u64, "Fake PEB", None, Vec::new());
+        if let Some(bridge) = dev_bridge {
+            bridge.send(&DevEvent::MemoryAllocated {
+                address: teb as u64,
+                size: TEB_SIZE as u64,
+                source: "Fake TEB".to_owned(),
+                region: None,
+                field_map,
+            });
+            bridge.send(&DevEvent::MemoryAllocated {
+                address: peb as u64,
+                size: PEB_SIZE as u64,
+                source: "Fake PEB".to_owned(),
+                region: None,
+                field_map: Vec::new(),
+            });
+        }
 
         return Ok(());
     }
@@ -985,5 +1068,31 @@ fn set_var_if_absent(key: &str, value: &str) {
     if std::env::var_os(key).is_none() {
         // SAFETY: invoked before PE execution while runtime is single-threaded.
         unsafe { std::env::set_var(key, value) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fake_teb_field_map_pins_the_written_fields_to_the_x86_layout() {
+        // Issue #103 (roadmap R11d): the descriptors spell the four fields
+        // the install site writes, each one x86 pointer wide — the x86
+        // spelling of StackBase 0x04, StackLimit 0x08, the self-pointer at
+        // 0x18, and the PEB pointer at 0x30.
+        assert_eq!(
+            fake_teb_field_map()
+                .iter()
+                .map(|field| (field.name.as_str(), field.offset, field.size))
+                .collect::<Vec<_>>(),
+            vec![
+                ("StackBase", 0x04u64, 4u64),
+                ("StackLimit", 0x08u64, 4u64),
+                ("SelfPointer", 0x18u64, 4u64),
+                ("PebPointer", 0x30u64, 4u64),
+            ],
+            "the four written fields, each one pointer wide, in layout order"
+        );
     }
 }
