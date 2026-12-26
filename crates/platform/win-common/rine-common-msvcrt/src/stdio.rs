@@ -293,11 +293,7 @@ pub unsafe fn fputc(char: c_int, stream: *mut c_void) -> c_int {
     };
     let byte = (char as u8).to_ne_bytes();
     let written = unsafe { write_to_stream(fd, byte.as_ptr().cast(), 1) };
-    if written == 1 {
-        char
-    } else {
-        -1
-    }
+    if written == 1 { char } else { -1 }
 }
 
 /// Read the file descriptor a stream names.
@@ -559,7 +555,7 @@ pub unsafe fn puts_to_stdout(s: *const c_char) -> c_int {
     if written < 0 {
         return libc::EOF;
     }
-    let newline = [b'\n'];
+    let newline = *b"\n";
     let written = unsafe { write_to_stream(libc::STDOUT_FILENO, newline.as_ptr().cast(), 1) };
     if written < 0 {
         return libc::EOF;
@@ -701,7 +697,10 @@ mod tests {
         let (Some(x2), Some(a2)) = (child_out.find("X2"), child_out.find("A2")) else {
             panic!("child stdout named no printf markers: {child_out}");
         };
-        assert!(x2 < a2, "the unbuffered request reached the guest's own printf: {child_out}");
+        assert!(
+            x2 < a2,
+            "the unbuffered request reached the guest's own printf: {child_out}"
+        );
     }
 
     #[test]
@@ -756,7 +755,10 @@ mod tests {
         if child_names_stdio(CHILD) {
             let fd = fake_stdout_fd();
             let stream = &fd as *const i32 as *mut c_void;
-            assert_eq!(unsafe { write_format_to_stream(stream, c"A1\n".as_ptr()) }, 3);
+            assert_eq!(
+                unsafe { write_format_to_stream(stream, c"A1\n".as_ptr()) },
+                3
+            );
             unsafe { libc::write(libc::STDOUT_FILENO, c"X1\n".as_ptr().cast(), 3) };
             return;
         }
@@ -776,7 +778,14 @@ mod tests {
     #[test]
     fn setvbuf_null_stream_returns_error() {
         assert_eq!(
-            unsafe { setvbuf(core::ptr::null_mut(), core::ptr::null_mut(), MSVCRT_IONBF, 0) },
+            unsafe {
+                setvbuf(
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    MSVCRT_IONBF,
+                    0,
+                )
+            },
             -1
         );
     }
@@ -785,10 +794,7 @@ mod tests {
     fn setvbuf_mode_outside_msvcrt_set_returns_error() {
         let fd = libc::STDOUT_FILENO;
         let stream = &fd as *const i32 as *mut c_void;
-        assert_eq!(
-            unsafe { setvbuf(stream, core::ptr::null_mut(), 7, 0) },
-            -1
-        );
+        assert_eq!(unsafe { setvbuf(stream, core::ptr::null_mut(), 7, 0) }, -1);
     }
 
     #[test]
