@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::io::{BufRead, Read, Seek};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -13,6 +14,30 @@ use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, DragDropEvent, Emitter, Manager, State, WindowEvent};
 
 struct AppState(Mutex<StateSnapshot>);
+
+/// The process group the dashboard spawned its runtime child into, once a
+/// run lives. The runtime tree — `rine`, and on x86 the `rine32` helper
+/// beside it — shares one group, so closing the dashboard can signal the
+/// whole tree: a run's window outlived the dashboard before, the guest
+/// left sitting in its message loop with its dashboard gone.
+struct RuntimeChildGroup(Mutex<Option<i32>>);
+
+/// Signal the run's whole process group, when one was ever spawned. A run
+/// that already ended answers with nothing: the signal is ignored.
+fn kill_runtime_child(handle: &tauri::AppHandle) {
+    let Some(group) = handle.try_state::<RuntimeChildGroup>() else {
+        return;
+    };
+    let pgid = *group.0.lock().unwrap();
+    if let Some(pgid) = pgid {
+        // SAFETY: the group id names the process group this dashboard
+        // spawned. Its run's own exit reaps it; an already-dead group
+        // answers ESRCH, which this ignores.
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+}
 
 /// How many recorded calls a snapshot keeps. A long run grows the call lane
 /// without bound, so the list is capped to the most recent rows the way the
@@ -105,6 +130,7 @@ fn main() {
             awaiting_executable_drop,
             ..StateSnapshot::default()
         })))
+        .manage(RuntimeChildGroup(Mutex::new(None)))
         .setup(move |app| {
             let socket = PathBuf::from(&socket_path);
             let handle = app.handle().clone();
@@ -151,17 +177,19 @@ fn main() {
             let menu = MenuBuilder::new(app).item(&file_menu).build()?;
             app.set_menu(menu)?;
 
-            let menu_handle = app.handle().clone();
             let recent_handle = app.handle().clone();
             let recent_menu = recent_exes.clone();
-            app.on_menu_event(move |_app, event| match event.id().as_ref() {
+            app.on_menu_event(move |app, event| match event.id().as_ref() {
                 "load-executable" => {
-                    if let Err(err) = load_executable_from_file_menu(&menu_handle) {
+                    if let Err(err) = load_executable_from_file_menu(app) {
                         eprintln!("rine-dev: failed to relaunch from file menu: {err}");
                     }
                 }
                 "exit" => {
-                    std::process::exit(0);
+                    // Tauri's own exit path: every exit through the event
+                    // loop ends the run's process tree on RunEvent::Exit,
+                    // so the guest never outlives its dashboard.
+                    app.exit(0);
                 }
                 // An id naming one of the remembered executables: a Recent
                 // pick. Disabled "No recent executables" never fires.
@@ -252,6 +280,7 @@ fn main() {
                     };
 
                 let mut memory_lane = MemoryQueryLane::default();
+                let mut run_reported_exited = false;
                 loop {
                     match receiver.recv_frame() {
                         Ok(DevFrame::Event(event)) => {
@@ -262,6 +291,9 @@ fn main() {
                             if is_region_traffic(&event) {
                                 memory_lane.note_traffic();
                                 memory_lane.write_next_query(&mut receiver);
+                            }
+                            if matches!(&event, DevEvent::ProcessExited { .. }) {
+                                run_reported_exited = true;
                             }
                             if let Some(state) = handle.try_state::<AppState>() {
                                 let mut snap = state.0.lock().unwrap();
@@ -306,7 +338,16 @@ fn main() {
                             }
                         }
                         Err(e) => {
-                            eprintln!("rine-dev: recv error: {e}");
+                            // A run that streamed its ProcessExited closed
+                            // the connection itself: this EOF is how the
+                            // lane ends cleanly, not a fault. A run that
+                            // died without naming its exit still answers
+                            // with the recv error.
+                            if !(run_reported_exited
+                                && e.kind() == std::io::ErrorKind::UnexpectedEof)
+                            {
+                                eprintln!("rine-dev: recv error: {e}");
+                            }
                             break;
                         }
                     }
@@ -330,8 +371,16 @@ fn main() {
             load_memory_snapshot_meta,
             read_memory_snapshot_chunk
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running rine-dev");
+        .build(tauri::generate_context!())
+        .expect("error while running rine-dev")
+        .run(|app, event| {
+            // Every dashboard exit lands here: the last window closed, an
+            // exit menu pick, a relaunch pick. Take the run's whole process
+            // tree with it, so a guest never outlives its dashboard.
+            if let tauri::RunEvent::Exit = event {
+                kill_runtime_child(app);
+            }
+        });
 }
 
 /// The dashboard's region-map refresh lane (issue #76, roadmap R8e):
@@ -357,13 +406,14 @@ impl MemoryQueryLane {
     }
 
     /// Write the lane's next query frame, when it has one, on the
-    /// connection the events ride. A send failure rides out through the
-    /// next read error.
+    /// connection the events ride. A run that streamed its rows fast
+    /// closes the connection before a query lands — the x86 helper's
+    /// exit shuts the seam beside a short run — and that write failure
+    /// rides out through the same connection's next read error, so the
+    /// send answers for nothing on its own.
     fn write_next_query(&mut self, receiver: &mut DevReceiver) {
-        if let Some((id, query)) = self.next_query()
-            && let Err(e) = receiver.send_query(id, &query)
-        {
-            eprintln!("rine-dev: failed to ask for the region map: {e}");
+        if let Some((id, query)) = self.next_query() {
+            let _ = receiver.send_query(id, &query);
         }
     }
 
@@ -524,7 +574,12 @@ fn spawn_rine_child(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .arg("--dev")
-        .arg(exe_path);
+        .arg(exe_path)
+        // The runtime child leads its own process group, so the whole tree
+        // it spawns — the x86 helper beside a 64-bit launcher — is one
+        // killpg away when the dashboard closes, keeping the guest from
+        // outliving its dashboard.
+        .process_group(0);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -536,6 +591,10 @@ fn spawn_rine_child(
             return;
         }
     };
+
+    if let Some(group) = handle.try_state::<RuntimeChildGroup>() {
+        *group.0.lock().unwrap() = Some(child.id() as i32);
+    }
 
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();

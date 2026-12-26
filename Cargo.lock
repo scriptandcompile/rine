@@ -3882,6 +3882,7 @@ dependencies = [
 name = "rine-dev"
 version = "0.1.4"
 dependencies = [
+ "libc",
  "rfd",
  "rine-channel",
  "rine-frontend-common",

@@ -20,6 +20,7 @@ tauri-build = { workspace = true }
 [dependencies]
 rine-channel = { path = "../rine-channel" }
 rine-types = { workspace = true, features = ["serde"] }
+libc = { workspace = true }
 rfd = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
