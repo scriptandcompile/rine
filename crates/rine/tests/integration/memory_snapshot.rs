@@ -119,3 +119,77 @@ fn the_exit_time_manifest_names_the_mapped_images_field_map() {
     assert_eq!(field_map[0]["offset"], 0, "the image's first field starts at its base");
     assert_eq!(field_map[0]["size"], 0x40, "the DOS header spans the region's first 0x40 bytes");
 }
+
+#[test]
+fn the_exit_time_manifest_names_the_fake_block_regions_and_their_field_maps() {
+    // Issue #102 (roadmap R11c): the threading layer's install site grows
+    // region rows for its fake blocks, so the manifest names both blocks
+    // and the written fields' map. Under the x86 pass the helper records
+    // no rows for its own blocks yet, and the helper's rows ride issue
+    // #103 (roadmap R11d).
+    if fixture_arch() != "x64" {
+        return;
+    }
+    let capture = run_captured("hello_puts");
+    let Some(json_path) = capture
+        .events
+        .iter()
+        .find_map(|event| match event {
+            DevEvent::MemorySnapshotReady { json_path, .. } => Some(json_path.clone()),
+            _ => None,
+        })
+    else {
+        panic!(
+            "the run streamed its exit-time snapshot row, exit {:?}",
+            capture.exit_code
+        );
+    };
+    let manifest: Value = serde_json::from_str(
+        &std::fs::read_to_string(&json_path).expect("the manifest JSON the row names"),
+    )
+    .expect("the manifest parses");
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&json_path).parent().unwrap());
+
+    let rows = manifest["regions"]
+        .as_array()
+        .expect("manifest region rows");
+    let teb = rows
+        .iter()
+        .find(|row| row["source"] == "Fake TEB")
+        .expect("the fake thread block joins the run's region rows");
+    let field_map = teb["field_map"]
+        .as_array()
+        .expect("the TEB region row names its field map");
+    let pins: Vec<(&str, u64, u64)> = field_map
+        .iter()
+        .map(|field| {
+            (
+                field["name"].as_str().expect("a named field"),
+                field["offset"].as_u64().expect("field offset"),
+                field["size"].as_u64().expect("field size"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pins,
+        [
+            ("StackBase", 0x08, 8),
+            ("StackLimit", 0x10, 8),
+            ("SelfPointer", 0x30, 8),
+            ("PebPointer", 0x60, 8),
+        ],
+        "the four written fields, pinned against the x64 spelling of the threading layout constants"
+    );
+
+    let peb = rows
+        .iter()
+        .find(|row| row["source"] == "Fake PEB")
+        .expect("the zeroed process block keeps its region row, so its bytes stay viewable");
+    let peb_map = peb["field_map"]
+        .as_array()
+        .expect("the PEB region row names its field map");
+    assert!(
+        peb_map.is_empty(),
+        "the threading layer writes no field in the process block"
+    );
+}

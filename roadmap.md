@@ -40,7 +40,7 @@ R1 makes this testable; the cutover definition-of-done (§Endgame) replays it.
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
 | R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | next vendored ports stay picked by the lane's own reports (#97 landed the power port) |
-| R11 | **Dashboard field maps** — PE headers and the fake TEB/PEB blocks name their bytes in the snapshot hex view | `rine-dev`, `rine`, `rine32` | R8 | #100 landed the image's field map at map time and in the manifest; #101 lit the field's bytes on hover and selection, off-window fields re-fetching their chunk; next the TEB/PEB maps (#102) |
+| R11 | **Dashboard field maps** — PE headers and the fake TEB/PEB blocks name their bytes in the snapshot hex view | `rine-dev`, `rine`, `rine32` | R8 | #100 landed the image's field map at map time and in the manifest; #101 lit the field's bytes on hover and selection, off-window fields re-fetching their chunk; #102 grew the fake TEB/PEB blocks into region rows carrying the written fields' map; the x86 helper's own image and fake-block rows ride next (#103) |
 
 ## Ordering rationale
 

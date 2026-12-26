@@ -41,6 +41,29 @@ const TEB_LAYOUT_X86: TebLayout = TebLayout {
 /// Size of the fake PEB allocation.
 const PEB_SIZE: usize = 0x1000;
 
+/// The fake TEB's *field map* (issue #102, roadmap R11c): the four fields
+/// the install site wrote, each sized to the x64 pointer width that wrote
+/// them, their offsets carried by the layout constants above. The zeroed
+/// PEB block the TEB pointer lands on carries no map — the threading layer
+/// writes no field there — but keeps its region row, so those bytes stay
+/// viewable.
+#[cfg(feature = "dev")]
+fn fake_teb_field_map(layout: TebLayout) -> Vec<rine_types::dev_hooks::FieldMapDescriptor> {
+    let pointer_width = core::mem::size_of::<u64>() as u64;
+    [
+        ("StackBase", layout.stack_base),
+        ("StackLimit", layout.stack_limit),
+        ("SelfPointer", layout.teb_self),
+        ("PebPointer", layout.teb_peb),
+    ]
+    .map(|(name, offset)| rine_types::dev_hooks::FieldMapDescriptor {
+        name: name.to_owned(),
+        offset: offset as u64,
+        size: pointer_width,
+    })
+    .to_vec()
+}
+
 #[cfg(target_arch = "x86")]
 #[repr(C)]
 struct UserDesc {
@@ -149,8 +172,25 @@ unsafe fn init_teb_x64() -> Result<(), ThreadingError> {
     // Issue #77 (roadmap R8f): the fake TEB/PEB query answers the scalars of
     // the blocks this install site just installed — the bases the guest's
     // segment-based reads land on.
+    //
+    // Issue #102 (roadmap R11c): the site also grows `Fake TEB` and
+    // `Fake PEB` region rows beside the record, so the blocks' bytes join
+    // the exit-time snapshot and the snapshot hex view's region dropdown
+    // can name them; the four fields written here ride the TEB row as its
+    // field map, and the PEB row keeps an empty map because this site
+    // writes no field there.
     #[cfg(feature = "dev")]
-    crate::state::track_fake_blocks(teb as u64, peb as u64);
+    {
+        crate::state::track_fake_blocks(teb as u64, peb as u64);
+        crate::state::track_alloc(
+            teb as u64,
+            TEB_SIZE as u64,
+            "Fake TEB",
+            None,
+            fake_teb_field_map(TEB_LAYOUT_X64),
+        );
+        crate::state::track_alloc(peb as u64, PEB_SIZE as u64, "Fake PEB", None, Vec::new());
+    }
 
     debug!(
         teb = format_args!("{teb:#p}"),
@@ -241,4 +281,32 @@ unsafe fn init_teb_x86() -> Result<(), ThreadingError> {
     Err(ThreadingError::HostArchMismatch {
         host_arch: std::env::consts::ARCH,
     })
+}
+
+#[cfg(all(test, feature = "dev"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fake_teb_field_map_pins_the_written_fields_to_the_x64_layout() {
+        // Issue #102 (roadmap R11c): the descriptors name the four fields
+        // the install site wrote, each sized to the x64 pointer width that
+        // wrote them, and the unit test pins the offsets against the
+        // layout constants — the x64 spelling of StackBase 0x08,
+        // StackLimit 0x10, the self-pointer at 0x30, and the PEB pointer
+        // at 0x60.
+        let map = fake_teb_field_map(TEB_LAYOUT_X64);
+        assert_eq!(
+            map.iter()
+                .map(|field| (field.name.as_str(), field.offset, field.size))
+                .collect::<Vec<_>>(),
+            vec![
+                ("StackBase", 0x08u64, 8u64),
+                ("StackLimit", 0x10u64, 8u64),
+                ("SelfPointer", 0x30u64, 8u64),
+                ("PebPointer", 0x60u64, 8u64),
+            ],
+            "the four written fields, each one pointer wide, in layout order"
+        );
+    }
 }

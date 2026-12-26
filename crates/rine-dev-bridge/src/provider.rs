@@ -1570,6 +1570,138 @@ mod tests {
     }
 
     #[test]
+    fn the_fake_block_region_rows_answer_the_live_region_map_beside_the_record() {
+        // Issue #102 (roadmap R11c): the threading layer's install site
+        // grows `Fake TEB` and `Fake PEB` region rows beside its
+        // fake-block record, so the run's live region-map answer names
+        // both blocks.
+        let store = ProviderStore::default();
+        store.record_fake_blocks(0x5000_0000, 0x5000_1000);
+        store.track(
+            0x5000_0000,
+            0x1000,
+            "Fake TEB",
+            true,
+            None,
+            vec![rine_types::dev_hooks::FieldMapDescriptor {
+                name: "StackBase".to_owned(),
+                offset: 0x08,
+                size: 8,
+            }],
+        );
+        store.track(0x5000_1000, 0x1000, "Fake PEB", true, None, Vec::new());
+
+        let live = store.region_map_answer(usize::MAX);
+        let teb = live
+            .rows
+            .iter()
+            .find(|row| row.source == "Fake TEB")
+            .expect("the fake thread block answers as a live region row");
+        assert_eq!((teb.address, teb.size), (0x5000_0000, 0x1000));
+        let peb = live
+            .rows
+            .iter()
+            .find(|row| row.source == "Fake PEB")
+            .expect("the fake process block answers as a live region row");
+        assert_eq!((peb.address, peb.size), (0x5000_1000, 0x1000));
+    }
+
+    #[test]
+    fn the_exit_time_manifest_rows_name_the_fake_block_regions_and_their_field_maps() {
+        // Issue #102 (roadmap R11c): the exit-time manifest writer names
+        // the fake-block regions and their `field_map` rows — the written
+        // fields ride the `Fake TEB` row, and the `Fake PEB` row keeps an
+        // empty map, the threading layer writing no field there.
+        let store = ProviderStore::default();
+        // Real zeroed pages, so the snapshot reads the block bytes too.
+        let fake_teb = Box::into_raw(Box::new([0u8; 0x1000])) as u64;
+        let fake_peb = Box::into_raw(Box::new([0u8; 0x1000])) as u64;
+        store.record_fake_blocks(fake_teb, fake_peb);
+        store.track(
+            fake_teb,
+            0x1000,
+            "Fake TEB",
+            true,
+            None,
+            vec![
+                rine_types::dev_hooks::FieldMapDescriptor {
+                    name: "StackBase".to_owned(),
+                    offset: 0x08,
+                    size: 8,
+                },
+                rine_types::dev_hooks::FieldMapDescriptor {
+                    name: "StackLimit".to_owned(),
+                    offset: 0x10,
+                    size: 8,
+                },
+                rine_types::dev_hooks::FieldMapDescriptor {
+                    name: "SelfPointer".to_owned(),
+                    offset: 0x30,
+                    size: 8,
+                },
+                rine_types::dev_hooks::FieldMapDescriptor {
+                    name: "PebPointer".to_owned(),
+                    offset: 0x60,
+                    size: 8,
+                },
+            ],
+        );
+        store.track(fake_peb, 0x1000, "Fake PEB", true, None, Vec::new());
+
+        let (json_path, _bin_path, _region_count, _total) = store
+            .write_snapshot_files()
+            .expect("the snapshot files were written");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).expect("the manifest JSON"))
+                .expect("the manifest parses");
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&json_path).parent().unwrap());
+
+        let rows = manifest["regions"]
+            .as_array()
+            .expect("manifest region rows");
+        let teb = rows
+            .iter()
+            .find(|row| row["source"] == "Fake TEB")
+            .expect("the fake thread block's manifest row");
+        let field_map = teb["field_map"]
+            .as_array()
+            .expect("the TEB row names its field map");
+        assert_eq!(
+            field_map
+                .iter()
+                .map(|field| (
+                    field["name"].as_str().expect("a named field"),
+                    field["offset"].as_u64().expect("field offset"),
+                    field["size"].as_u64().expect("field size"),
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("StackBase", 0x08u64, 8u64),
+                ("StackLimit", 0x10u64, 8u64),
+                ("SelfPointer", 0x30u64, 8u64),
+                ("PebPointer", 0x60u64, 8u64),
+            ],
+            "the four written fields ride the TEB row in layout order"
+        );
+        let peb = rows
+            .iter()
+            .find(|row| row["source"] == "Fake PEB")
+            .expect("the zeroed process block keeps its manifest row");
+        let peb_map = peb["field_map"]
+            .as_array()
+            .expect("the PEB row names its field map");
+        assert!(
+            peb_map.is_empty(),
+            "the threading layer writes no field in the process block"
+        );
+
+        store.free(fake_teb, true);
+        store.free(fake_peb, true);
+        let _ = unsafe { Box::from_raw(fake_teb as *mut u8) };
+        let _ = unsafe { Box::from_raw(fake_peb as *mut u8) };
+    }
+
+    #[test]
     fn a_relayed_alloc_row_keeps_its_layout_on_its_own_lane() {
         // Issue #100 (roadmap R11a): a relayed `MemoryAllocated` folds the
         // row onto the lane its bytes belong to: the relayed row carries
