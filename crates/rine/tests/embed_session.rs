@@ -2113,7 +2113,7 @@ fn embedded_tls_query_child_run() {
                     max_rows: usize::MAX,
                 });
                 let has = |index: u32| live.rows.iter().any(|row| row.index == index);
-                if has(1) && has(2) {
+                if has(2) && has(3) {
                     break live;
                 }
                 assert!(
@@ -2257,7 +2257,7 @@ fn tls_slots_and_fake_blocks_answer_the_run_state_mid_run() {
     let index_of = |row: &serde_json::Value| row["index"].as_u64().expect("the row has no index");
     let indices: Vec<u64> = rows.iter().map(index_of).collect();
     assert!(
-        indices.contains(&1) && indices.contains(&2),
+        indices.contains(&2) && indices.contains(&3),
         "the answer lists the slots the run allocated: {indices:?}"
     );
     let mut row_keys: Vec<&str> = rows[0]
@@ -2294,8 +2294,9 @@ fn tls_slots_and_fake_blocks_answer_the_run_state_mid_run() {
     }
 
     // The first free lands on the answer the moment its traffic does:
-    // the fixture's second free dropped the slot at index 1, and only
-    // index 2 still answers.
+    // the fixture's second free dropped the slot at index 2, and only
+    // index 3 still answers (issue #112: the index space skips the
+    // reserved slot 0, so the fixture's three allocations land 1, 2, 3).
     let after = &answers["after"];
     let after_rows = after["rows"]
         .as_array()
@@ -2307,7 +2308,7 @@ fn tls_slots_and_fake_blocks_answer_the_run_state_mid_run() {
     );
     assert_eq!(
         after_rows[0]["index"].as_u64(),
-        Some(2),
+        Some(3),
         "the freed slot is gone and the kept slot remains"
     );
 
@@ -3514,8 +3515,9 @@ fn a_second_attempt_in_one_process_answers_fresh_kernel_tls_windows_gdi_and_sess
     );
     assert_eq!(
         answers["fresh_index"].as_u64(),
-        Some(0),
-        "the installed bundle's TLS index space starts fresh, stderr:\n{stderr}"
+        Some(1),
+        "the installed bundle's TLS index space starts fresh, skipping the \
+         reserved slot 0, stderr:\n{stderr}"
     );
     assert_eq!(
         answers["fresh_value"].as_u64(),

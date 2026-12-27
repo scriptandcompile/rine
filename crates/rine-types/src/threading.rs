@@ -39,6 +39,178 @@ impl WaitStatus {
 
 pub const STILL_ACTIVE: u32 = 259;
 pub const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
+/// The answer `FlsAlloc` and `FlsFree` hand out when the FLS index space
+/// is spent — the same value as `TLS_OUT_OF_INDEXES`, spelled for the
+/// fiber half of the port (issue #112).
+pub const FLS_OUT_OF_INDEXES: u32 = TLS_OUT_OF_INDEXES;
+
+/// The highest processor number `SetThreadIdealProcessor` names, the
+/// processor count a group holds in its affinity mask (`winnt.h`).
+pub const MAXIMUM_PROCESSORS: u32 = 32;
+
+// ── Thread access rights the rows gate (`winnt.h`) ──────────────
+
+/// The right that lets a handle end the thread.
+pub const THREAD_TERMINATE: u32 = 0x0001;
+/// The right that lets a handle suspend and resume the thread.
+pub const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+/// The right that lets a handle read the thread's information — its
+/// exit code, times, priority, and priority-boost state.
+pub const THREAD_QUERY_INFORMATION: u32 = 0x0040;
+/// The right that lets a handle change the thread's information — its
+/// priority and priority-boost state. The pair shares the same bit as
+/// the read right, which is why the restricted probes reject both.
+pub const THREAD_SET_INFORMATION: u32 = 0x0020;
+/// The mask every `CreateThread` row grants: rine names no thread the
+/// port could open with a partial mask, and an `OpenThread` row lands
+/// its requested mask instead (issue #112).
+pub const THREAD_FULL_ACCESS: u32 = 0xFFFF_FFFF;
+
+// ── Thread error mode bits (`winnt.h`) ───────────────────────────
+
+/// The `SetThreadErrorMode`/`GetThreadErrorMode` bit that names the
+/// fail-critical-errors mode.
+pub const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+/// The bit that names the no-gp-fault-error-box mode.
+pub const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
+/// The bit that names the no-open-file-error-box mode.
+pub const SEM_NOOPENFILEERRORBOX: u32 = 0x8000;
+/// Every bit `SetThreadErrorMode` accepts.
+pub const SEM_VALID_BITS: u32 =
+    SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX;
+
+// ── `RegisterWaitForSingleObject` flags (`winbase.h`) ───────────
+
+/// The flag that asks for the callback to run once, the shape every
+/// vendored port registration lands (issue #112).
+pub const WT_EXECUTEONLYONCE: u32 = 0x0000_0001;
+/// The flag that asks for the callback to run on a wait thread. rine
+/// runs every callback on a registration's own worker, and the flag
+/// only rides the port's expectations (issue #112).
+pub const WT_EXECUTEINWAITTHREAD: u32 = 0x0000_0008;
+
+// ── Thread state the pair answers per thread ────────────────────
+
+thread_local! {
+    // The error mode the `SetThreadErrorMode`/`GetThreadErrorMode` pair
+    // lands per thread, and `RtlGetThreadErrorMode` reads back as the
+    // RTL spelling (issue #112).
+    static THREAD_ERROR_MODE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Read the calling thread's error mode, as `GetThreadErrorMode` does.
+pub fn get_thread_error_mode() -> u32 {
+    THREAD_ERROR_MODE.with(|cell| cell.get())
+}
+
+/// Land the calling thread's error mode, as `SetThreadErrorMode` does;
+/// the caller has already gated the bits.
+pub fn set_thread_error_mode(mode: u32) {
+    THREAD_ERROR_MODE.with(|cell| cell.set(mode));
+}
+
+/// The host-environment key naming the calling thread's error mode,
+/// keyed by the host thread id. Each provider links its own copy of the
+/// engine's thread state, so the kernel32 `SetThreadErrorMode` and the
+/// ntdll `RtlGetThreadErrorMode` meet through the host environment
+/// beside the host thread id (issue #112).
+fn thread_error_mode_env_key(host_tid: u32) -> String {
+    format!("RINE_THREAD_ERROR_MODE_{host_tid}")
+}
+
+/// Land the thread's error mode on the host environment beside the key.
+///
+/// # Safety
+/// The libc call writes only host environment memory; the key and value
+/// name live bytes.
+pub fn set_error_mode_env(host_tid: u32, mode: u32) {
+    let Ok(key) = std::ffi::CString::new(thread_error_mode_env_key(host_tid)) else {
+        return;
+    };
+    let Ok(value) = std::ffi::CString::new(mode.to_string()) else {
+        return;
+    };
+    unsafe {
+        libc::setenv(key.as_ptr(), value.as_ptr(), 1);
+    }
+}
+
+/// Read the thread's error mode from the host environment beside the
+/// key; `None` when no provider landed a mode for this thread.
+///
+/// # Safety
+/// The libc call reads only host environment memory behind a live key;
+/// the returned pointer is read before any other thread can touch the
+/// environment.
+pub fn error_mode_env(host_tid: u32) -> Option<u32> {
+    let key = std::ffi::CString::new(thread_error_mode_env_key(host_tid)).ok()?;
+    let raw = unsafe { libc::getenv(key.as_ptr()) };
+    if raw.is_null() {
+        return None;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(raw) }.to_str().ok()?;
+    text.parse().ok()
+}
+
+/// The processor-group affinity record `GetThreadGroupAffinity` and
+/// `SetThreadGroupAffinity` read and write: the mask inside the group,
+/// the group number, and the reserved tail (`winbase.h`).
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct GroupAffinity {
+    /// The mask of processors inside the group, the `DWORD_PTR` width
+    /// the Win32 contract answers with.
+    pub mask: usize,
+    /// The processor group the mask names.
+    pub group: u16,
+    /// The three reserved words after the group.
+    pub reserved: [u16; 3],
+}
+
+/// The wait registration `RegisterWaitForSingleObject` names its answer
+/// handle, and `UnregisterWait` cancels: the callback and context the
+/// registration worker calls, and the flags `UnregisterWait` reads to
+/// answer `ERROR_IO_PENDING` while the callback runs (issue #112).
+#[derive(Debug)]
+pub struct WaitRow {
+    /// The callback entry the registration worker calls with the
+    /// context and the timer-or-fired answer.
+    pub callback: usize,
+    /// The context handed to that entry.
+    pub context: usize,
+    /// The event handle the registration waits on, so the row answers
+    /// the port's own waits nothing else reads.
+    pub event: crate::handles::HANDLE,
+    /// Whether the callback is running right now — the state
+    /// `UnregisterWait` answers `ERROR_IO_PENDING` from.
+    pub running: std::sync::atomic::AtomicBool,
+    /// Set by `UnregisterWait`, read by the registration worker between
+    /// its wait slices.
+    pub cancel: std::sync::atomic::AtomicBool,
+    /// The registration's worker, handed to `UnregisterWait` to join
+    /// once the callback stands done.
+    pub worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The registration's place in the run's registration order: the
+    /// wait-thread pair the port registers lands its callbacks newest
+    /// first, the shape wine answers (issue #112).
+    pub epoch: usize,
+    /// Set once the worker's callback stands done, which older waiting
+    /// registrations read before their own callbacks run.
+    pub done: std::sync::atomic::AtomicBool,
+}
+
+/// The work item `CreateThreadpoolWork` names its handle, and
+/// `SubmitThreadpoolWork` runs (issue #112).
+#[derive(Debug)]
+pub struct ThreadpoolWorkRow {
+    /// The callback entry every `SubmitThreadpoolWork` call runs.
+    pub callback: usize,
+    /// The context handed to that entry.
+    pub context: usize,
+    /// The workers the submits spawned and
+    /// `WaitForThreadpoolWorkCallbacks` joins.
+    pub workers: std::sync::Mutex<Vec<std::thread::JoinHandle<u32>>>,
+}
 
 // ── Waitable object types ───────────────────────────────────────
 
@@ -67,6 +239,47 @@ pub struct ThreadWaitable {
     /// The row's suspend-count state, counted by the
     /// `SuspendThread`/`ResumeThread` pair (issue #107).
     pub suspension: Arc<ThreadSuspension>,
+    /// The fake thread id `CreateThread` handed out for the row, which
+    /// `OpenThread` matches its `threadId` argument against (issue #112).
+    /// Stays 0 for a row `OpenThread` cloned, and for the row rine
+    /// stands in for the run's main thread.
+    pub fake_thread_id: Arc<AtomicU32>,
+    /// The boost state the `SetThreadPriorityBoost`/
+    /// `GetThreadPriorityBoost` pair lands on the row: 1 while boost
+    /// stands enabled, the answer the pair reads as `disabled=0`
+    /// (issue #112).
+    pub boost: Arc<AtomicU32>,
+    /// The access mask the row's handle grants. A `CreateThread` row
+    /// answers [`THREAD_FULL_ACCESS`], and an `OpenThread` row lands the
+    /// mask the call named, which is what the thread calls gate against
+    /// (issue #112).
+    pub granted_access: u32,
+}
+
+impl ThreadWaitable {
+    /// True when the row's granted access mask names `bits`, the way the
+    /// thread calls check before answering `ERROR_ACCESS_DENIED` for a
+    /// mask the handle never granted (issue #112).
+    pub fn grants(&self, bits: u32) -> bool {
+        self.granted_access & bits != 0
+    }
+
+    /// The row `OpenThread` lands for a handle of its own: the same
+    /// thread state behind the row the `threadId` matched, with the
+    /// requested access mask in place of the granted one (issue #112).
+    pub fn with_access(&self, granted_access: u32) -> Self {
+        Self {
+            exit_code: Arc::clone(&self.exit_code),
+            completed: Arc::clone(&self.completed),
+            priority: Arc::clone(&self.priority),
+            thread_id: Arc::clone(&self.thread_id),
+            affinity: Arc::clone(&self.affinity),
+            suspension: Arc::clone(&self.suspension),
+            fake_thread_id: Arc::clone(&self.fake_thread_id),
+            boost: Arc::clone(&self.boost),
+            granted_access,
+        }
+    }
 }
 
 /// The processor-affinity record one thread row keeps: the process
@@ -75,10 +288,12 @@ pub struct ThreadWaitable {
 /// mask the row last answered. Every mask rides inside
 /// `PROCESS_AFFINITY_MASK`, the process affinity of the run: Windows
 /// answers a thread mask naming no processor inside the process mask
-/// `ERROR_INVALID_PARAMETER`, and wine-11.0 fails even the all-ones
-/// "all processors" flag that way (issue #110). The ntdll
-/// thread-information rows re-check that gate at 32 bits, where a
-/// larger mask hides the bits that make it illegal (issue #111).
+/// `ERROR_INVALID_PARAMETER`. The all-ones "all processors" flag and
+/// every mask covering the whole process mask answer the previous mask
+/// instead, the Vista behaviour the Wine thread port pins (issue
+/// #112). The ntdll thread-information rows re-check that gate at 32
+/// bits, where a larger mask hides the bits that make it illegal (issue
+/// #111).
 #[derive(Debug)]
 pub struct ThreadAffinity {
     process_mask: AtomicU32,
@@ -168,6 +383,20 @@ pub struct ThreadSuspension {
     wake: Condvar,
 }
 
+/// The context `SetThreadContext` lands for a parked row, which the row's
+/// next thread seam turns into a call of the named guest entry (issue #112).
+///
+/// Windows stops the suspended thread and starts it again at the caller's
+/// `EIP` with the caller's `ESP`; rine names the entry from the row's own
+/// scratch, where the caller wrote the frame the entry reads.
+#[derive(Clone, Copy, Debug)]
+pub struct ThreadContextRedirect {
+    /// The guest entry the thread starts running at.
+    pub eip: u32,
+    /// The stack frame the entry reads its arguments from.
+    pub esp: usize,
+}
+
 /// The row's mutable suspension bookkeeping.
 #[derive(Debug)]
 struct SuspensionState {
@@ -180,7 +409,22 @@ struct SuspensionState {
     /// Set once the thread terminated: ended by `TerminateThread` or by
     /// running its start routine out.
     terminated: bool,
+    /// The redirect `SetThreadContext` parked for the row, if any.
+    redirect: Option<ThreadContextRedirect>,
+    /// The frame the row's `GetThreadContext` answers `ESP` from: the
+    /// suspended thread's caller writes the redirect frame at the top of
+    /// the region, with `ESP` itself one slot in from the top, and the
+    /// entry the seam calls builds its own frame under that — so the
+    /// region carries the room a routine's locals answer, and the seam's
+    /// call never lands past the allocation.
+    scratch: Box<[u32; CONTEXT_SCRATCH_SLOTS]>,
 }
+
+/// The slots wide the scratch region that answers a parked row's `ESP`
+/// stands: wide enough for the redirect frame the caller writes and the
+/// frame the called entry builds under it, and room for the seam's call
+/// to grow down into.
+const CONTEXT_SCRATCH_SLOTS: usize = 4 * 1024;
 
 impl Default for ThreadSuspension {
     fn default() -> Self {
@@ -196,6 +440,8 @@ impl ThreadSuspension {
                 gate_open: true,
                 count: 0,
                 terminated: false,
+                redirect: None,
+                scratch: Box::new([0; CONTEXT_SCRATCH_SLOTS]),
             }),
             wake: Condvar::new(),
         }
@@ -261,6 +507,89 @@ impl ThreadSuspension {
         while !state.terminated && state.count > 0 {
             state = self.wake.wait(state).unwrap();
         }
+    }
+
+    /// True while the row's suspend count stands above zero: Windows reads
+    /// and writes the `CONTEXT` of a suspended thread only, so the context
+    /// family answers from the parked state (issue #112).
+    pub fn suspended(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.terminated && state.count > 0
+    }
+
+    /// True once the row ended, which is where the context family answers
+    /// `ERROR_GEN_FAILURE` for the thread `GetThreadContext` and
+    /// `SetThreadContext` no longer reach.
+    pub fn terminated(&self) -> bool {
+        self.state.lock().unwrap().terminated
+    }
+
+    /// The frame slot the row's `GetThreadContext` answers `ESP` from: the
+    /// top of the scratch, where the caller's `stack[-1]` and `stack[-2]`
+    /// writes land the redirect frame (issue #112).
+    ///
+    /// The answer stands a fixed distance from the 16-byte boundary: the
+    /// caller moves `ESP` down two slots and the entry starts there, and
+    /// from that frame the entry's own calls lean on the 16-byte stack
+    /// alignment the seam's Rust frames spill their SSE slots into — an
+    /// entry landing elsewhere faults on its first aligned spill.
+    pub fn context_scratch_esp(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        // The caller enters at ESP two slots down, so ESP - 8 stands at
+        // the 12-mod-16 offset a call leaves its callee at.
+        const ESP_MOD_16: usize = 4;
+        let base = state.scratch.as_ptr() as usize;
+        let abs_top = base + (state.scratch.len() - 1) * std::mem::size_of::<u32>();
+        abs_top - (abs_top - ESP_MOD_16) % 16
+    }
+
+    /// Park the calling guest thread while the row's suspend count stands,
+    /// answering the redirect a `SetThreadContext` parked once a resume
+    /// opened the seam, if one stands; None opens the seam without parking
+    /// (issue #112).
+    pub fn park_for_suspension(&self) -> Option<ThreadContextRedirect> {
+        let mut state = self.state.lock().unwrap();
+        if state.terminated || state.count == 0 {
+            return None;
+        }
+        while !state.terminated && state.count > 0 {
+            state = self.wake.wait(state).unwrap();
+        }
+        // The resume that opens the seam hands back the redirect; the
+        // termination that ends the wait leaves it to rot: no seam calls
+        // an entry for a thread that no longer runs.
+        if state.terminated {
+            return None;
+        }
+        state.redirect.take()
+    }
+
+    /// Steal a redirect the row holds without parking: a
+    /// `SetThreadContext` that landed beside a `ResumeThread` before the
+    /// row reached a seam leaves it pending, and the row's next thread
+    /// seam answers it there instead of at the suspension (issue #112).
+    pub fn take_redirect(&self) -> Option<ThreadContextRedirect> {
+        let mut state = self.state.lock().unwrap();
+        state.redirect.take()
+    }
+
+    /// Land the redirect `SetThreadContext` writes for the parked row,
+    /// answering false when the row stands no suspended to land it on.
+    pub fn set_context_redirect(&self, redirect: ThreadContextRedirect) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.terminated || state.count == 0 {
+            return false;
+        }
+        state.redirect = Some(redirect);
+        true
+    }
+
+    /// The entry `GetThreadContext` answers `EIP` from, beside the scratch
+    /// slot `context_scratch_esp` names: the caller stores it beside the
+    /// frame it builds, and rine never jumps to it (issue #112).
+    pub fn context_scratch_eip(&self) -> u32 {
+        let state = self.state.lock().unwrap();
+        state.scratch.as_ptr() as u32
     }
 
     /// Land the row's termination, answering false when someone landed

@@ -521,7 +521,9 @@ pub unsafe extern "win64" fn SetThreadPriority(thread: HANDLE, priority: i32) ->
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn SetThreadIdealProcessor(thread: HANDLE, ideal_processor: u32) -> u32 {
-    common_thread::set_thread_ideal_processor(thread, ideal_processor)
+    // A 64-bit guest names processors inside its group's 64-processor
+    // space: `MAXIMUM_PROCESSORS` answers 64 for the x64 headers (issue #112).
+    common_thread::set_thread_ideal_processor(thread, ideal_processor, 64)
 }
 
 /// Set a thread's processor affinity mask.
@@ -649,4 +651,460 @@ pub unsafe extern "win64" fn GetThreadTimes(
         unsafe { kernel_time.as_mut() },
         unsafe { user_time.as_mut() },
     )
+}
+
+/// Open a handle for an existing thread by id, landing the rights the
+/// call names on the answer handle.
+///
+/// # Arguments
+/// * `access`: The rights the answer handle grants.
+/// * `inherit_handle`: Win32's handle-inheritance flag.
+/// * `thread_id`: The thread id naming the thread to open.
+///
+/// # Safety
+/// `thread_id` names a thread of the run; the access mask needs no
+/// contract beyond its bits.
+///
+/// # Returns
+/// A handle standing for the thread, or `HANDLE::NULL` with
+/// `ERROR_INVALID_PARAMETER` for an id naming no thread — see
+/// [`common_thread::open_thread`].
+///
+/// # Notes
+/// Missing implementation features:
+/// - `inherit_handle` is not recorded: the row lands as if the handle
+///   were not inherited.
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn OpenThread(
+    access: u32,
+    inherit_handle: BOOL,
+    thread_id: u32,
+) -> HANDLE {
+    common_thread::open_thread(access, inherit_handle.0 != 0, thread_id)
+}
+
+/// Read whether priority boost stands disabled for a thread.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to read.
+/// * `disabled_out`: Receives the boost state.
+///
+/// # Safety
+/// `thread` must name a thread row or the `GetCurrentThread`
+/// pseudo-handle; `disabled_out` must be writable when given.
+///
+/// # Returns
+/// `BOOL::TRUE` with the state landed — see
+/// [`common_thread::get_thread_priority_boost`].
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetThreadPriorityBoost(
+    thread: HANDLE,
+    disabled_out: *mut u32,
+) -> BOOL {
+    common_thread::get_thread_priority_boost(thread, unsafe { disabled_out.as_mut() })
+}
+
+/// Land a thread's priority-boost state.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to land.
+/// * `disable_boost`: True stands boost disabled, false stands it
+///   enabled.
+///
+/// # Safety
+/// `thread` must name a thread row or the `GetCurrentThread`
+/// pseudo-handle.
+///
+/// # Returns
+/// `BOOL::TRUE` with the state landed — see
+/// [`common_thread::set_thread_priority_boost`].
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetThreadPriorityBoost(thread: HANDLE, disable_boost: BOOL) -> BOOL {
+    common_thread::set_thread_priority_boost(thread, disable_boost.0 != 0)
+}
+
+/// Read the calling thread's error mode.
+///
+/// # Safety
+/// This call reads nothing from the guest's memory.
+///
+/// # Returns
+/// The mode's `SEM_*` bits — see [`common_thread::get_thread_error_mode`].
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetThreadErrorMode() -> u32 {
+    common_thread::get_thread_error_mode()
+}
+
+/// Land the calling thread's error mode, answering with the mode the
+/// call replaced.
+///
+/// # Arguments
+/// * `mode`: The `SEM_*` bits to stand.
+/// * `old_mode_out`: Receives the mode the call replaced.
+///
+/// # Safety
+/// `old_mode_out` must be writable when given.
+///
+/// # Returns
+/// `BOOL::TRUE` with the mode landed — see
+/// [`common_thread::set_thread_error_mode`].
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetThreadErrorMode(mode: u32, old_mode_out: *mut u32) -> BOOL {
+    common_thread::set_thread_error_mode(mode, unsafe { old_mode_out.as_mut() })
+}
+
+/// Allocate a fiber local storage index.
+///
+/// # Arguments
+/// * `callback`: The fiber-free notification entry Windows registers,
+///   which rine answers nothing from.
+///
+/// # Safety
+/// `callback` may be null; the call never reads it.
+///
+/// # Returns
+/// A live FLS index, or `TLS_OUT_OF_INDEXES` when the index space runs
+/// out — see [`common_thread::fls_alloc`].
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FlsAlloc(callback: *mut core::ffi::c_void) -> u32 {
+    let _ = callback;
+    common_thread::fls_alloc()
+}
+
+/// Free a fiber local storage index.
+///
+/// # Arguments
+/// * `fls_index`: The FLS index to reclaim.
+///
+/// # Safety
+/// The argument is only an index number; the call reads no guest memory.
+///
+/// # Returns
+/// `BOOL::TRUE` with the index reclaimed — see [`common_thread::fls_free`].
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FlsFree(fls_index: u32) -> BOOL {
+    common_thread::fls_free(fls_index)
+}
+
+/// Read the calling thread's value for an FLS slot.
+///
+/// # Arguments
+/// * `fls_index`: The FLS index to read.
+///
+/// # Safety
+/// The argument is only an index number; the call reads no guest memory.
+///
+/// # Returns
+/// The slot's value — see [`common_thread::fls_get_value`].
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FlsGetValue(fls_index: u32) -> usize {
+    common_thread::fls_get_value(fls_index)
+}
+
+/// Set the calling thread's value for an FLS slot.
+///
+/// # Arguments
+/// * `fls_index`: The FLS index to land.
+/// * `value`: The value to land.
+///
+/// # Safety
+/// Both arguments are plain numbers; the call reads no guest memory.
+///
+/// # Returns
+/// `BOOL::TRUE` with the value landed — see [`common_thread::fls_set_value`].
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FlsSetValue(fls_index: u32, value: usize) -> BOOL {
+    common_thread::fls_set_value(fls_index, value)
+}
+
+/// Register a wait callback for an object.
+///
+/// # Arguments
+/// * `wait_handle_out`: Receives the registration handle
+///   `UnregisterWait` takes.
+/// * `event`: The handle the registration waits on.
+/// * `callback`: The entry the registration calls with the context and
+///   the timer-or-fired answer.
+/// * `context`: Argument handed to that entry.
+/// * `timeout_ms`: Timeout in milliseconds, or `INFINITE`.
+/// * `flags`: The `WT_EXECUTE*` flags.
+///
+/// # Safety
+/// `wait_handle_out` must be writable when given; `event` must name a
+/// waitable row; `callback` and `context` must stand readable for the
+/// callback's call.
+///
+/// # Returns
+/// `BOOL::TRUE` with the registration landed — see
+/// [`common_thread::register_wait_for_single_object`].
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn RegisterWaitForSingleObject(
+    wait_handle_out: *mut HANDLE,
+    event: HANDLE,
+    callback: *mut core::ffi::c_void,
+    context: *mut core::ffi::c_void,
+    timeout_ms: u32,
+    flags: u32,
+) -> BOOL {
+    common_thread::register_wait_for_single_object(
+        unsafe { wait_handle_out.as_mut() },
+        event,
+        callback as usize,
+        context as usize,
+        timeout_ms,
+        flags,
+    )
+}
+
+/// Cancel a wait registration.
+///
+/// # Arguments
+/// * `wait_handle`: The registration handle to cancel.
+///
+/// # Safety
+/// `wait_handle` must be a handle this run handed out earlier.
+///
+/// # Returns
+/// `BOOL::TRUE` with the registration gone — see
+/// [`common_thread::unregister_wait`].
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn UnregisterWait(wait_handle: HANDLE) -> BOOL {
+    common_thread::unregister_wait(wait_handle)
+}
+
+/// Land a work item on the run's worker pool.
+///
+/// # Arguments
+/// * `callback`: The entry the worker calls with the context.
+/// * `context`: Argument handed to that entry.
+/// * `flags`: The `WT_EXECUTE*` flags, which answer the same way.
+///
+/// # Safety
+/// `callback` and `context` must stand readable for the worker's call.
+///
+/// # Returns
+/// `BOOL::TRUE` with the item landed — see
+/// [`common_thread::queue_user_work_item`].
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn QueueUserWorkItem(
+    callback: *mut core::ffi::c_void,
+    context: *mut core::ffi::c_void,
+    flags: u32,
+) -> BOOL {
+    common_thread::queue_user_work_item(callback as usize, context as usize, flags)
+}
+
+/// Create a threadpool, answered as a closeable pool handle.
+///
+/// # Arguments
+/// * `reserved`: Win32's pool-environment pointer, which rine answers
+///   a bare pool for.
+///
+/// # Safety
+/// `reserved` may be null; the call never reads it.
+///
+/// # Returns
+/// A pool handle — see [`common_thread::create_threadpool`].
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CreateThreadpool(reserved: *mut core::ffi::c_void) -> usize {
+    let _ = reserved;
+    common_thread::create_threadpool(0)
+}
+
+/// Close a threadpool created by `CreateThreadpool`.
+///
+/// # Arguments
+/// * `pool`: The pool handle to close.
+///
+/// # Safety
+/// `pool` must stand as `CreateThreadpool` answered it.
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CloseThreadpool(pool: *mut core::ffi::c_void) {
+    common_thread::close_threadpool(pool as usize);
+}
+
+/// Create a threadpool work item naming the callback and context.
+///
+/// # Arguments
+/// * `callback`: The entry `SubmitThreadpoolWork` runs.
+/// * `context`: Argument handed to that entry.
+/// * `environ`: The pool environment the item rides, which rine answers
+///   bare.
+///
+/// # Safety
+/// `callback` and `context` must stand readable for the work item's
+/// calls.
+///
+/// # Returns
+/// A work handle — see [`common_thread::create_threadpool_work`].
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CreateThreadpoolWork(
+    callback: *mut core::ffi::c_void,
+    context: *mut core::ffi::c_void,
+    environ: *mut core::ffi::c_void,
+) -> usize {
+    let _ = environ;
+    common_thread::create_threadpool_work(callback as usize, context as usize, 0)
+}
+
+/// Run a threadpool work item's callback once more.
+///
+/// # Arguments
+/// * `work`: The work handle to submit.
+///
+/// # Safety
+/// `work` must stand as `CreateThreadpoolWork` answered it.
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SubmitThreadpoolWork(work: *mut core::ffi::c_void) {
+    common_thread::submit_threadpool_work(work as usize);
+}
+
+/// Join every worker a threadpool work item landed.
+///
+/// # Arguments
+/// * `work`: The work handle to wait on.
+/// * `cancel_pending_callbacks`: Win32's cancel flag, which rine joins
+///   instead of cancelling.
+///
+/// # Safety
+/// `work` must stand as `CreateThreadpoolWork` answered it.
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn WaitForThreadpoolWorkCallbacks(
+    work: *mut core::ffi::c_void,
+    cancel_pending_callbacks: BOOL,
+) {
+    common_thread::wait_for_threadpool_work_callbacks(
+        work as usize,
+        cancel_pending_callbacks.0 != 0,
+    );
+}
+
+/// Close a threadpool work item.
+///
+/// # Arguments
+/// * `work`: The work handle to close.
+///
+/// # Safety
+/// `work` must stand as `CreateThreadpoolWork` answered it.
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CloseThreadpoolWork(work: *mut core::ffi::c_void) {
+    common_thread::close_threadpool_work(work as usize);
+}
+
+/// Read a thread's processor-group affinity.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to read.
+/// * `affinity_out`: Receives the record.
+///
+/// # Safety
+/// `thread` must name a thread row or the `GetCurrentThread`
+/// pseudo-handle; `affinity_out` must be writable when given.
+///
+/// # Returns
+/// `BOOL::TRUE` with the record landed — see
+/// [`common_thread::get_thread_group_affinity`].
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetThreadGroupAffinity(
+    thread: HANDLE,
+    affinity_out: *mut threading::GroupAffinity,
+) -> BOOL {
+    common_thread::get_thread_group_affinity(thread, unsafe { affinity_out.as_mut() }, 64)
+}
+
+/// Land a thread's processor-group affinity.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to land.
+/// * `new_affinity`: The record to land.
+/// * `old_affinity_out`: Receives the record the call replaced.
+///
+/// # Safety
+/// `thread` must name a thread row or the `GetCurrentThread`
+/// pseudo-handle; `new_affinity` must be readable when given and
+/// `old_affinity_out` writable when given.
+///
+/// # Returns
+/// `BOOL::TRUE` with the group stood at — see
+/// [`common_thread::set_thread_group_affinity`].
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetThreadGroupAffinity(
+    thread: HANDLE,
+    new_affinity: *const threading::GroupAffinity,
+    old_affinity_out: *mut threading::GroupAffinity,
+) -> BOOL {
+    common_thread::set_thread_group_affinity(
+        thread,
+        unsafe { new_affinity.as_ref() },
+        unsafe { old_affinity_out.as_mut() },
+        64,
+    )
+}
+
+/// Answer whether the process runs under the 32-bit-on-64-bit
+/// emulation layer — for this x64 image, always false.
+///
+/// # Arguments
+/// * `process`: Handle of the process to read, which rine answers for
+///   any handle the way Windows answers for its own.
+/// * `is_wow64_out`: Receives false, standing no emulation layer runs.
+///
+/// # Safety
+/// `is_wow64_out` must be writable when given.
+///
+/// # Returns
+/// `BOOL::TRUE` with the answer landed.
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn IsWow64Process(process: HANDLE, is_wow64_out: *mut BOOL) -> BOOL {
+    let _ = process;
+    let Some(is_wow64_out) = (unsafe { is_wow64_out.as_mut() }) else {
+        rine_common_kernel32::process::set_last_error(rine_types::errors::ERROR_INVALID_PARAMETER);
+        return BOOL::FALSE;
+    };
+    // The x64 image runs native: the WOW64 probes stand skipped (issue #112).
+    *is_wow64_out = BOOL::FALSE;
+    BOOL::TRUE
 }

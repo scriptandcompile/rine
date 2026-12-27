@@ -521,7 +521,51 @@ pub unsafe fn _assert(expr: *const i8, file: *const i8, line: i32) {
     }
 }
 
-/// Read or set the x87 FPU control word, as MSVCRT `_control87` does.
+// ── The control87 family's FPU state ─────────────────────────────
+// The bit values float.h spells, as the guest passes and reads them:
+// the x87 control word carries these through the mapping below, and
+// MXCSR carries the matching subset for the SSE half.
+const MCW_EM: u32 = 0x0008_001f;
+#[cfg(target_arch = "x86")]
+const MCW_IC: u32 = 0x0004_0000;
+const MCW_RC: u32 = 0x0000_0300;
+#[cfg(target_arch = "x86")]
+const MCW_PC: u32 = 0x0003_0000;
+const MCW_DN: u32 = 0x0300_0000;
+
+const EM_INEXACT: u32 = 0x0000_0001;
+const EM_UNDERFLOW: u32 = 0x0000_0002;
+const EM_OVERFLOW: u32 = 0x0000_0004;
+const EM_ZERODIVIDE: u32 = 0x0000_0008;
+const EM_INVALID: u32 = 0x0000_0010;
+const EM_DENORMAL: u32 = 0x0008_0000;
+#[cfg(target_arch = "x86")]
+const EM_AMBIGUOUS: u32 = 0x0080_0000;
+
+const RC_UP: u32 = 0x0000_0200;
+const RC_DOWN: u32 = 0x0000_0100;
+
+#[cfg(target_arch = "x86")]
+const PC_53: u32 = 0x0001_0000;
+#[cfg(target_arch = "x86")]
+const PC_24: u32 = 0x0002_0000;
+
+#[cfg(target_arch = "x86")]
+const IC_AFFINE: u32 = 0x0004_0000;
+
+const DN_FLUSH: u32 = 0x0100_0000;
+const DN_FLUSH_OPERANDS_SAVE_RESULTS: u32 = 0x0200_0000;
+const DN_SAVE_OPERANDS_FLUSH_RESULTS: u32 = 0x0300_0000;
+
+const SW_INEXACT: u32 = 0x0000_0001;
+const SW_UNDERFLOW: u32 = 0x0000_0002;
+const SW_OVERFLOW: u32 = 0x0000_0004;
+const SW_ZERODIVIDE: u32 = 0x0000_0008;
+const SW_INVALID: u32 = 0x0000_0010;
+const SW_DENORMAL: u32 = 0x0000_0040;
+
+/// Read or set the guest's x87 control word and SSE control word, as
+/// MSVCRT `_control87` does.
 ///
 /// # Arguments
 /// * `control`: The bits to set, or zero to read.
@@ -531,68 +575,404 @@ pub unsafe fn _assert(expr: *const i8, file: *const i8, line: i32) {
 /// The two mask values carry no guest-memory contract.
 ///
 /// # Returns
-/// The control word before the call.
-///
-/// # Notes
-/// Missing implementation features:
-/// - The control word is stored, not applied: rine's math answers do not
-///   depend on the x87 precision and rounding bits, and the host FPU state
-///   the guest code shares is never changed.
+/// The merged control words after the call, `_EM_AMBIGUOUS` set on x86
+/// when the x87 and SSE halves disagree about what the control names.
 pub fn _control87(control: i32, mask: i32) -> i32 {
-    let previous = fpu_control_cell().current();
-    if mask != 0 {
-        fpu_control_cell().store((previous & !mask) | (control & mask));
+    let (control, mask) = (control as u32, mask as u32);
+    #[cfg(target_arch = "x86")]
+    {
+        // Wine's __control87_2: the call steers the x87 half and, on
+        // every x86 rine runs on, the SSE half beside it.
+        let mut flags = control;
+        setfp(Some(&mut flags), mask, None, 0);
+        let mut sse2_cw = control;
+        setfp_sse(Some(&mut sse2_cw), mask, None, 0);
+        if (flags ^ sse2_cw) & (MCW_EM | MCW_RC) != 0 {
+            flags |= EM_AMBIGUOUS;
+        }
+        (flags | sse2_cw) as i32
     }
-    previous
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut flags = control;
+        setfp(Some(&mut flags), mask, None, 0);
+        flags as i32
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        let _ = (control, mask);
+        0
+    }
 }
 
-/// Clear the x87 FPU status word, as MSVCRT `_clearfp` does.
+/// Clear the guest's x87 FPU status word and SSE status bits, as MSVCRT
+/// `_clearfp` does.
 ///
 /// # Safety
 /// The call takes no arguments and touches no guest memory.
 ///
 /// # Returns
-/// The status word before the clear, which rine answers zero because it
-/// never reads the host's x87 status word.
-///
-/// # Notes
-/// Missing implementation features:
-/// - The host x87 status word is not cleared: rine's math answers carry no
-///   x87 exceptions, so clearing what the guest never set lands nowhere.
+/// The FPU status word before the clear, in the Microsoft `_SW_` layout.
 pub fn _clearfp() -> i32 {
-    0
+    let mut flags = 0;
+    setfp(None, 0, Some(&mut flags), MCW_EM);
+    let mut sse_sw = 0;
+    setfp_sse(None, 0, Some(&mut sse_sw), MCW_EM);
+    (flags | sse_sw) as i32
 }
 
-/// The run's FPU control word, seeded the way the guest's loader leaves it.
-fn fpu_control_cell() -> &'static FpuControlWord {
-    rine_types::session_state::state_cell(|| FpuControlWord(AtomicUsize::new(fpu_control_seed())))
-}
-
-/// The seed for the run's control word: exceptions masked and full
-/// precision for the x64 guest, exceptions masked and 53-bit precision for
-/// the x86 guest, which is what the Windows loader answers there.
-fn fpu_control_seed() -> usize {
-    #[cfg(target_arch = "x86")]
-    const INITIAL: usize = 0x0001_801f;
-    #[cfg(not(target_arch = "x86"))]
-    const INITIAL: usize = 0x0000_801f;
-    INITIAL
-}
-
-/// The run's x87 control word, in the Microsoft `_control87` layout.
-struct FpuControlWord(AtomicUsize);
-
-impl FpuControlWord {
-    /// The control word the guest reads.
-    fn current(&self) -> i32 {
-        self.0.load(Ordering::Relaxed) as i32
-    }
-
-    /// Stores a new control word.
-    fn store(&self, value: i32) {
-        self.0.store(value as usize, Ordering::Relaxed);
+/// The guest's MXCSR, read where the guest read it.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub(crate) fn mxcsr() -> u32 {
+    let mut mxcsr = 0;
+    unsafe {
+        core::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack));
+        core::ptr::read_volatile(&mxcsr)
     }
 }
+
+/// The guest's MXCSR, written where the guest reads it.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub(crate) fn set_mxcsr(mxcsr: u32) {
+    unsafe {
+        core::arch::asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack));
+    }
+}
+
+/// The x87 half of the control87 family: `cw` names the merged control
+/// word the caller handed and mask, `sw` the merged status word, and
+/// both read as the Microsoft layout spells them before the write-back
+/// reprograms the guest's x87 state.
+///
+/// A call that hands back neither word reads and leaves the state.
+#[cfg(target_arch = "x86")]
+fn setfp(cw: Option<&mut u32>, cw_mask: u32, sw: Option<&mut u32>, sw_mask: u32) {
+    // The status word: the guest's exception bits ride the `_SW_` flags,
+    // and the write-back clears every bit the caller's mask leaves it.
+    let mut newsw = 0u16;
+    let mut oldsw = 0u16;
+    if let Some(sw) = sw {
+        unsafe {
+            core::arch::asm!("fstsw [{}]", in(reg) &mut newsw, options(nostack));
+            newsw = core::ptr::read_volatile(&newsw);
+        }
+        oldsw = newsw;
+        let mut flags = 0;
+        if newsw & 0x1 != 0 {
+            flags |= SW_INVALID;
+        }
+        if newsw & 0x2 != 0 {
+            flags |= SW_DENORMAL;
+        }
+        if newsw & 0x4 != 0 {
+            flags |= SW_ZERODIVIDE;
+        }
+        if newsw & 0x8 != 0 {
+            flags |= SW_OVERFLOW;
+        }
+        if newsw & 0x10 != 0 {
+            flags |= SW_UNDERFLOW;
+        }
+        if newsw & 0x20 != 0 {
+            flags |= SW_INEXACT;
+        }
+        let sw_mask = sw_mask & MCW_EM;
+        let written = (flags & !sw_mask) | (*sw & sw_mask);
+        *sw = flags;
+        newsw &= !0x3f;
+        if written & SW_INVALID != 0 {
+            newsw |= 0x1;
+        }
+        if written & SW_DENORMAL != 0 {
+            newsw |= 0x2;
+        }
+        if written & SW_ZERODIVIDE != 0 {
+            newsw |= 0x4;
+        }
+        if written & SW_OVERFLOW != 0 {
+            newsw |= 0x8;
+        }
+        if written & SW_UNDERFLOW != 0 {
+            newsw |= 0x10;
+        }
+        if written & SW_INEXACT != 0 {
+            newsw |= 0x20;
+        }
+    }
+
+    // The control word: the exception masks ride bits 0..=5, the
+    // denormal mask bit 1, the rounding bits 10..=11, the precision
+    // bits 8..=9 and the infinity-control bit 12.
+    let mut newcw = 0u16;
+    let mut oldcw = 0u16;
+    if let Some(cw) = cw {
+        unsafe {
+            core::arch::asm!("fnstcw [{}]", in(reg) &mut newcw, options(nostack));
+            newcw = core::ptr::read_volatile(&newcw);
+        }
+        oldcw = newcw;
+        let mut flags = 0;
+        if newcw & 0x1 != 0 {
+            flags |= EM_INVALID;
+        }
+        if newcw & 0x2 != 0 {
+            flags |= EM_DENORMAL;
+        }
+        if newcw & 0x4 != 0 {
+            flags |= EM_ZERODIVIDE;
+        }
+        if newcw & 0x8 != 0 {
+            flags |= EM_OVERFLOW;
+        }
+        if newcw & 0x10 != 0 {
+            flags |= EM_UNDERFLOW;
+        }
+        if newcw & 0x20 != 0 {
+            flags |= EM_INEXACT;
+        }
+        match newcw & 0xc00 {
+            0xc00 => flags |= RC_UP | RC_DOWN,
+            0x800 => flags |= RC_UP,
+            0x400 => flags |= RC_DOWN,
+            _ => {}
+        }
+        match newcw & 0x300 {
+            // The x87 precision bits spell 24-bit and 53-bit; the
+            // 80-bit full-precision answer has no bit the caller reads.
+            0x0 => flags |= PC_24,
+            0x200 => flags |= PC_53,
+            _ => {}
+        }
+        if newcw & 0x1000 != 0 {
+            flags |= IC_AFFINE;
+        }
+        let cw_mask = cw_mask & (MCW_EM | MCW_IC | MCW_RC | MCW_PC);
+        let written = (flags & !cw_mask) | (*cw & cw_mask);
+        *cw = written;
+        newcw &= !0x1f3f;
+        if written & EM_INVALID != 0 {
+            newcw |= 0x1;
+        }
+        if written & EM_DENORMAL != 0 {
+            newcw |= 0x2;
+        }
+        if written & EM_ZERODIVIDE != 0 {
+            newcw |= 0x4;
+        }
+        if written & EM_OVERFLOW != 0 {
+            newcw |= 0x8;
+        }
+        if written & EM_UNDERFLOW != 0 {
+            newcw |= 0x10;
+        }
+        if written & EM_INEXACT != 0 {
+            newcw |= 0x20;
+        }
+        match written & MCW_RC {
+            // Both rounding bits set: chop toward the meaningless.
+            MCW_RC => newcw |= 0xc00,
+            RC_UP => newcw |= 0x800,
+            RC_DOWN => newcw |= 0x400,
+            _ => {}
+        }
+        match written & MCW_PC {
+            0 => newcw |= 0x300,
+            PC_53 => newcw |= 0x200,
+            PC_24 => {}
+            _ => {}
+        }
+        if written & MCW_IC != 0 {
+            newcw |= 0x1000;
+        }
+    }
+
+    // The write-back: a status word that still names an exception after
+    // the mask needs the full environment dance, because fnclex clears
+    // everything and can't leave one bit standing.
+    if oldsw != newsw && newsw & 0x3f != 0 {
+        let mut fenv = Fenv::default();
+        unsafe {
+            core::arch::asm!("fnstenv [{}]", in(reg) &mut fenv, options(nostack));
+            fenv.control_word = newcw;
+            fenv.status_word = newsw;
+            core::arch::asm!("fldenv [{}]", in(reg) &fenv, options(nostack));
+        }
+        return;
+    }
+
+    if oldsw != newsw {
+        unsafe {
+            core::arch::asm!("fnclex", options(nostack));
+        }
+    }
+    if oldcw != newcw {
+        unsafe {
+            core::arch::asm!("fldcw [{}]", in(reg) &newcw, options(nostack));
+        }
+    }
+}
+
+/// One `fnstenv`/`fldenv` image, as the x87 lays the environment out.
+#[cfg(target_arch = "x86")]
+#[repr(C)]
+#[derive(Default)]
+struct Fenv {
+    control_word: u16,
+    unused1: u16,
+    status_word: u16,
+    unused2: u16,
+    tag_word: u16,
+    unused3: u16,
+    instruction_pointer: u32,
+    code_segment: u16,
+    unused4: u16,
+    operand_addr: u32,
+    data_segment: u16,
+    unused5: u16,
+}
+
+/// The SSE half of the control87 family, answering the x86 half: the
+/// exception masks ride bits 7..=12, the rounding bits 13..=14 and the
+/// denormal bits 5..=6 of MXCSR.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn setfp_sse(cw: Option<&mut u32>, cw_mask: u32, sw: Option<&mut u32>, sw_mask: u32) {
+    let old_fpword = mxcsr();
+    let mut fpword = old_fpword;
+    let sw_wanted = sw.is_some();
+
+    if let Some(sw) = sw {
+        let mut flags = 0;
+        if fpword & 0x1 != 0 {
+            flags |= SW_INVALID;
+        }
+        if fpword & 0x2 != 0 {
+            flags |= SW_DENORMAL;
+        }
+        if fpword & 0x4 != 0 {
+            flags |= SW_ZERODIVIDE;
+        }
+        if fpword & 0x8 != 0 {
+            flags |= SW_OVERFLOW;
+        }
+        if fpword & 0x10 != 0 {
+            flags |= SW_UNDERFLOW;
+        }
+        if fpword & 0x20 != 0 {
+            flags |= SW_INEXACT;
+        }
+        let sw_mask = sw_mask & MCW_EM;
+        let written = (flags & !sw_mask) | (*sw & sw_mask);
+        *sw = flags;
+        fpword &= !0x3f;
+        if written & SW_INVALID != 0 {
+            fpword |= 0x1;
+        }
+        if written & SW_DENORMAL != 0 {
+            fpword |= 0x2;
+        }
+        if written & SW_ZERODIVIDE != 0 {
+            fpword |= 0x4;
+        }
+        if written & SW_OVERFLOW != 0 {
+            fpword |= 0x8;
+        }
+        if written & SW_UNDERFLOW != 0 {
+            fpword |= 0x10;
+        }
+        if written & SW_INEXACT != 0 {
+            fpword |= 0x20;
+        }
+    }
+
+    if let Some(cw) = cw {
+        let mut flags = 0;
+        if fpword & 0x80 != 0 {
+            flags |= EM_INVALID;
+        }
+        if fpword & 0x100 != 0 {
+            flags |= EM_DENORMAL;
+        }
+        if fpword & 0x200 != 0 {
+            flags |= EM_ZERODIVIDE;
+        }
+        if fpword & 0x400 != 0 {
+            flags |= EM_OVERFLOW;
+        }
+        if fpword & 0x800 != 0 {
+            flags |= EM_UNDERFLOW;
+        }
+        if fpword & 0x1000 != 0 {
+            flags |= EM_INEXACT;
+        }
+        match fpword & 0x6000 {
+            0x6000 => flags |= RC_UP | RC_DOWN,
+            0x4000 => flags |= RC_UP,
+            0x2000 => flags |= RC_DOWN,
+            _ => {}
+        }
+        match fpword & 0x8040 {
+            0x0040 => flags |= DN_FLUSH_OPERANDS_SAVE_RESULTS,
+            0x8000 => flags |= DN_SAVE_OPERANDS_FLUSH_RESULTS,
+            0x8040 => flags |= DN_FLUSH,
+            _ => {}
+        }
+        let cw_mask = cw_mask & (MCW_EM | MCW_RC | MCW_DN);
+        let written = (flags & !cw_mask) | (*cw & cw_mask);
+        *cw = written;
+        fpword &= !0xffc0;
+        if written & EM_INVALID != 0 {
+            fpword |= 0x80;
+        }
+        if written & EM_DENORMAL != 0 {
+            fpword |= 0x100;
+        }
+        if written & EM_ZERODIVIDE != 0 {
+            fpword |= 0x200;
+        }
+        if written & EM_OVERFLOW != 0 {
+            fpword |= 0x400;
+        }
+        if written & EM_UNDERFLOW != 0 {
+            fpword |= 0x800;
+        }
+        if written & EM_INEXACT != 0 {
+            fpword |= 0x1000;
+        }
+        match written & MCW_RC {
+            // Both rounding bits set: chop toward the meaningless.
+            MCW_RC => fpword |= 0x6000,
+            RC_UP => fpword |= 0x4000,
+            RC_DOWN => fpword |= 0x2000,
+            _ => {}
+        }
+        match written & MCW_DN {
+            DN_FLUSH_OPERANDS_SAVE_RESULTS => fpword |= 0x0040,
+            DN_SAVE_OPERANDS_FLUSH_RESULTS => fpword |= 0x8000,
+            DN_FLUSH => fpword |= 0x8040,
+            _ => {}
+        }
+        // A control word that stands alone clears the status bits the
+        // control no longer masks: a call naming status keeps them.
+        if fpword != old_fpword && !sw_wanted {
+            fpword &= !0x3f;
+        }
+    }
+
+    if fpword != old_fpword {
+        set_mxcsr(fpword);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn setfp(cw: Option<&mut u32>, cw_mask: u32, sw: Option<&mut u32>, sw_mask: u32) {
+    setfp_sse(cw, cw_mask, sw, sw_mask);
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+fn setfp(_cw: Option<&mut u32>, _cw_mask: u32, _sw: Option<&mut u32>, _sw_mask: u32) {}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+fn setfp_sse(_cw: Option<&mut u32>, _cw_mask: u32, _sw: Option<&mut u32>, _sw_mask: u32) {}
 
 /// Map a CRT file descriptor to the Windows handle that backs it.
 ///

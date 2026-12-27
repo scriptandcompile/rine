@@ -1,9 +1,25 @@
 //! The trigonometric helpers the emulated CRT's math lane answers.
 
 use crate::crt_support::{CRT_DOMAIN_ERROR, CrtMathException, invoke_user_math_err};
+#[cfg(target_arch = "x86_64")]
+use crate::crt_support::{mxcsr, set_mxcsr};
 use crate::errno_location;
 
 const ACOS_NAME: &[u8] = b"acos\0";
+
+/// Raise the SSE invalid-operation flag in MXCSR, the bit an x86 `acos`
+/// leaves set for a domain error (issue #112).
+///
+/// The flag is not unmasked, so the raise changes no result: it only hands
+/// the guest the status the port's `_control87` rows read back.
+#[cfg(target_arch = "x86_64")]
+fn raise_sse_invalid() {
+    const SSE_INVALID: u32 = 0x0000_0001;
+    set_mxcsr(mxcsr() | SSE_INVALID);
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn raise_sse_invalid() {}
 
 /// Compute the arc cosine of `x`.
 ///
@@ -27,6 +43,7 @@ const ACOS_NAME: &[u8] = b"acos\0";
 ///   default precision and rounding mode.
 pub fn acos(x: f64) -> f64 {
     if !(..=1.0).contains(&x) {
+        raise_sse_invalid();
         unsafe {
             *errno_location() = libc::EDOM;
         }

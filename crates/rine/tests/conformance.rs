@@ -164,18 +164,47 @@ fn keyed_collapse(key: &str) -> Option<&'static str> {
     }
 }
 
+/// True when a token spells the `wine` test framework's own debug banner
+/// prefix (`%04x:channel:` — a pid, an environmental answer the vendored
+/// `test.h` prints ahead of its silencing and tally lines): name it so the
+/// framework lines beside it compare.
+fn is_debug_banner_prefix(token: &str) -> bool {
+    let Some(hex) = token.strip_suffix(":thread:") else {
+        return false;
+    };
+    !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// True when a token spells an elapsed-time answer (`12ms`, `25ms`) — a
+/// clock-shaped answer the case source reads off its own host, so that a
+/// `wine` run on a busy machine and a rine run answer different counts.
+fn is_elapsed_token(token: &str) -> bool {
+    let Some(digits) = token.strip_suffix("ms") else {
+        return false;
+    };
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
 /// Collapses one capture line: every pointer-shaped token to `0xptr`, and
 /// every number behind an id or clock key to `<id>`/`<clock>`, so the diff
-/// reports semantic divergence rather than engine noise.
+/// reports semantic divergence rather than engine noise. The `wine` test
+/// framework's own banner prefix (`%04x:channel:`) names its process id,
+/// and every elapsed-time token names its host clock; both collapse beside
+/// the ids and clocks above.
 fn normalize_line(line: &str) -> String {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     let collapse = tokens.first().copied().and_then(keyed_collapse);
+    let banner = tokens
+        .first()
+        .is_some_and(|token| is_debug_banner_prefix(token));
     tokens
         .iter()
         .enumerate()
         .map(|(i, token)| match (is_pointer_shaped(token), collapse) {
             (true, _) => "0xptr".to_string(),
             (false, Some(placeholder)) if i > 0 && is_number(token) => placeholder.to_string(),
+            _ if banner && i == 0 => "<id>:thread:".to_string(),
+            _ if is_elapsed_token(token) => "<elapsed>ms".to_string(),
             _ => token.to_string(),
         })
         .collect::<Vec<_>>()
@@ -247,13 +276,18 @@ fn parse_baseline(text: &str) -> Vec<BaselineEntry> {
             continue;
         }
         let mut fields = line.split_whitespace();
-        let (Some(case), Some(site), None) = (fields.next(), fields.next(), fields.next()) else {
-            panic!("baseline entry names a case and a check site: {line}");
+        // An entry reads `<case> <check site>`, or `<case> <arch> <check
+        // site>` when the check site belongs to one arch's run: the two
+        // arches print the same case's captures differently (issue #95),
+        // and an arch entry never rides on the other arch's answer.
+        let (case, site) = match (fields.next(), fields.next(), fields.next()) {
+            (Some(case), Some(site), None) => (case.to_string(), site.to_string()),
+            (Some(case), Some(arch @ ("x64" | "x86")), Some(site)) => {
+                (case.to_string(), format!("{arch} {site}"))
+            }
+            _ => panic!("baseline entry names a case and a check site: {line}"),
         };
-        entries.push(BaselineEntry {
-            case: case.to_string(),
-            site: site.to_string(),
-        });
+        entries.push(BaselineEntry { case, site });
     }
     entries
 }
@@ -270,12 +304,16 @@ fn read_baseline(repo_root: &Path) -> Vec<BaselineEntry> {
 
 /// The check sites one case's captures diverge at: `exit` beside the
 /// exit-code pass, `stdout/line-N` beside each stdout line the diff names.
-fn divergence_sites(exit_match: bool, diff_lines: &[DiffRow]) -> Vec<String> {
+fn divergence_sites(arch: &str, exit_match: bool, diff_lines: &[DiffRow]) -> Vec<String> {
     let mut sites = Vec::new();
     if !exit_match {
-        sites.push("exit".to_string());
+        sites.push(format!("{arch} exit"));
     }
-    sites.extend(diff_lines.iter().map(|row| row.site()));
+    sites.extend(
+        diff_lines
+            .iter()
+            .map(|row| format!("{arch} {}", row.site())),
+    );
     sites
 }
 
@@ -320,7 +358,7 @@ fn ready_to_retire_rows(
         .iter()
         .map(|(arch, sites)| ReadyToRetireRows {
             arch,
-            entries: stale_baseline_entries(baseline, sites),
+            entries: stale_baseline_entries(baseline, sites, arch),
         })
         .collect()
 }
@@ -350,19 +388,31 @@ fn divergence_rows(
 ) -> Vec<DivergenceRow> {
     sites
         .iter()
-        .map(|site| DivergenceRow {
-            baselined: baseline_covers(baseline, case, site),
-            key: format!("{case}:{site}"),
-            kind: if *site == "exit" {
-                "exit-code"
-            } else {
-                "stdout"
-            },
-            crosses: if *site == "exit" {
-                crossed.to_vec()
-            } else {
-                Vec::new()
-            },
+        .map(|site| {
+            // The site spells `x64 exit` / `x86 stdout/line-N` for one
+            // arch's run (issue #95): the row kind and the crossed exports
+            // hang on the check site, not on the arch that ran it.
+            let site_name = match site
+                .strip_prefix("x64 ")
+                .or_else(|| site.strip_prefix("x86 "))
+            {
+                Some(rest) => rest,
+                None => site.as_str(),
+            };
+            DivergenceRow {
+                baselined: baseline_covers(baseline, case, site),
+                key: format!("{case}:{site}"),
+                kind: if site_name == "exit" {
+                    "exit-code"
+                } else {
+                    "stdout"
+                },
+                crosses: if site_name == "exit" {
+                    crossed.to_vec()
+                } else {
+                    Vec::new()
+                },
+            }
         })
         .collect()
 }
@@ -397,14 +447,27 @@ fn unknown_baseline_entries(baseline: &[BaselineEntry], ran_cases: &[String]) ->
 
 /// Baseline entries answering no divergence at all for a case that ran:
 /// coverage lands, the divergence goes, and the entry is ready to retire
-/// so the baseline keeps shrinking (issue #82).
+/// so the baseline keeps shrinking (issue #82). An entry keyed to one arch
+/// (issue #95) only retires when checked against that arch's run: the
+/// other arch's answer never hides it, and an arch-less entry retires only
+/// when no arch's run carries the site any more.
 fn stale_baseline_entries(
     baseline: &[BaselineEntry],
     run_sites: &[(String, Vec<String>)],
+    arch: &str,
 ) -> Vec<String> {
     baseline
         .iter()
         .filter(|entry| {
+            // The other arch's entry: not this arch's business, retired
+            // or not (issue #95).
+            let entry_arch = entry
+                .site
+                .split_once(' ')
+                .and_then(|(head, _)| matches!(head, "x64" | "x86").then_some(head));
+            if entry_arch.is_some() && entry_arch != Some(arch) {
+                return false;
+            }
             run_sites.iter().any(|(case, _)| case == &entry.case)
                 && !run_sites
                     .iter()
@@ -776,6 +839,18 @@ fn differential_lane_diffs_each_built_case() {
             let case_args: &[&str] = &wine_case;
             let mut rine_args: Vec<&str> = case_args.to_vec();
             let mut rine_envs: Vec<(&str, &str)> = Vec::new();
+            // The thread port's captures agree with wine's across the whole
+            // tally (issue #112): the wine leg really runs under wine, and the
+            // rine leg declares the platform through the port test.h's
+            // `GetEnvironmentVariableA("WINETEST_PLATFORM")` probe, so
+            // `todo_wine`, `broken()` and `win_skip` behave the same on both
+            // legs. The allowlist knob lifts the launcher's value into the
+            // guest's environment lane (issue #68). The power port keeps its
+            // pin without the variable.
+            if name.starts_with("wine_thread") {
+                rine_envs.push(("WINETEST_PLATFORM", "wine"));
+                rine_envs.push(("RINE_GUEST_ENV_HOST_ALLOWLIST", "WINETEST_PLATFORM"));
+            }
             // An x86 guest's dispatch target rides beside the run (issue #95):
             // the launcher routes PE32 guests to the staged helper runtime.
             if let Some((helper_env, dest)) = &arch.helper_env {
@@ -808,7 +883,7 @@ fn differential_lane_diffs_each_built_case() {
             // divergence reports and passes, an unbaselined one fails the lane
             // (issue #82) — and one diverging case stays one case's problem, so
             // every other case still reports beside it.
-            let sites = divergence_sites(exit_match, &diff_lines);
+            let sites = divergence_sites(arch.arch, exit_match, &diff_lines);
             let crossed = crossed_exports(&rine_capture.events);
             let divergences = divergence_rows(&baseline, name, &sites, &crossed);
             let status = if sites.is_empty() {
@@ -1033,8 +1108,8 @@ fn baseline_file_lists_divergences_per_case_and_check_site() {
     // keyed by case and check site, never by raw output text.
     let text = "\
 # conformance baseline of known divergences.
-engine_answer stdout/line-2
-fallback_stub exit
+engine_answer x86 stdout/line-2
+fallback_stub x64 exit
 
 # a blank line above and comments carry no entry
 ";
@@ -1043,11 +1118,11 @@ fallback_stub exit
         vec![
             BaselineEntry {
                 case: "engine_answer".to_string(),
-                site: "stdout/line-2".to_string(),
+                site: "x86 stdout/line-2".to_string(),
             },
             BaselineEntry {
                 case: "fallback_stub".to_string(),
-                site: "exit".to_string(),
+                site: "x64 exit".to_string(),
             },
         ],
     );
@@ -1060,6 +1135,7 @@ fn a_baselined_divergence_reports_and_passes_while_an_unbaselined_fails() {
     // baseline does not name fails the lane, the failing message naming
     // the case and the check site (issue #82).
     let sites = divergence_sites(
+        "x86",
         false,
         &[DiffRow {
             line: 2,
@@ -1068,11 +1144,11 @@ fn a_baselined_divergence_reports_and_passes_while_an_unbaselined_fails() {
             rine: "answer: 0".into(),
         }],
     );
-    assert_eq!(sites, ["exit", "stdout/line-2"]);
-    let baseline = parse_baseline("engine_answer stdout/line-2\n");
+    assert_eq!(sites, ["x86 exit", "x86 stdout/line-2"]);
+    let baseline = parse_baseline("engine_answer x86 stdout/line-2\n");
     let unbaselined = unbaselined_divergences(&baseline, "engine_answer", &sites);
-    assert_eq!(unbaselined, ["engine_answer:exit".to_string()]);
-    let baseline = parse_baseline("engine_answer stdout/line-2\nengine_answer exit\n");
+    assert_eq!(unbaselined, ["engine_answer:x86 exit".to_string()]);
+    let baseline = parse_baseline("engine_answer x86 stdout/line-2\nengine_answer x86 exit\n");
     assert!(unbaselined_divergences(&baseline, "engine_answer", &sites).is_empty());
 }
 
@@ -1081,16 +1157,16 @@ fn dropping_a_baseline_entry_for_a_still_diverging_site_fails_the_lane() {
     // Coverage progress is a shrinking list, but an entry cannot go while
     // its divergence still lives: the lane fails with the case and the
     // check site named (issue #82).
-    let sites = divergence_sites(false, &[]);
-    assert_eq!(sites, ["exit"]);
-    let baseline = parse_baseline("fallback_stub exit\n");
+    let sites = divergence_sites("x86", false, &[]);
+    assert_eq!(sites, ["x86 exit"]);
+    let baseline = parse_baseline("fallback_stub x86 exit\n");
     assert!(unbaselined_divergences(&baseline, "fallback_stub", &sites).is_empty());
     // The entry dropped: the divergence is new signal again, named by case
     // and site.
     let dropped = parse_baseline("# the fallback_stub entry retires with the coverage work\n");
     assert_eq!(
         unbaselined_divergences(&dropped, "fallback_stub", &sites),
-        ["fallback_stub:exit".to_string()],
+        ["fallback_stub:x86 exit".to_string()],
     );
 }
 
@@ -1098,19 +1174,19 @@ fn dropping_a_baseline_entry_for_a_still_diverging_site_fails_the_lane() {
 fn a_baseline_entry_answering_no_divergence_is_ready_to_retire() {
     // The coverage fix lands: the site stops diverging, and the entry shows
     // up ready to retire — the report's shrinking list (issue #82).
-    let baseline = parse_baseline("engine_answer stdout/line-2\nengine_answer exit\n");
+    let baseline = parse_baseline("engine_answer x64 stdout/line-2\nengine_answer x64 exit\n");
     let run_sites = vec![(
         "engine_answer".to_string(),
-        vec!["stdout/line-2".to_string()],
+        vec!["x64 stdout/line-2".to_string()],
     )];
     assert_eq!(
-        stale_baseline_entries(&baseline, &run_sites),
-        ["engine_answer:exit".to_string()],
+        stale_baseline_entries(&baseline, &run_sites, "x64"),
+        ["engine_answer:x64 exit".to_string()],
     );
-    // An entry naming a case that never ran answers the stale list with
-    // nothing: a typo or a gone case surfaces beside the summary, kept
-    // apart from the ready-to-retire list because no run answered its site.
-    assert!(stale_baseline_entries(&baseline, &[]).is_empty());
+    // The other arch's entry: the retirement of a key that only the x64
+    // run answers lands in no x86 group.
+    assert!(stale_baseline_entries(&baseline, &run_sites, "x86").is_empty());
+    assert!(stale_baseline_entries(&baseline, &[], "x64").is_empty());
     assert_eq!(
         unknown_baseline_entries(&baseline, &[]).len(),
         2,
@@ -1309,8 +1385,9 @@ fn the_report_rows_carry_the_baselines_case_and_check_site_key() {
     // coverage bug and a baseline entry line up on the same
     // `<case>:<check site>` key, the exit-code row naming the exports the
     // run crossed and the stdout row crossing nothing of its own.
-    let baseline = parse_baseline("engine_answer stdout/line-2\n");
+    let baseline = parse_baseline("engine_answer x86 stdout/line-2\n");
     let sites = divergence_sites(
+        "x86",
         false,
         &[DiffRow {
             line: 2,
@@ -1322,7 +1399,10 @@ fn the_report_rows_carry_the_baselines_case_and_check_site_key() {
     let crossed = vec!["gdi32.dll!GetUserGeoID (unimplemented import)".to_string()];
     let rows = divergence_rows(&baseline, "engine_answer", &sites, &crossed);
     let keys: Vec<&str> = rows.iter().map(|row| row.key.as_str()).collect();
-    assert_eq!(keys, ["engine_answer:exit", "engine_answer:stdout/line-2"]);
+    assert_eq!(
+        keys,
+        ["engine_answer:x86 exit", "engine_answer:x86 stdout/line-2"]
+    );
     assert_eq!(
         rows.iter().map(|row| row.baselined).collect::<Vec<_>>(),
         [false, true]

@@ -197,6 +197,7 @@ pub fn create_file(win_path: &str, desired_access: u32, creation_disposition: u3
 pub fn close_handle(handle: HANDLE) -> BOOL {
     match handle_table().remove(handle) {
         Some(HandleEntry::Thread(_)) => BOOL::TRUE,
+        Some(HandleEntry::ThreadWait(_)) => BOOL::TRUE,
         Some(HandleEntry::Event(_)) => BOOL::TRUE,
         Some(HandleEntry::Process(_)) => BOOL::TRUE,
         Some(HandleEntry::Mutex(_)) => BOOL::TRUE,

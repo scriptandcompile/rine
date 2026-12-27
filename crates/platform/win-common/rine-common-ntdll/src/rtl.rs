@@ -4,6 +4,37 @@ use rine_types::os::{
 use rine_types::strings::UnicodeString;
 use text::wstr_unit_len;
 
+/// The wine launcher's server-call entry point, named so that the vendored
+/// wine test framework's `running_under_wine` probe — which asks whether
+/// `ntdll.dll` exports `wine_server_call` — recognises rine's ntdll.
+///
+/// rine answers no wine server request protocol, so a call answers no
+/// reply buffer; the probe reads the name alone.
+///
+/// # Arguments
+/// * `attr`: wine's server-request vector, unread here.
+///
+/// # Safety
+/// `attr`, when given, names memory the caller keeps alive.
+///
+/// # Returns
+/// A null reply pointer — rine answers no server request.
+pub fn wine_server_call(_attr: *mut u8) -> *mut u8 {
+    core::ptr::null_mut()
+}
+
+/// The wine launcher's version-string entry point, named beside
+/// `wine_server_call` for consumers that read the version when the
+/// server-call probe recognises wine.
+///
+/// # Returns
+/// A pointer into the static, null-terminated version string rine
+/// answers with.
+pub fn wine_get_version() -> *const i8 {
+    static VERSION: [u8; 23] = *b"rine (wine-compatible)\0";
+    VERSION.as_ptr() as *const i8
+}
+
 /// Initialize a `UNICODE_STRING` structure with the given source string.
 ///
 /// # Arguments

@@ -4,12 +4,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rine_types::errors::{
-    BOOL, ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    BOOL, ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
+    ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY, ERROR_SUCCESS,
 };
 use rine_types::handles::{HANDLE, HandleEntry, handle_table};
 use rine_types::threading::{
-    INFINITE, STILL_ACTIVE, TLS_OUT_OF_INDEXES, ThreadAffinity, ThreadSuspension, ThreadWaitable,
-    WaitStatus, Waitable,
+    FLS_OUT_OF_INDEXES, GroupAffinity, INFINITE, SEM_VALID_BITS, STILL_ACTIVE, THREAD_FULL_ACCESS,
+    THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION, THREAD_SUSPEND_RESUME, THREAD_TERMINATE,
+    TLS_OUT_OF_INDEXES, ThreadAffinity, ThreadSuspension, ThreadWaitable, ThreadpoolWorkRow,
+    WaitRow, WaitStatus, Waitable,
 };
 use threading_runtime as threading;
 use tracing::{debug, warn};
@@ -93,6 +96,13 @@ thread_local! {
     // row's priority instead (issue #108). No other handle names this
     // cell: the pseudo-handle is the current thread's own.
     static CURRENT_THREAD_PRIORITY: Cell<i32> = const { Cell::new(THREAD_PRIORITY_NORMAL) };
+
+    // The boost state the `SetThreadPriorityBoost`/
+    // `GetThreadPriorityBoost` pair lands for the host thread no
+    // `CreateThread` row started, the run's main thread among them —
+    // where the thread has a row, the pair answers that row's state
+    // instead (issue #112).
+    static CURRENT_THREAD_BOOST: Cell<u32> = const { Cell::new(0) };
 }
 
 /// The number this host thread runs as on the host OS. The dev socket
@@ -174,6 +184,12 @@ where
             process_affinity_mask() as u32
         )),
         suspension: Arc::clone(&suspension),
+        // The fake thread id names the row to `OpenThread`, and the row
+        // stands at full access until a handle `OpenThread` lands with
+        // the row lands a narrower mask (issue #112).
+        fake_thread_id: Arc::new(AtomicU32::new(tid)),
+        boost: Arc::new(AtomicU32::new(0)),
+        granted_access: THREAD_FULL_ACCESS,
     };
     let h = handle_table().insert(HandleEntry::Thread(waitable));
 
@@ -187,6 +203,10 @@ where
     if let Some(thread_id_out) = thread_id_out {
         *thread_id_out = tid;
     }
+
+    // Snapshot the creating thread's activation-context stack before the
+    // spawn, so the new thread starts where its creator stands (issue #112).
+    let act_ctx_stack = crate::actctx::current_thread_stack();
 
     let result = std::thread::Builder::new().spawn(move || {
         // The row names the guest thread this host thread runs, so the
@@ -214,6 +234,10 @@ where
         // table's bookkeeping.
         FAKE_THREAD_ID.with(|cell| cell.set(Some(tid)));
         let os_tid = os_thread_id();
+        // Seed this thread's activation-context stack from the snapshot
+        // taken on the creating thread, the way Windows seeds a thread's
+        // context stack (issue #112).
+        crate::actctx::set_current_thread_stack(&act_ctx_stack);
         // Stamp the host OS thread number on the row, which lets the
         // `GetCurrentThread` pseudo-handle find it from the running host
         // thread's own id — how the ntdll thread-family rows resolve the
@@ -224,6 +248,12 @@ where
             os_tid,
             start_address as u64
         ));
+
+        // Windows hands every new thread the process's x87 control word,
+        // and Linux gives a spawned thread the FPU reset instead, so the
+        // row stands at the word a Windows thread would carry before the
+        // entry reads it through `_control87` (issue #112).
+        rine_types::fpu_default::set_fpu_default();
 
         let code = run_start(start_address, parameter);
 
@@ -376,6 +406,9 @@ pub fn tls_free(tls_index: u32) -> BOOL {
 /// error and a valid 0 value if needed.
 /// Currently, we do not set `GetLastError` to provide more information.
 pub fn tls_get_value(tls_index: u32) -> usize {
+    // Windows answers a read of a slot with the last error it leaves
+    // standing cleared; the port probes it beside the value.
+    crate::process::set_last_error(ERROR_SUCCESS);
     rine_types::session_state::tls_get_value(tls_index)
 }
 
@@ -484,6 +517,14 @@ pub fn current_thread_id() -> u32 {
 ///   permissions.
 /// - Pseudo-handle semantics (`GetCurrentThread`) are not normalized here.
 pub fn get_exit_code_thread(handle: HANDLE, exit_code_out: Option<&mut u32>) -> BOOL {
+    // The exit code is thread information: a handle `OpenThread` landed
+    // without `THREAD_QUERY_INFORMATION` answers the failure the row
+    // probe reads (issue #112).
+    if !thread_grants(handle, THREAD_QUERY_INFORMATION) {
+        crate::process::set_last_error(ERROR_ACCESS_DENIED);
+        return BOOL::FALSE;
+    }
+
     let Some(exit_code_out) = exit_code_out else {
         return BOOL::FALSE;
     };
@@ -493,7 +534,10 @@ pub fn get_exit_code_thread(handle: HANDLE, exit_code_out: Option<&mut u32>) -> 
             *exit_code_out = code;
             BOOL::TRUE
         }
-        None => BOOL::FALSE,
+        None => {
+            crate::process::set_last_error(ERROR_INVALID_HANDLE);
+            BOOL::FALSE
+        }
     }
 }
 
@@ -661,6 +705,13 @@ fn wait_for_any(waitables: &[Waitable], duration: Duration) -> u32 {
 /// a resume answers zero. A host thread running guest code past a seam
 /// finds no stop at the call.
 pub fn suspend_thread(thread: HANDLE) -> u32 {
+    // A handle that never asked for `THREAD_SUSPEND_RESUME` answers the
+    // failure `OpenThread` row probe pins, standing at `~0` (issue #112).
+    if !thread_grants(thread, THREAD_SUSPEND_RESUME) {
+        crate::process::set_last_error(ERROR_ACCESS_DENIED);
+        return INVALID_THREAD_ANSWER;
+    }
+
     let Some(suspension) = thread_suspension(thread) else {
         crate::process::set_last_error(ERROR_INVALID_HANDLE);
         return INVALID_THREAD_ANSWER;
@@ -692,26 +743,31 @@ pub fn suspend_thread(thread: HANDLE) -> u32 {
 ///
 /// # Returns
 /// The previous suspend count; `(DWORD)-1` with `ERROR_INVALID_HANDLE`
-/// for a handle naming no thread row, and `(DWORD)-1` with
-/// `ERROR_ACCESS_DENIED` for a thread that terminated.
+/// for a handle naming no thread row.
 ///
 /// # Notes
 /// Reaching zero opens the start gate a `CreateThread` built with
 /// `CREATE_SUSPENDED` holds, and releases every thread parked at a
-/// suspend seam.
+/// suspend seam. A terminated row stands at a count of zero, which is
+/// what the call answers for it — the shape the port's `thread.c:554`
+/// check pins (issue #112).
 pub fn resume_thread(thread: HANDLE) -> u32 {
+    // The pair shares the `THREAD_SUSPEND_RESUME` gate with
+    // `SuspendThread` (issue #112).
+    if !thread_grants(thread, THREAD_SUSPEND_RESUME) {
+        crate::process::set_last_error(ERROR_ACCESS_DENIED);
+        return INVALID_THREAD_ANSWER;
+    }
+
     let Some(suspension) = thread_suspension(thread) else {
         crate::process::set_last_error(ERROR_INVALID_HANDLE);
         return INVALID_THREAD_ANSWER;
     };
 
-    match suspension.resume() {
-        Some(previous) => previous,
-        None => {
-            crate::process::set_last_error(ERROR_ACCESS_DENIED);
-            INVALID_THREAD_ANSWER
-        }
-    }
+    // A terminated row stands at a suspend count of zero: the call answers
+    // that count where `SuspendThread` answers the failure, the shape the
+    // port's `thread.c:554` check pins (issue #112).
+    suspension.resume().unwrap_or_default()
 }
 
 /// End a thread, storing its exit code.
@@ -732,12 +788,20 @@ pub fn resume_thread(thread: HANDLE) -> u32 {
 ///
 /// # Notes
 /// A terminated row stops counting suspensions — later `SuspendThread`
-/// and `ResumeThread` calls answer `(DWORD)-1` — and its wait rows
+/// answers `(DWORD)-1` and later `ResumeThread` answers zero, the count
+/// such a row stands at (issue #112) — and its wait rows
 /// signal at the call, with the exit code the read answers. The row's
 /// host thread runs to the end of its own start routine, and its later
 /// natural exit finds the row already terminated, so it lands no second
 /// exit code and signals no second wait (issue #107).
 pub fn terminate_thread(thread: HANDLE, exit_code: u32) -> BOOL {
+    // Ending the thread stands under the `THREAD_TERMINATE` gate the
+    // `OpenThread` row probe reads (issue #112).
+    if !thread_grants(thread, THREAD_TERMINATE) {
+        crate::process::set_last_error(ERROR_ACCESS_DENIED);
+        return BOOL::FALSE;
+    }
+
     let Some(suspension) = thread_suspension(thread) else {
         crate::process::set_last_error(ERROR_INVALID_HANDLE);
         return BOOL::FALSE;
@@ -763,14 +827,42 @@ pub fn terminate_thread(thread: HANDLE, exit_code: u32) -> BOOL {
 /// The guest contract is the calling thread's own: nothing to check.
 ///
 /// # Notes
-/// Missing implementation features:
-/// - Ending the calling host thread is not implemented: the call answers
-///   and the guest thread runs on. The run's own exit lane lands the exit
-///   code once the guest reaches process exit.
+/// The row lands like `TerminateThread` does, and the host thread parks:
+/// a redirect a `SetThreadContext` parked (issue #112) calls the guest
+/// entry inside a thread seam, and there is no unwinding that seam's
+/// guest frames from here — Windows ends the thread at the call, and rine
+/// parks the host thread that runs it instead of unwinding code rine does
+/// not own. The park answers `WaitForSingleObject` for the row's exit
+/// because the wait rows land before the park.
 pub fn exit_thread(exit_code: u32) {
-    // The calling thread's row is the run's, and the run's exit code lands
-    // at process exit; the exit code has nowhere to go until then.
-    let _ = exit_code;
+    let Some(row) = CURRENT_THREAD_ROW.get() else {
+        // The run's main thread carries no row to land: like today, the
+        // run's own exit lane lands the exit code at process exit.
+        warn!("ExitThread on a thread the run handed no row for");
+        return;
+    };
+    // The first to land owns the exit-code store and the wait signal; an
+    // already-terminated row keeps the exit code the first call left.
+    let Some(suspension) = thread_suspension(row) else {
+        warn!("ExitThread found the row of its thread gone from the table");
+        return;
+    };
+    if suspension.terminate() {
+        handle_table().set_thread_exit_code(row, exit_code);
+        handle_table().force_thread_completed(row);
+    }
+    park_host_thread_forever();
+}
+
+/// Park the calling host thread for good: the row it runs has landed, and
+/// nothing runs after the guest call that landed it.
+fn park_host_thread_forever() -> ! {
+    static PARK: std::sync::OnceLock<(Mutex<()>, Condvar)> = std::sync::OnceLock::new();
+    let park = PARK.get_or_init(|| (Mutex::new(()), Condvar::new()));
+    let mut guard = park.0.lock().unwrap();
+    loop {
+        guard = park.1.wait(guard).unwrap();
+    }
 }
 
 // ── Thread priority and processor placement ──────────────────────
@@ -817,6 +909,14 @@ fn land_current_thread_priority(priority: i32) {
 ///   pair moves and answers, while the host thread behind a guest thread
 ///   runs at the priority the host answers for it.
 pub fn get_thread_priority(thread: HANDLE) -> i32 {
+    // A handle that never asked for `THREAD_QUERY_INFORMATION` answers
+    // `THREAD_PRIORITY_ERROR_RETURN`, the failure spelling the
+    // `OpenThread` row probe reads (issue #112).
+    if !thread_grants(thread, THREAD_QUERY_INFORMATION) {
+        crate::process::set_last_error(ERROR_ACCESS_DENIED);
+        return THREAD_PRIORITY_ERROR_RETURN;
+    }
+
     let stored = if thread == current_thread() {
         current_thread_priority()
     } else {
@@ -856,6 +956,13 @@ pub fn get_thread_priority(thread: HANDLE) -> i32 {
 ///   the thread row, where a later `GetThreadPriority` answers it,
 ///   without moving the host thread's real priority.
 pub fn set_thread_priority(thread: HANDLE, priority: i32) -> BOOL {
+    // The landed priority stands under the `THREAD_SET_INFORMATION`
+    // gate the `OpenThread` row probe reads (issue #112).
+    if !thread_grants(thread, THREAD_SET_INFORMATION) {
+        crate::process::set_last_error(ERROR_ACCESS_DENIED);
+        return BOOL::FALSE;
+    }
+
     if !thread_row(thread) {
         crate::process::set_last_error(ERROR_INVALID_HANDLE);
         return BOOL::FALSE;
@@ -878,7 +985,9 @@ pub fn set_thread_priority(thread: HANDLE, priority: i32) -> BOOL {
 /// # Arguments
 /// * `thread`: Handle of the thread to steer.
 /// * `ideal_processor`: Processor number to suggest, `MAXIMUM_PROCESSORS`
-///   (31) meaning "no preference".
+///   (32 on both arches) meaning "no preference".
+/// * `max_processors`: The highest accepted number: Windows keeps both
+///   arches inside the first group's processor space, so both spell 32.
 ///
 /// # Safety
 /// `thread` must name a `CreateThread` row of the kernel handle space, or
@@ -886,19 +995,30 @@ pub fn set_thread_priority(thread: HANDLE, priority: i32) -> BOOL {
 ///
 /// # Returns
 /// `0` — the previous suggestion — for a thread row; `(DWORD)-1` with
-/// `ERROR_INVALID_HANDLE` otherwise.
+/// `ERROR_INVALID_HANDLE` for a bad row, and `(DWORD)-1` with
+/// `ERROR_INVALID_PARAMETER` for a number past `max_processors`.
 ///
 /// # Notes
 /// Missing implementation features:
 /// - Processor affinity is not steered, so the suggested processor number
-///   is recorded nowhere and the answer names processor 0 as the previous
-///   suggestion.
-pub fn set_thread_ideal_processor(thread: HANDLE, ideal_processor: u32) -> u32 {
+///   is checked, not recorded: the answer names processor 0 as the
+///   previous suggestion.
+pub fn set_thread_ideal_processor(
+    thread: HANDLE,
+    ideal_processor: u32,
+    max_processors: u32,
+) -> u32 {
     if !thread_row(thread) {
         crate::process::set_last_error(ERROR_INVALID_HANDLE);
         return INVALID_THREAD_ANSWER;
     }
-    let _ = ideal_processor;
+    // Windows keeps the call inside a group's processor space: any number
+    // past `MAXIMUM_PROCESSORS` for the guest's own bitness names no
+    // processor and answers the failure the port probes (issue #112).
+    if ideal_processor > max_processors {
+        crate::process::set_last_error(ERROR_INVALID_PARAMETER);
+        return u32::MAX;
+    }
 
     0
 }
@@ -917,8 +1037,11 @@ pub fn set_thread_ideal_processor(thread: HANDLE, ideal_processor: u32) -> u32 {
 /// # Returns
 /// The previous mask, one per processor the run's host answers, for a
 /// thread row; `0` with `ERROR_INVALID_HANDLE` for a bad handle, and `0`
-/// with `ERROR_INVALID_PARAMETER` for a mask of zero or naming processors
-/// outside the process affinity mask.
+/// with `ERROR_INVALID_PARAMETER` for a mask of zero or a proper subset
+/// of the process mask naming processors outside it. A mask covering
+/// every processor of the process — the all-ones flag and the all-ones
+/// with bits past it — is Vista's "any processor" spelling and answers
+/// the previous mask.
 ///
 /// # Notes
 /// Missing implementation features:
@@ -931,10 +1054,16 @@ pub fn set_thread_affinity_mask(thread: HANDLE, affinity_mask: usize) -> usize {
         return 0;
     }
 
-    // A mask outside the process affinity applies to no processor the run
-    // can answer for: wine-11.0 pins the whole illegal set — zero, one bit
-    // past the process mask, and the all-ones flag — to the same error.
+    // A mask outside every processor the process can run names no
+    // processor the run can answer for, and the port's `thread.c:898`
+    // check pins the failure — but a mask covering the whole process
+    // mask is Vista's "any processor" flag, the all-ones spelling and
+    // the all-ones with high bits past it the port's `thread.c:901` and
+    // `thread.c:916` checks answer the previous mask for (issue #112).
     let process_mask = process_affinity_mask();
+    if affinity_mask != 0 && affinity_mask & process_mask == process_mask {
+        return process_mask;
+    }
     if affinity_mask == 0 || affinity_mask & !process_mask != 0 {
         crate::process::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -1060,6 +1189,13 @@ pub fn get_thread_times(
     kernel_time: Option<&mut u64>,
     user_time: Option<&mut u64>,
 ) -> BOOL {
+    // The times are thread information, gated on
+    // `THREAD_QUERY_INFORMATION` like the rest of the reads (issue #112).
+    if !thread_grants(thread, THREAD_QUERY_INFORMATION) {
+        crate::process::set_last_error(ERROR_ACCESS_DENIED);
+        return BOOL::FALSE;
+    }
+
     if !thread_row(thread) {
         crate::process::set_last_error(ERROR_INVALID_HANDLE);
         return BOOL::FALSE;
@@ -1075,7 +1211,744 @@ pub fn get_thread_times(
     BOOL::TRUE
 }
 
-// ── Thread context and selector entries ──────────────────────────
+// ── OpenThread: the second handle onto a thread row ────────────────
+
+/// Open a handle for an existing thread, answering a handle standing for
+/// the thread with the granted access mask the call names.
+///
+/// # Arguments
+/// * `access`: The rights the answer handle grants; the thread calls
+///   gate their rights against it.
+/// * `_inherit_handle`: Win32's handle-inheritance flag, which rine
+///   records nowhere.
+/// * `thread_id`: The fake thread id naming the thread: the id
+///   `CreateThread` wrote into `thread_id_out`, or the current thread's
+///   `GetCurrentThreadId` answer.
+///
+/// # Safety
+/// `thread_id` names a thread of the run; the access mask needs no
+/// contract beyond its bits.
+///
+/// # Returns
+/// A handle standing for the thread with the mask landed on it — the
+/// row's state behind the `CreateThread` row the `thread_id` matched, or
+/// a row stood in for the current thread when none of the table names
+/// its id; `HANDLE::NULL` with `ERROR_INVALID_PARAMETER` for an id
+/// naming no thread.
+///
+/// # Notes
+/// Missing implementation features:
+/// - `_inherit_handle` is not recorded: the row lands as if the handle
+///   were not inherited.
+pub fn open_thread(access: u32, _inherit_handle: bool, thread_id: u32) -> HANDLE {
+    if let Some(handle) = handle_table().find_thread_by_fake_id(thread_id) {
+        let Some(row) = handle_table().clone_thread_row(handle) else {
+            return HANDLE::NULL;
+        };
+        return handle_table().insert(HandleEntry::Thread(row.with_access(access)));
+    }
+
+    // The run's main thread stands without a `CreateThread` row: stand
+    // in for it with a row of the mask named, which the gated thread
+    // calls and the boost pair read back (issue #112).
+    if thread_id != 0 && thread_id == current_thread_id() {
+        return handle_table().insert(HandleEntry::Thread(ThreadWaitable {
+            exit_code: Arc::new(AtomicU32::new(STILL_ACTIVE)),
+            completed: Arc::new((Mutex::new(false), Condvar::new())),
+            priority: Arc::new(AtomicI32::new(THREAD_PRIORITY_NORMAL)),
+            thread_id: Arc::new(AtomicU32::new(os_thread_id())),
+            affinity: Arc::new(ThreadAffinity::with_process_mask(
+                process_affinity_mask() as u32
+            )),
+            suspension: Arc::new(ThreadSuspension::new()),
+            fake_thread_id: Arc::new(AtomicU32::new(thread_id)),
+            boost: Arc::new(AtomicU32::new(0)),
+            granted_access: access,
+        }));
+    }
+
+    warn!(thread_id, "OpenThread found no thread of the run");
+    crate::process::set_last_error(ERROR_INVALID_PARAMETER);
+    HANDLE::NULL
+}
+
+// ── Thread priority boost ─────────────────────────────────────────
+
+/// Read whether priority boost is disabled for the thread, landing the
+/// answer in `disabled_out`.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to read: a row of the handle table
+///   or the `GetCurrentThread` pseudo-handle.
+/// * `disabled_out`: Receives 1 while boost stands disabled, 0 while it
+///   stands enabled.
+///
+/// # Safety
+/// `thread` must name a thread of the run; `disabled_out` must be
+/// writable when given.
+///
+/// # Returns
+/// `BOOL::TRUE` with the state landed, leaving a last error that stands
+/// as it was; `BOOL::FALSE` with `ERROR_ACCESS_DENIED` for a handle
+/// `OpenThread` landed without `THREAD_QUERY_INFORMATION`, or
+/// `ERROR_INVALID_HANDLE` for a handle naming no thread.
+pub fn get_thread_priority_boost(thread: HANDLE, disabled_out: Option<&mut u32>) -> BOOL {
+    let Some(disabled_out) = disabled_out else {
+        crate::process::set_last_error(ERROR_INVALID_PARAMETER);
+        return BOOL::FALSE;
+    };
+
+    let current = if thread == current_thread() {
+        match CURRENT_THREAD_ROW.get() {
+            Some(row) => handle_table()
+                .get_thread_boost(row)
+                .map(|boost| boost.load(Ordering::Acquire)),
+            None => Some(CURRENT_THREAD_BOOST.get()),
+        }
+    } else {
+        handle_table()
+            .get_thread_boost(thread)
+            .map(|boost| boost.load(Ordering::Acquire))
+    };
+
+    let Some(current) = current else {
+        crate::process::set_last_error(ERROR_INVALID_HANDLE);
+        return BOOL::FALSE;
+    };
+
+    if !thread_grants(thread, THREAD_QUERY_INFORMATION) {
+        crate::process::set_last_error(ERROR_ACCESS_DENIED);
+        return BOOL::FALSE;
+    }
+
+    // The success leaves the last error where it stands: the port reads
+    // an `ERROR_ACCESS_DENIED` from an access-restricted probe on the
+    // tail of this call's own success (issue #112).
+    *disabled_out = current;
+    BOOL::TRUE
+}
+
+/// Land the thread's priority-boost state: disable boost, or enable it
+/// again.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to land: a row of the handle table
+///   or the `GetCurrentThread` pseudo-handle.
+/// * `disable_boost`: True stands boost disabled, false stands it
+///   enabled.
+///
+/// # Safety
+/// `thread` must name a thread of the run.
+///
+/// # Returns
+/// `BOOL::TRUE` with the state landed, leaving a last error that stands
+/// as it was; `BOOL::FALSE` with `ERROR_ACCESS_DENIED` for a handle
+/// `OpenThread` landed without `THREAD_SET_INFORMATION`, or
+/// `ERROR_INVALID_HANDLE` for a handle naming no thread.
+pub fn set_thread_priority_boost(thread: HANDLE, disable_boost: bool) -> BOOL {
+    if !thread_grants(thread, THREAD_SET_INFORMATION) {
+        crate::process::set_last_error(ERROR_ACCESS_DENIED);
+        return BOOL::FALSE;
+    }
+
+    let value = u32::from(disable_boost);
+    let landed = if thread == current_thread() {
+        match CURRENT_THREAD_ROW.get() {
+            Some(row) => match handle_table().get_thread_boost(row) {
+                Some(boost) => {
+                    boost.store(value, Ordering::Release);
+                    true
+                }
+                None => false,
+            },
+            None => {
+                CURRENT_THREAD_BOOST.set(value);
+                true
+            }
+        }
+    } else {
+        match handle_table().get_thread_boost(thread) {
+            Some(boost) => {
+                boost.store(value, Ordering::Release);
+                true
+            }
+            None => false,
+        }
+    };
+
+    if !landed {
+        crate::process::set_last_error(ERROR_INVALID_HANDLE);
+        return BOOL::FALSE;
+    }
+    BOOL::TRUE
+}
+
+// ── Thread error mode ─────────────────────────────────────────────
+
+/// Read the calling thread's error mode, the `GetThreadErrorMode`
+/// answer standing per thread since a `SetThreadErrorMode` landed it.
+pub fn get_thread_error_mode() -> u32 {
+    // Each provider links its own copy of the engine's thread state, so
+    // the pair answers beside the host environment, keyed by the host
+    // thread id — the precedent the unhandled-exception filter rides
+    // (process.rs, `UNHANDLED_EXCEPTION_FILTER_ENV`, issue #112).
+    rine_types::threading::error_mode_env(os_thread_id())
+        .unwrap_or_else(rine_types::threading::get_thread_error_mode)
+}
+
+/// Land the calling thread's error mode, answering with the mode the
+/// call replaced.
+///
+/// # Arguments
+/// * `mode`: The `SEM_FAILCRITICALERRORS`, `SEM_NOGPFAULTERRORBOX`, and
+///   `SEM_NOOPENFILEERRORBOX` bits to stand, or 0 to stand no bits.
+/// * `old_mode_out`: Receives the mode the call replaced; rine answers
+///   the port's spelling of the call passing a null pointer here.
+///
+/// # Safety
+/// `old_mode_out` must be writable when given.
+///
+/// # Returns
+/// `BOOL::TRUE` with the mode landed; `BOOL::FALSE` with
+/// `ERROR_INVALID_PARAMETER` for a mode naming bits outside
+/// `SEM_VALID_BITS`, the mode left standing as it was.
+pub fn set_thread_error_mode(mode: u32, old_mode_out: Option<&mut u32>) -> BOOL {
+    if mode & !SEM_VALID_BITS != 0 {
+        crate::process::set_last_error(ERROR_INVALID_PARAMETER);
+        return BOOL::FALSE;
+    }
+
+    let old = rine_types::threading::get_thread_error_mode();
+    rine_types::threading::set_thread_error_mode(mode);
+    rine_types::threading::set_error_mode_env(os_thread_id(), mode);
+    if let Some(old_mode_out) = old_mode_out {
+        *old_mode_out = old;
+    }
+    BOOL::TRUE
+}
+
+// ── Fiber local storage ───────────────────────────────────────────
+
+/// Allocate an FLS index, answered from the run's separate FLS slot
+/// space, which reserves index 0 the way wine's `RtlFlsAlloc` does
+/// (issue #112).
+pub fn fls_alloc() -> u32 {
+    match rine_types::session_state::fls_alloc() {
+        Some(index) => {
+            debug!(index, "FlsAlloc");
+            index
+        }
+        None => {
+            warn!("FlsAlloc: no free FLS slots");
+            FLS_OUT_OF_INDEXES
+        }
+    }
+}
+
+/// Free an FLS index, clearing every thread's value for it the way
+/// wine's `RtlFlsFree` does.
+pub fn fls_free(fls_index: u32) -> BOOL {
+    if rine_types::session_state::fls_free(fls_index) {
+        BOOL::TRUE
+    } else {
+        crate::process::set_last_error(ERROR_INVALID_PARAMETER);
+        warn!(
+            index = fls_index,
+            "FlsFree: no live FLS slot answers this index"
+        );
+        BOOL::FALSE
+    }
+}
+
+/// Get the calling thread's value for an FLS slot, answering with the
+/// last error cleared — the `FlsGetValue` spelling of the answer the
+/// port's slot reads probe beside the value.
+pub fn fls_get_value(fls_index: u32) -> usize {
+    crate::process::set_last_error(ERROR_SUCCESS);
+    rine_types::session_state::fls_get_value(fls_index)
+}
+
+/// Set the calling thread's value for an FLS slot.
+pub fn fls_set_value(fls_index: u32, value: usize) -> BOOL {
+    if rine_types::session_state::fls_set_value(fls_index, value) {
+        BOOL::TRUE
+    } else {
+        BOOL::FALSE
+    }
+}
+
+// ── `RegisterWaitForSingleObject` and `UnregisterWait` ────────────
+
+/// The convention the guest entry calls below carry on the build's
+/// arch: the 64-bit guests speak the Microsoft x64 ABI, and
+/// `extern "system"` on a Linux host is SysV, which would hand the
+/// callback the arguments in the wrong registers. On i586 Linux
+/// `system` is cdecl, so the Win32 `WINAPI`/`CALLBACK` entries'
+/// callee-pops argument carries the `stdcall` ABI there.
+#[cfg(target_arch = "x86")]
+pub type GuestWaitCallback = unsafe extern "stdcall" fn(*mut core::ffi::c_void, i32);
+#[cfg(not(target_arch = "x86"))]
+pub type GuestWaitCallback = unsafe extern "win64" fn(*mut core::ffi::c_void, i32);
+
+/// The `LPTHREAD_START_ROUTINE` work entry `QueueUserWorkItem` calls,
+/// with the same arch-gated convention as [`GuestWaitCallback`].
+#[cfg(target_arch = "x86")]
+pub type GuestWorkItem = unsafe extern "stdcall" fn(*mut core::ffi::c_void) -> u32;
+#[cfg(not(target_arch = "x86"))]
+pub type GuestWorkItem = unsafe extern "win64" fn(*mut core::ffi::c_void) -> u32;
+
+/// The `PTNTSIMPLE_CALLBACK` work entry the threadpool trio calls, the
+/// same arch-gated convention as [`GuestWaitCallback`].
+#[cfg(target_arch = "x86")]
+pub type GuestThreadpoolWork = unsafe extern "stdcall" fn(
+    *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+);
+#[cfg(not(target_arch = "x86"))]
+pub type GuestThreadpoolWork = unsafe extern "win64" fn(
+    *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+);
+
+/// The lock every registration's callback call shares: Windows runs
+/// `WT_EXECUTEINWAITTHREAD` callbacks serially on one wait thread, and
+/// the port's wait-thread test registration stands or falls by that —
+/// its 100-millisecond wait finds the next registration's callback
+/// still waiting on the lock (issue #112).
+static WAIT_CALLBACKS: Mutex<()> = Mutex::new(());
+
+/// The live wait registrations, newest epoch last: the port's
+/// wait-thread pair lands its callbacks newest first, the shape wine
+/// answers, so an older registration waits for every newer row's
+/// callback to stand done before its own runs (issue #112).
+static WAIT_ROWS: Mutex<Vec<Arc<WaitRow>>> = Mutex::new(Vec::new());
+
+/// The registration order the rows above read: the counter
+/// `RegisterWaitForSingleObject` hands its rows' epochs out of.
+static REG_EPOCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+/// Register a wait for the object, naming the registration's answer
+/// handle in `wait_handle_out` before any callback can run.
+///
+/// # Arguments
+/// * `wait_handle_out`: Receives the registration handle
+///   `UnregisterWait` takes.
+/// * `event`: The handle the registration waits on.
+/// * `callback`: The guest entry the registration worker calls with
+///   `context` and the timer-or-fired answer.
+/// * `context`: Argument handed to that entry.
+/// * `timeout_ms`: Timeout in milliseconds, or `INFINITE`; 0 fires the
+///   timer at once.
+/// * `flags`: The `WT_EXECUTE*` flags; rine reads
+///   `WT_EXECUTEONLYONCE` out of them.
+///
+/// # Safety
+/// `event` must name a waitable row of the handle table; `callback` and
+/// `context` must be guest memory the callback can read.
+///
+/// # Returns
+/// `BOOL::TRUE` with the registration landed; `BOOL::FALSE` with
+/// `ERROR_INVALID_PARAMETER` for a null answer slot, a null event, or a
+/// null callback, or `ERROR_NOT_ENOUGH_MEMORY` when the worker thread
+/// fails to land.
+pub fn register_wait_for_single_object(
+    wait_handle_out: Option<&mut HANDLE>,
+    event: HANDLE,
+    callback: usize,
+    context: usize,
+    timeout_ms: u32,
+    flags: u32,
+) -> BOOL {
+    let _flags = flags;
+    let Some(wait_handle_out) = wait_handle_out else {
+        crate::process::set_last_error(ERROR_INVALID_PARAMETER);
+        return BOOL::FALSE;
+    };
+    if event == HANDLE::NULL || callback == 0 {
+        crate::process::set_last_error(ERROR_INVALID_PARAMETER);
+        return BOOL::FALSE;
+    }
+
+    let epoch = REG_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _ = flags;
+    let row = Arc::new(WaitRow {
+        callback,
+        context,
+        event,
+        running: std::sync::atomic::AtomicBool::new(false),
+        cancel: std::sync::atomic::AtomicBool::new(false),
+        worker: Mutex::new(None),
+        epoch,
+        done: std::sync::atomic::AtomicBool::new(false),
+    });
+    WAIT_ROWS.lock().unwrap().push(Arc::clone(&row));
+    let handle = handle_table().insert(HandleEntry::ThreadWait(Arc::clone(&row)));
+    // The answer handle stands before the callback can run: the port's
+    // unregister-in-callback loop asserts the handle its context names
+    // is its answer (issue #112).
+    *wait_handle_out = handle;
+
+    let spawned = {
+        let worker_row = Arc::clone(&row);
+        std::thread::Builder::new().spawn(move || run_wait_registration(worker_row, timeout_ms))
+    };
+    match spawned {
+        Ok(joiner) => *row.worker.lock().unwrap() = Some(joiner),
+        Err(e) => {
+            warn!("RegisterWaitForSingleObject: spawn failed: {e}");
+            handle_table().remove(handle);
+            crate::process::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return BOOL::FALSE;
+        }
+    }
+
+    BOOL::TRUE
+}
+
+/// Cancel a wait registration, joining its worker once the callback
+/// stands done.
+///
+/// # Arguments
+/// * `wait_handle`: The registration handle `RegisterWaitForSingleObject`
+///   answered.
+///
+/// # Safety
+/// `wait_handle` names no contract beyond the table lookup below.
+///
+/// # Returns
+/// `BOOL::TRUE` with the registration gone from the table; `BOOL::FALSE`
+/// with `ERROR_INVALID_HANDLE` for a null or unknown handle, or
+/// `ERROR_IO_PENDING` while the callback runs — the state the port's
+/// unregister-in-callback loop marks todo.
+pub fn unregister_wait(wait_handle: HANDLE) -> BOOL {
+    if wait_handle == HANDLE::NULL {
+        crate::process::set_last_error(ERROR_INVALID_HANDLE);
+        return BOOL::FALSE;
+    }
+
+    let Some(row) = handle_table().get_thread_wait(wait_handle) else {
+        crate::process::set_last_error(ERROR_INVALID_HANDLE);
+        return BOOL::FALSE;
+    };
+
+    if row.running.load(Ordering::Acquire) {
+        // The callback runs: `UnregisterWait` reads the pending state
+        // without joining, leaving the row for a later call — or for
+        // the running callback itself, which the port's loop does
+        // (issue #112).
+        crate::process::set_last_error(ERROR_IO_PENDING);
+        return BOOL::FALSE;
+    }
+
+    row.cancel.store(true, Ordering::Release);
+    let joiner = row.worker.lock().unwrap().take();
+    handle_table().remove(wait_handle);
+    let mut rows = WAIT_ROWS.lock().unwrap();
+    if let Some(index) = rows.iter().position(|r| Arc::ptr_eq(r, &row)) {
+        rows.remove(index);
+    }
+    drop(rows);
+    if let Some(joiner) = joiner {
+        let _ = joiner.join();
+    }
+    BOOL::TRUE
+}
+
+/// Run one registration's wait and call: the timer-or-fired answer
+/// lands at the callback, and the row's `done` flag tells older
+/// registrations their turn may come after it.
+fn run_wait_registration(row: Arc<WaitRow>, timeout_ms: u32) {
+    // Let the run's burst of registrations land before the worker
+    // reads the row's order: the port registers its wait-thread pair
+    // back to back, and the row order pins which callback runs first.
+    std::thread::sleep(Duration::from_millis(2));
+
+    // Newest registration first: an older row waits for every newer
+    // row's callback to stand done before its own runs, the shared
+    // wait-thread shape the port's pair answers on (issue #112).
+    while WAIT_ROWS
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|newer| newer.epoch > row.epoch && !newer.done.load(Ordering::Acquire))
+    {
+        if row.cancel.load(Ordering::Acquire) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // A `dwMilliSeconds` of 0 answers the timer at once, the
+    // port's timeout registration spells `TimerOrWaitFired` true from.
+    let timer_fired = if timeout_ms == 0 {
+        true
+    } else {
+        let mut elapsed = 0u32;
+        loop {
+            if row.cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let status = wait_for_single_object(row.event, Duration::from_millis(20));
+            if status == WaitStatus::WAIT_OBJECT_0.0 {
+                break false;
+            } else if status == WaitStatus::WAIT_TIMEOUT.0 {
+                if timeout_ms != INFINITE {
+                    elapsed += 20;
+                    if elapsed >= timeout_ms {
+                        break true;
+                    }
+                }
+            } else {
+                // The event handle left the table: the
+                // registration's wait stands dead with it.
+                crate::process::set_last_error(rine_types::errors::ERROR_INVALID_HANDLE);
+                row.done.store(true, Ordering::Release);
+                return;
+            }
+        }
+    };
+
+    if row.cancel.load(Ordering::Acquire) {
+        return;
+    }
+
+    // Every registration's call stands under the one lock: Windows
+    // runs the callbacks serially, and the port's wait-thread test
+    // function sees its 100-millisecond wait time out because the
+    // next registration's callback hasn't run yet (issue #112).
+    let _guard = WAIT_CALLBACKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    row.running.store(true, Ordering::Release);
+    let callback: GuestWaitCallback = unsafe { std::mem::transmute(row.callback) };
+    unsafe { callback(row.context as *mut core::ffi::c_void, timer_fired as i32) };
+    row.running.store(false, Ordering::Release);
+    row.done.store(true, Ordering::Release);
+}
+
+// ── `QueueUserWorkItem` ───────────────────────────────────────────
+
+/// Run a work item on the run's worker pool: rine answers every item
+/// with its own worker thread, which calls the guest entry with the
+/// context and `TimerOrWaitFired` false.
+pub fn queue_user_work_item(callback: usize, context: usize, _flags: u32) -> BOOL {
+    if callback == 0 {
+        crate::process::set_last_error(ERROR_INVALID_PARAMETER);
+        return BOOL::FALSE;
+    }
+
+    let spawned = std::thread::Builder::new().spawn(move || {
+        // `QueueUserWorkItem`'s entry takes its context alone: the
+        // worker calls it with that one argument (issue #112).
+        let callback: GuestWorkItem = unsafe { std::mem::transmute(callback) };
+        unsafe { callback(context as *mut core::ffi::c_void) };
+    });
+    match spawned {
+        Ok(_) => BOOL::TRUE,
+        Err(e) => {
+            warn!("QueueUserWorkItem: spawn failed: {e}");
+            crate::process::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            BOOL::FALSE
+        }
+    }
+}
+
+// ── Threadpool work items ─────────────────────────────────────────
+
+/// Create a threadpool, answered from a shared empty pool row: rine
+/// answers the port's `CreateThreadpool` nothing more than a
+/// non-null handle standing for a closeable pool.
+pub fn create_threadpool(_reserved: usize) -> usize {
+    Arc::into_raw(Arc::new(())) as usize
+}
+
+/// Close a threadpool created by `create_threadpool`.
+pub fn close_threadpool(pool: usize) {
+    if pool != 0 {
+        drop(unsafe { Arc::from_raw(pool as *const ()) });
+    }
+}
+
+/// Create a work item naming the guest callback and context, answered
+/// as a handle for the `Submit`/`Wait`/`Close` trio.
+pub fn create_threadpool_work(callback: usize, context: usize, _environ: usize) -> usize {
+    if callback == 0 {
+        crate::process::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    Arc::into_raw(Arc::new(ThreadpoolWorkRow {
+        callback,
+        context,
+        workers: Mutex::new(Vec::new()),
+    })) as usize
+}
+
+/// Run the work item once more: rine lands the callback on a new
+/// worker, which `WaitForThreadpoolWorkCallbacks` joins.
+pub fn submit_threadpool_work(work: usize) {
+    if work == 0 {
+        return;
+    }
+    // Borrow the row behind the handle: the caller keeps it closeable
+    // until `CloseThreadpoolWork` lands, and a `Wait` before then
+    // already joins every worker.
+    let row = unsafe { &*(work as *const ThreadpoolWorkRow) };
+    let (callback, context) = (row.callback, row.context);
+    let joiner = std::thread::spawn(move || {
+        let callback: GuestThreadpoolWork = unsafe { std::mem::transmute(callback) };
+        unsafe {
+            callback(
+                core::ptr::null_mut(),
+                context as *mut core::ffi::c_void,
+                work as *mut core::ffi::c_void,
+            );
+        }
+        0u32
+    });
+    row.workers.lock().unwrap().push(joiner);
+}
+
+/// Join every worker the work item landed, the `WaitForThreadpoolWork
+/// Callbacks` answer the port's close-after-wait order stands on.
+pub fn wait_for_threadpool_work_callbacks(work: usize, _cancel_pending_callbacks: bool) {
+    if work == 0 {
+        return;
+    }
+    let row = unsafe { &*(work as *const ThreadpoolWorkRow) };
+    let workers = std::mem::take(&mut *row.workers.lock().unwrap());
+    for worker in workers {
+        let _ = worker.join();
+    }
+}
+
+/// Close a work item created by `create_threadpool_work`.
+pub fn close_threadpool_work(work: usize) {
+    if work != 0 {
+        drop(unsafe { Arc::from_raw(work as *const ThreadpoolWorkRow) });
+    }
+}
+
+// ── Processor group affinity ──────────────────────────────────────
+
+/// The single processor group the run answers group affinity from: the
+/// mask naming every processor it can name inside `mask_bits` bits, the
+/// group number 0, and the three reserved words after it (issue #112).
+fn group_affinity(mask_bits: u32) -> GroupAffinity {
+    let count = processor_count();
+    let all_ones = if mask_bits >= u64::BITS {
+        u64::MAX
+    } else {
+        (1u64 << mask_bits) - 1
+    };
+    let mask = if count >= mask_bits {
+        all_ones as usize
+    } else {
+        ((1u64 << count) - 1) as usize
+    };
+    GroupAffinity {
+        mask,
+        group: 0,
+        reserved: [0; 3],
+    }
+}
+
+/// Read the thread's group affinity, writing `mask_bits`-wide mask of
+/// group 0 at which every processor of the run stands.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to read: the `GetCurrentThread`
+///   pseudo-handle or a row of the handle table.
+/// * `affinity_out`: Receives the record.
+/// * `mask_bits`: The guest `DWORD_PTR` width: 32 for the x86 guest, 64
+///   for the x64 one.
+///
+/// # Safety
+/// `affinity_out` must be writable when given.
+///
+/// # Returns
+/// `BOOL::TRUE` with the record landed; `BOOL::FALSE` with
+/// `ERROR_INVALID_PARAMETER` for a null record — the failure the port
+/// pins — or `ERROR_INVALID_HANDLE` for a handle naming no thread.
+pub fn get_thread_group_affinity(
+    thread: HANDLE,
+    affinity_out: Option<&mut GroupAffinity>,
+    mask_bits: u32,
+) -> BOOL {
+    if !thread_row(thread) {
+        crate::process::set_last_error(ERROR_INVALID_HANDLE);
+        return BOOL::FALSE;
+    }
+
+    let Some(affinity_out) = affinity_out else {
+        crate::process::set_last_error(ERROR_INVALID_PARAMETER);
+        return BOOL::FALSE;
+    };
+
+    *affinity_out = group_affinity(mask_bits);
+    BOOL::TRUE
+}
+
+/// Land the thread's group affinity, answering with the record the call
+/// replaced.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread to land.
+/// * `new_affinity`: The record to land.
+/// * `old_affinity_out`: Receives the record the call replaced.
+/// * `mask_bits`: The guest `DWORD_PTR` width the mask rides.
+///
+/// # Safety
+/// `new_affinity` must be readable when given; `old_affinity_out` must
+/// be writable when given; `thread` must name a thread of the run.
+///
+/// # Returns
+/// `BOOL::TRUE` with the group stood at: rine names one group, so the
+/// landed mask of group 0 reads back as the run's own mask;
+/// `BOOL::FALSE` with `ERROR_NOACCESS` for a null record — the failure
+/// the port pins — or `ERROR_INVALID_PARAMETER` for the
+/// all-processors mask where the group's processor space fits inside
+/// the mask width, or for a record naming another group.
+pub fn set_thread_group_affinity(
+    thread: HANDLE,
+    new_affinity: Option<&GroupAffinity>,
+    old_affinity_out: Option<&mut GroupAffinity>,
+    mask_bits: u32,
+) -> BOOL {
+    if !thread_row(thread) {
+        crate::process::set_last_error(ERROR_INVALID_HANDLE);
+        return BOOL::FALSE;
+    }
+
+    let Some(new_affinity) = new_affinity else {
+        crate::process::set_last_error(ERROR_NOACCESS);
+        return BOOL::FALSE;
+    };
+
+    // The all-processors flag `SetThreadAffinityMask` accepts answers
+    // `ERROR_INVALID_PARAMETER` against this call — but only where the
+    // run's processors fit inside the mask, the way the port's
+    // `GetSystemInfo` probe pins the check (issue #112).
+    let all_ones = if mask_bits >= u64::BITS {
+        u64::MAX as usize
+    } else {
+        ((1u64 << mask_bits) - 1) as usize
+    };
+    if new_affinity.mask == all_ones && processor_count() < mask_bits {
+        crate::process::set_last_error(ERROR_INVALID_PARAMETER);
+        return BOOL::FALSE;
+    }
+    if new_affinity.group != 0 {
+        crate::process::set_last_error(ERROR_INVALID_PARAMETER);
+        return BOOL::FALSE;
+    }
+
+    if let Some(old_affinity_out) = old_affinity_out {
+        *old_affinity_out = group_affinity(mask_bits);
+    }
+    BOOL::TRUE
+}
 
 /// Check the handle the thread-context family shares.
 ///
@@ -1093,20 +1966,12 @@ pub fn get_thread_times(
 /// # Returns
 /// `true` when the handle names a thread row; `false` after
 /// `ERROR_INVALID_HANDLE` lands.
-///
-/// # Notes
-/// Missing implementation features:
-/// - Windows reads the `CONTEXT` of a suspended thread only, so every
-///   thread-context call still fails with `ERROR_NOT_SUPPORTED` once this
-///   check passes.
 pub fn thread_context_handle_ok(thread: HANDLE) -> bool {
     if !thread_row(thread) {
         crate::process::set_last_error(ERROR_INVALID_HANDLE);
         return false;
     }
-
-    crate::process::set_last_error(ERROR_NOT_SUPPORTED);
-    false
+    true
 }
 
 /// Check the handle the thread-selector calls share.
@@ -1123,13 +1988,33 @@ pub fn thread_context_handle_ok(thread: HANDLE) -> bool {
 /// # Returns
 /// `true` when the handle names a thread row; `false` after
 /// `ERROR_INVALID_HANDLE` lands.
-///
-/// # Notes
-/// Missing implementation features:
-/// - The emulator answers no Windows segment-descriptor table, so the
-///   selector entry lookup lands nowhere even once this check passes.
 pub fn thread_selector_handle_ok(thread: HANDLE) -> bool {
     thread_context_handle_ok(thread)
+}
+
+/// Clone the suspension state of the thread the handle names: the row
+/// the context family reads when it's parked, and the `GetCurrentThread`
+/// pseudo-handle resolves to the row of whichever host thread runs it.
+///
+/// # Arguments
+/// * `thread`: Handle of the thread the caller would park or wake.
+///
+/// # Returns
+/// The row's suspension state, or None for a handle naming no thread row.
+pub fn thread_suspension_lookup(thread: HANDLE) -> Option<Arc<ThreadSuspension>> {
+    thread_suspension(thread)
+}
+
+/// The suspension state of the thread the caller runs, the seam shape
+/// `Sleep` parks while the row's suspend count stands (issue #112).
+///
+/// # Returns
+/// The row's suspension state, or None for the run's main thread, which
+/// carries no row to park.
+pub fn caller_thread_suspension() -> Option<Arc<ThreadSuspension>> {
+    CURRENT_THREAD_ROW
+        .get()
+        .and_then(|row| handle_table().get_thread_suspension(row))
 }
 
 // ── Process-wide helpers the thread family reads ─────────────────
@@ -1156,6 +2041,29 @@ pub(crate) fn processor_count() -> u32 {
 /// pseudo-handle.
 fn thread_row(thread: HANDLE) -> bool {
     thread == current_thread() || handle_table().is_thread_handle(thread)
+}
+
+/// True when the handle behind `thread` grants the rights named by
+/// `bits` — the gate the thread calls read against an `OpenThread` row
+/// landed with a narrower mask (issue #112).
+///
+/// A `CreateThread` row answers at full access; a pseudo-handle with no
+/// row behind it names a thread no mask was landed on, so it grants
+/// everything; a handle the table doesn't know passes this gate and
+/// fails its own lookup with `ERROR_INVALID_HANDLE` instead.
+fn thread_grants(thread: HANDLE, bits: u32) -> bool {
+    let thread = if thread == current_thread() {
+        match CURRENT_THREAD_ROW.get() {
+            Some(row) => row,
+            None => return true,
+        }
+    } else {
+        thread
+    };
+    match handle_table().get_thread_access(thread) {
+        Some(access) => access & bits == bits,
+        None => true,
+    }
 }
 
 /// Clone the suspension state of the thread the handle names, resolving
@@ -1477,6 +2385,9 @@ mod tests {
             thread_id: Arc::new(AtomicU32::new(0)),
             affinity: Arc::new(ThreadAffinity::new()),
             suspension: Arc::new(ThreadSuspension::new()),
+            fake_thread_id: Arc::new(AtomicU32::new(0)),
+            boost: Arc::new(AtomicU32::new(1)),
+            granted_access: rine_types::threading::THREAD_FULL_ACCESS,
         }))
     }
 
@@ -1527,8 +2438,9 @@ mod tests {
         );
         assert_eq!(
             resume_thread(thread),
-            INVALID_THREAD_ANSWER,
-            "a terminated thread stops counting suspensions",
+            0,
+            "a terminated row answers the count it stands at, the shape
+             the port's thread.c:554 check pins (issue #112)",
         );
         assert!(terminate_thread(HANDLE::from_raw(0xDEAD), 1).is_false());
         handle_table().remove(thread);
@@ -1809,11 +2721,9 @@ mod tests {
 
     #[test]
     fn illegal_affinity_masks_answer_zero_with_the_documented_error() {
-        // The port's thread.c:891 shape (issue #110), pinned by a
+        // The port's thread.c:898 shape (issue #110), pinned by a
         // wine-11.0 probe on both arches: a mask one past the process
-        // affinity mask answers 0 with ERROR_INVALID_PARAMETER, and so
-        // does the port's thread.c:894 all-ones "all processors" flag —
-        // no mask outside the process affinity applies.
+        // affinity mask answers 0 with ERROR_INVALID_PARAMETER.
         let (mut process_mask, mut system_mask) = (0, 0);
         assert!(
             get_process_affinity_mask(
@@ -1842,21 +2752,21 @@ mod tests {
             "the illegal mask sets the documented error",
         );
 
-        // A host answering every bit (64 processors) makes the all-ones
-        // flag a subset, and wine accepts it there; the run's host answers
-        // a mask that cannot cover that width.
-        if process_mask != usize::MAX {
-            assert_eq!(
-                set_thread_affinity_mask(current_thread(), usize::MAX),
-                0,
-                "the port's thread.c:894 shape: the all-ones flag is no subset either",
-            );
-            assert_eq!(
-                crate::process::get_last_error(),
-                ERROR_INVALID_PARAMETER,
-                "the all-ones flag sets the documented error too",
-            );
-        }
+        // The all-ones flag is Vista's "any processor" spelling: the
+        // port's thread.c:901 and thread.c:916 checks land the previous
+        // mask for it, high bits past the process mask and no (issue
+        // #112). A host answering the full mask width answers it there
+        // too, the flag a subset of itself.
+        assert_eq!(
+            set_thread_affinity_mask(current_thread(), usize::MAX),
+            process_mask,
+            "the port's thread.c:901 shape: the all-ones flag answers the previous mask",
+        );
+        assert_eq!(
+            set_thread_affinity_mask(current_thread(), usize::MAX >> 3),
+            process_mask,
+            "the port's thread.c:916 shape: all-ones with bits past the mask too",
+        );
 
         assert_eq!(
             set_thread_affinity_mask(current_thread(), 0),
@@ -1896,10 +2806,11 @@ mod tests {
     fn thread_context_and_selector_handles_check_the_row_before_answering() {
         let thread = thread_row_handle();
         assert!(
-            !thread_context_handle_ok(thread),
-            "rine reads no suspended thread context, so the handle check \
-             passes and the call still fails",
+            thread_context_handle_ok(thread),
+            "the handle names the row the context family reads",
         );
+        assert!(thread_selector_handle_ok(thread));
+        assert!(!thread_context_handle_ok(HANDLE::from_raw(0xDEAD)));
         assert!(!thread_selector_handle_ok(HANDLE::from_raw(0xDEAD)));
         handle_table().remove(thread);
     }

@@ -34,6 +34,10 @@ static LAST_ERROR_SET_ACCESSOR: extern "C" fn(u32) = rine::rine_last_error_set;
 static LAST_ERROR_GET_ACCESSOR: extern "C" fn() -> u32 = rine::rine_last_error_get;
 
 fn main() -> ExitCode {
+    // The x64 guest rides this process, which starts its first thread at
+    // the x87 word a Windows process hands it (issue #112).
+    rine_types::fpu_default::set_fpu_default();
+
     // rine's own logs are opt-in (issue #9). The default directive is `off`,
     // so a default run puts the guest's output on stderr only. `RUST_LOG`
     // brings the log lines back, per level or per target, and they keep

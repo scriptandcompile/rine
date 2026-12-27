@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use crate::registry::RegistryKeyState;
 use crate::threading::{
     EventWaitable, MutexWaitable, ProcessWaitable, SemaphoreWaitable, ThreadAffinity,
-    ThreadSuspension, ThreadWaitable, Waitable,
+    ThreadSuspension, ThreadWaitable, WaitRow, Waitable,
 };
 use crate::windows::{Accel, HWND};
 use std::sync::Arc;
@@ -45,6 +45,9 @@ pub enum HandleEntry {
     FindData(FindDataState),
     /// A thread created by `CreateThread`.
     Thread(ThreadWaitable),
+    /// A `RegisterWaitForSingleObject` registration, answerable by
+    /// `UnregisterWait` (issue #112).
+    ThreadWait(std::sync::Arc<WaitRow>),
     /// An event object created by `CreateEvent`.
     Event(EventWaitable),
     /// A child process created by `CreateProcess`.
@@ -344,6 +347,76 @@ impl HandleTable {
         })
     }
 
+    /// The access mask a thread row's handle grants: full for a
+    /// `CreateThread` row, the mask the call named for an `OpenThread`
+    /// row, which the thread calls gate their rights against
+    /// (issue #112).
+    ///
+    /// None for a handle naming no thread row of this table.
+    pub fn get_thread_access(&self, h: HANDLE) -> Option<u32> {
+        let inner = self.inner.lock().unwrap();
+        match inner.map.get(&h.as_raw()) {
+            Some(HandleEntry::Thread(t)) => Some(t.granted_access),
+            _ => None,
+        }
+    }
+
+    /// Clone a thread row's boost state, which the
+    /// `SetThreadPriorityBoost`/`GetThreadPriorityBoost` pair lands and
+    /// answers without holding the table lock (issue #112).
+    ///
+    /// None for a handle naming no thread row of this table.
+    pub fn get_thread_boost(&self, h: HANDLE) -> Option<Arc<std::sync::atomic::AtomicU32>> {
+        let inner = self.inner.lock().unwrap();
+        match inner.map.get(&h.as_raw()) {
+            Some(HandleEntry::Thread(t)) => Some(Arc::clone(&t.boost)),
+            _ => None,
+        }
+    }
+
+    /// Clone the thread row behind a handle, as `OpenThread` does when
+    /// it lands a second handle onto the same thread with a different
+    /// granted access mask (issue #112).
+    ///
+    /// None for a handle naming no thread row of this table.
+    pub fn clone_thread_row(&self, h: HANDLE) -> Option<ThreadWaitable> {
+        let inner = self.inner.lock().unwrap();
+        match inner.map.get(&h.as_raw()) {
+            Some(HandleEntry::Thread(t)) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
+    /// The handle of the thread row whose `CreateThread` fake thread id
+    /// matches `thread_id`, which is what `OpenThread` names its answer
+    /// handle by; 0 answers name no row (issue #112).
+    pub fn find_thread_by_fake_id(&self, thread_id: u32) -> Option<HANDLE> {
+        let inner = self.inner.lock().unwrap();
+        inner.map.iter().find_map(|(handle, entry)| {
+            let HandleEntry::Thread(thread) = entry else {
+                return None;
+            };
+            (thread_id != 0
+                && thread
+                    .fake_thread_id
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == thread_id)
+                .then(|| HANDLE::from_raw(*handle))
+        })
+    }
+
+    /// Clone a wait registration row, which `UnregisterWait` cancels and
+    /// joins without holding the table lock (issue #112).
+    ///
+    /// None for a handle naming no registration of this table.
+    pub fn get_thread_wait(&self, h: HANDLE) -> Option<Arc<WaitRow>> {
+        let inner = self.inner.lock().unwrap();
+        match inner.map.get(&h.as_raw()) {
+            Some(HandleEntry::ThreadWait(row)) => Some(Arc::clone(row)),
+            _ => None,
+        }
+    }
+
     /// Signal a thread row's wait rows, as `TerminateThread` does when
     /// the row terminates before its host thread ever exits.
     ///
@@ -491,6 +564,9 @@ mod tests {
             thread_id: Arc::new(AtomicU32::default()),
             affinity: Arc::new(ThreadAffinity::default()),
             suspension: Arc::new(ThreadSuspension::new()),
+            fake_thread_id: Arc::new(AtomicU32::new(0)),
+            boost: Arc::new(AtomicU32::new(1)),
+            granted_access: crate::threading::THREAD_FULL_ACCESS,
         };
         let h = table.insert(HandleEntry::Thread(tw));
 
@@ -557,6 +633,9 @@ mod tests {
             thread_id: Arc::new(AtomicU32::default()),
             affinity: Arc::new(ThreadAffinity::default()),
             suspension: Arc::new(ThreadSuspension::new()),
+            fake_thread_id: Arc::new(AtomicU32::new(0)),
+            boost: Arc::new(AtomicU32::new(1)),
+            granted_access: crate::threading::THREAD_FULL_ACCESS,
         };
         let h = table.insert(HandleEntry::Thread(tw));
         assert!(matches!(table.remove(h), Some(HandleEntry::Thread(_))));

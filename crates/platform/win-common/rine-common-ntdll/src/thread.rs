@@ -10,8 +10,10 @@ use rine_types::handles::{HANDLE, handle_table};
 use rine_types::threading::ThreadAffinity;
 
 /// The information class `NtSetInformationThread` lands a processor
-/// affinity mask under, as the port's `ThreadAffinityMask` spells it.
-const THREAD_AFFINITY_MASK: u32 = 3;
+/// affinity mask under: `ThreadAffinityMask`, the value every
+/// THREADINFOCLASS spelling answers for it — 4, after `ThreadTimes`,
+/// `ThreadPriority` and `ThreadBasePriority` (issue #112).
+const THREAD_AFFINITY_MASK: u32 = 4;
 
 /// The host OS thread number of the calling thread, matching the number
 /// the kernel32 `CreateThread` seam stamps onto its rows.
@@ -119,10 +121,22 @@ pub fn nt_set_information_thread(
             let mask = u32::from_ne_bytes(unsafe {
                 thread_information.cast::<[u8; 4]>().read_unaligned()
             });
-            if !record.within_process_mask(mask) {
+
+            // The gate `SetThreadAffinityMask` answers for the whole
+            // process — Vista's "any processor" flag — lands here too:
+            // the port's `thread.c:909` `NtSetInformationThread` check
+            // pins `STATUS_SUCCESS` for the all-ones request (issue
+            // #112).
+            let process_mask = record.process_mask();
+            let covers_all_processors = mask & process_mask == process_mask;
+            if !covers_all_processors && !record.within_process_mask(mask) {
                 return NtStatus::INVALID_PARAMETER.0;
             }
-            record.land_thread_mask(mask);
+            record.land_thread_mask(if covers_all_processors {
+                process_mask
+            } else {
+                mask
+            });
             NtStatus::SUCCESS.0
         }
         _ => NtStatus::NOT_IMPLEMENTED.0,
@@ -168,13 +182,27 @@ pub fn nt_query_information_thread(
 /// Read the thread's error mode, as `RtlGetThreadErrorMode` does.
 ///
 /// # Returns
-/// The thread error mode: 0, because nothing sets one.
-///
-/// # Notes
-/// **Partial implementation**: rine answers 0 because no kernel32
-/// `SetThreadErrorMode` row has landed a mode yet.
+/// The RTL spelling of the mode the kernel32 `SetThreadErrorMode` pair
+/// landed on the calling thread: the `SEM_FAILCRITICALERRORS`,
+/// `SEM_NOGPFAULTERRORBOX`, and `SEM_NOOPENFILEERRORBOX` bits land as
+/// `0x10`, `0x20`, and `0x40`, the spelling the wine port reads the
+/// pair back at (issue #112).
 pub fn rtl_get_thread_error_mode() -> u32 {
-    0
+    // Each provider links its own copy of the engine's thread state, so
+    // read the mode the kernel32 provider landed beside the host
+    // environment, keyed by the host thread id (issue #112).
+    let mode = rine_types::threading::error_mode_env(host_thread_id()).unwrap_or(0);
+    let mut rtl = 0;
+    if mode & rine_types::threading::SEM_FAILCRITICALERRORS != 0 {
+        rtl |= 0x10;
+    }
+    if mode & rine_types::threading::SEM_NOGPFAULTERRORBOX != 0 {
+        rtl |= 0x20;
+    }
+    if mode & rine_types::threading::SEM_NOOPENFILEERRORBOX != 0 {
+        rtl |= 0x40;
+    }
+    rtl
 }
 
 /// Register a vectored exception handler, as `RtlAddVectoredExceptionHandler`
@@ -247,6 +275,9 @@ mod tests {
             thread_id: Arc::new(AtomicU32::new(0)),
             affinity: Arc::new(ThreadAffinity::with_process_mask(0x3)),
             suspension: Arc::new(ThreadSuspension::new()),
+            fake_thread_id: Arc::new(AtomicU32::new(0)),
+            boost: Arc::new(AtomicU32::new(1)),
+            granted_access: rine_types::threading::THREAD_FULL_ACCESS,
         };
         let handle = handle_table().insert(HandleEntry::Thread(row));
         handle_table().set_thread_id(handle, host_thread_id());
@@ -260,10 +291,11 @@ mod tests {
     #[test]
     fn set_information_lands_a_mask_inside_the_process_mask_on_the_named_row() {
         // The port's thread.c:902 shape, pointed at a real row: the
-        // class-3 mask lands on the row's record, inside the gate.
+        // the affinity-class mask lands on the row's record, inside the gate.
         let row = stamped_thread_row();
         let mask = mask_bytes(0x2);
-        let status = nt_set_information_thread(row, 3, mask.as_ptr() as *mut u8, 4);
+        let status =
+            nt_set_information_thread(row, THREAD_AFFINITY_MASK, mask.as_ptr() as *mut u8, 4);
         assert_eq!(status, NtStatus::SUCCESS.0, "the mask lands");
         assert_eq!(
             handle_table()
@@ -283,13 +315,13 @@ mod tests {
         let row = stamped_thread_row();
         let outside = mask_bytes(0xC);
         assert_eq!(
-            nt_set_information_thread(row, 3, outside.as_ptr() as *mut u8, 4),
+            nt_set_information_thread(row, THREAD_AFFINITY_MASK, outside.as_ptr() as *mut u8, 4),
             NtStatus::INVALID_PARAMETER.0,
             "a mask outside the process mask is rejected"
         );
         let zero = mask_bytes(0);
         assert_eq!(
-            nt_set_information_thread(row, 3, zero.as_ptr() as *mut u8, 4),
+            nt_set_information_thread(row, THREAD_AFFINITY_MASK, zero.as_ptr() as *mut u8, 4),
             NtStatus::INVALID_PARAMETER.0,
             "the zero mask is rejected"
         );
@@ -310,8 +342,12 @@ mod tests {
         // that calls (issue #111).
         let row = stamped_thread_row();
         let mask = mask_bytes(0x3);
-        let status =
-            nt_set_information_thread(HANDLE::from_raw(-2), 3, mask.as_ptr() as *mut u8, 4);
+        let status = nt_set_information_thread(
+            HANDLE::from_raw(-2),
+            THREAD_AFFINITY_MASK,
+            mask.as_ptr() as *mut u8,
+            4,
+        );
         assert_eq!(status, NtStatus::SUCCESS.0, "the pseudo-handle lands");
         assert_eq!(
             handle_table()
@@ -330,7 +366,7 @@ mod tests {
         let outside = HANDLE::from_raw(0x1234);
         let mask = mask_bytes(0x1);
         assert_eq!(
-            nt_set_information_thread(outside, 3, mask.as_ptr() as *mut u8, 4),
+            nt_set_information_thread(outside, THREAD_AFFINITY_MASK, mask.as_ptr() as *mut u8, 4),
             NtStatus::INVALID_HANDLE.0,
             "a handle of no row answers STATUS_INVALID_HANDLE"
         );
@@ -341,7 +377,7 @@ mod tests {
             "a class rine does not set answers STATUS_NOT_IMPLEMENTED"
         );
         assert_eq!(
-            nt_set_information_thread(row, 3, std::ptr::null_mut(), 0),
+            nt_set_information_thread(row, THREAD_AFFINITY_MASK, std::ptr::null_mut(), 0),
             NtStatus::INVALID_PARAMETER.0,
             "a buffer the class will not read answers INVALID_PARAMETER"
         );

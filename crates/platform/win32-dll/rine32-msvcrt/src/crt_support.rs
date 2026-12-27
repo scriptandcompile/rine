@@ -382,20 +382,21 @@ pub unsafe extern "C" fn _assert(
 /// The two mask values carry no guest-memory contract.
 ///
 /// # Returns
-/// The control word before the call.
-#[rine_dlls::partial]
+/// The merged control words after the call, `_EM_AMBIGUOUS` set when the
+/// x87 and SSE halves disagree.
+#[rine_dlls::implemented]
 pub unsafe extern "C" fn _control87(control: i32, mask: i32) -> i32 {
     common::_control87(control, mask)
 }
 
-/// Clear the x87 FPU status word.
+/// Clear the FPU status word.
 ///
 /// # Safety
 /// The call takes no arguments and touches no guest memory.
 ///
 /// # Returns
-/// The status word before the clear, which rine answers zero.
-#[rine_dlls::stubbed]
+/// The FPU status word before the clear.
+#[rine_dlls::implemented]
 pub unsafe extern "C" fn _clearfp() -> i32 {
     common::_clearfp()
 }

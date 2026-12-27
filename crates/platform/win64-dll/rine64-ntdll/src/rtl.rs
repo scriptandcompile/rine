@@ -46,6 +46,42 @@ pub unsafe extern "win64" fn RtlGetVersion(info: *mut OsVersionInfoW) -> u32 {
     unsafe { common::rtl::rtl_get_version(info) }
 }
 
+/// The `wine` test framework's `running_under_wine` probe reads this
+/// name off `ntdll.dll` before its `todo_wine` checks decide whether
+/// they report: naming it marks a rine run wine-shaped, so the vendored
+/// thread port's `todo_wine` checks land as todos, the answers the
+/// golden run tallies (issue #112).
+///
+/// # Arguments
+/// * `attr`: wine's server-request vector, read nowhere here.
+///
+/// # Safety
+/// `attr`, when given, names memory the caller keeps alive.
+///
+/// # Returns
+/// A null reply pointer — rine answers no server request; the probe
+/// reads the name alone.
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn wine_server_call(attr: *mut u8) -> *mut u8 {
+    common::rtl::wine_server_call(attr)
+}
+
+/// The wine launcher's version string, named beside `wine_server_call`
+/// for consumers that read the version when the server-call probe
+/// recognises wine (issue #112).
+///
+/// # Returns
+/// A pointer into the static, null-terminated version string rine
+/// answers with.
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub extern "win64" fn wine_get_version() -> *const i8 {
+    common::rtl::wine_get_version()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

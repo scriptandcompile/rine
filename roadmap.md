@@ -254,6 +254,29 @@ failures) — its 25 new baseline entries (`wine_thread:stdout/line-68`
 stands, because only the two engines' tallies disagree on the failure
 count, not the run's death.
 
+Landed as #112 (R9h.8): the two engines' thread-port captures now agree
+line-for-line on both arches, and the whole `wine_thread` baseline cluster
+retired. The x64 run answers wine's 802 tests executed / 3 failures and
+exit 3, the x86 run 856 / 4 / exit 4, and the rine runs print the port's
+`thread.c:1436` todo cluster with its `Silenced 58 todos...` line and the
+x86 `wine_server_call` failure line the way wine's runs do — the guest's
+`WINETEST_PLATFORM` variable reaches the run through the host-env
+allowlist (the issue #68 knob). The rows the engines disagreed on landed:
+the context triple (`GetThreadContext`/`SetThreadContext`/
+`GetThreadSelectorEntry`) answers a synthesized LDT and a fixed selector
+set and the thread's redirect seam rides its resume, the msvcrt math rows
+land in both msvcrt shims, TLS slots are process-global with per-thread
+values and the reserved slot 0 skipped, every thread starts at the Windows
+FPU control word, the activation-context stack is per thread and inherits
+across `CreateThread`, `SetThreadIdealProcessor` answers the failure for a
+number past the guest's processor space, the `RtlGetThreadErrorMode`/
+`RtlSetThreadErrorMode` pair round-trips the kernel32 thread error mode,
+the terminated-row `ResumeThread` answer and the Vista "any processor"
+affinity flag answer as wine does, and the ntdll wine markers land with
+the `todo` tag. The baseline now stands at six engine-environmental
+entries (`engine_answer`, `fallback_stub`, `wine_power`), spelled with the
+arch slot issue #95 asked for.
+
 ## Endgame — definition of done for the oracle objective
 
 The objective is met when calxgloss points `CALXGLOSS_WINE` at a rine

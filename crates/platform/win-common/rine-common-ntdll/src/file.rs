@@ -256,6 +256,7 @@ pub unsafe fn nt_close(handle: HANDLE) -> u32 {
         }
         Some(HandleEntry::FindData(_)) => NtStatus::SUCCESS.0,
         Some(HandleEntry::Thread(_)) => NtStatus::SUCCESS.0,
+        Some(HandleEntry::ThreadWait(_)) => NtStatus::SUCCESS.0,
         Some(HandleEntry::Event(_)) => NtStatus::SUCCESS.0,
         Some(HandleEntry::Process(_)) => NtStatus::SUCCESS.0,
         Some(HandleEntry::Mutex(_)) => NtStatus::SUCCESS.0,

@@ -97,6 +97,15 @@ Wine-private spellings MinGW does not declare, per site:
    `test_GetCurrentThreadStackLimits` pair already trims, so the port
    compiles them out the same way; the stack-data check beside them
    stays.
+9. **`test_CreateRemoteThread` — trimmed whole**: the checks answer no
+   kernel object cross-guest-process. rine keeps every event, thread and
+   process row in one guest process's handle table; no server IPC makes a
+   named event visible to the spawned child, duplicates a parent's handle
+   into the child, or starts a thread in another process. The rendezvous
+   waits (`CreateEventA` names built from entry-point addresses), the
+   cross-process `DuplicateHandle`, the three `CreateRemoteThread` calls
+   and the `GetExitCodeThread` on a remote thread all answer the same
+   nothing, so the test is trimmed whole. (issue #112)
 
 Trimmed tests are trimmed at their **call sites** in the
 `START_TEST(thread)` body as well as their definitions, so the test list

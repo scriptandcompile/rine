@@ -29,6 +29,12 @@
 //! ([`SessionState::cell`], issues #88 and #89, roadmap R10b). The
 //! provider's row tables joined them with issue #90 (roadmap R10c).
 
+// The two slot-index spaces below skip index 0: ntdll reserves the first
+// TLS slot the way Windows reserves slot 0 for its own loader data, and
+// wine's `RtlFlsAlloc` marks FLS index 0 as forbidden when its callback
+// table is built, so neither index space may hand an allocation at 0 to
+// the guest (issue #112).
+
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
@@ -82,6 +88,7 @@ impl TlsSlots {
 pub struct SessionState {
     handle_table: HandleTable,
     tls: Mutex<TlsSlots>,
+    fls: Mutex<TlsSlots>,
     // The family cells: the region table, module table, default heap,
     // plugin image registry and the dev state provider's row tables
     // (issues #88 and #90) live in crates above this one and reach the
@@ -115,6 +122,7 @@ impl SessionState {
         Self {
             handle_table: HandleTable::new(),
             tls: Mutex::new(TlsSlots::new()),
+            fls: Mutex::new(TlsSlots::new()),
             cells: RwLock::new(HashMap::new()),
         }
     }
@@ -125,12 +133,72 @@ impl SessionState {
     }
 
     /// Take the first free TLS slot index, or `None` once the space is
-    /// exhausted.
+    /// exhausted. Index 0 stands reserved, so the first answer names
+    /// slot 1 — the spelling `test_reserved_tls` probes (issue #112).
     pub fn tls_alloc(&self) -> Option<u32> {
         let mut tls = self.tls.lock().unwrap();
-        let index = (0..TLS_MAX_SLOTS).find(|index| !tls.bitmap[*index])?;
+        let index = (1..TLS_MAX_SLOTS).find(|index| !tls.bitmap[*index])?;
         tls.bitmap[index] = true;
         Some(index as u32)
+    }
+
+    /// Take the first free FLS slot index, or `None` once the space is
+    /// exhausted — the same reservation rule as the TLS space, read from
+    /// its own index space and value tables (issue #112).
+    pub fn fls_alloc(&self) -> Option<u32> {
+        let mut fls = self.fls.lock().unwrap();
+        let index = (1..TLS_MAX_SLOTS).find(|index| !fls.bitmap[*index])?;
+        fls.bitmap[index] = true;
+        Some(index as u32)
+    }
+
+    /// Reclaim a live FLS index, clearing the calling thread's value for
+    /// it.
+    pub fn fls_free(&self, index: u32) -> bool {
+        let index = index as usize;
+        if index >= TLS_MAX_SLOTS {
+            return false;
+        }
+        let mut fls = self.fls.lock().unwrap();
+        if !fls.bitmap[index] {
+            return false;
+        }
+        fls.bitmap[index] = false;
+        if let Some(values) = fls.values.get_mut(&thread_key())
+            && let Some(slot) = values.get_mut(index)
+        {
+            *slot = 0;
+        }
+
+        true
+    }
+
+    /// The calling thread's value for an FLS slot, answering the way
+    /// `tls_get_value` does for a TLS slot.
+    pub fn fls_get_value(&self, index: u32) -> usize {
+        let index = index as usize;
+        if index >= TLS_MAX_SLOTS {
+            return 0;
+        }
+        let fls = self.fls.lock().unwrap();
+        fls.values
+            .get(&thread_key())
+            .and_then(|values| values.get(index))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Set the calling thread's value for an FLS slot.
+    pub fn fls_set_value(&self, index: u32, value: usize) -> bool {
+        let index = index as usize;
+        if index >= TLS_MAX_SLOTS {
+            return false;
+        }
+        let mut fls = self.fls.lock().unwrap();
+        let values = fls.values.entry(thread_key()).or_default();
+        values.resize(TLS_MAX_SLOTS, 0);
+        values[index] = value;
+        true
     }
 
     /// Reclaim a live index, clearing the calling thread's value for it.
@@ -237,9 +305,19 @@ where
 /// image's `TlsSetValue` lands on the same entry a guest's
 /// `TlsGetValue` reads from the host's installed bundle.
 fn thread_key() -> usize {
-    // SAFETY: `pthread_self` reads the calling thread's own identity and
-    // answers a value whose only job is to key a map.
-    unsafe { libc::pthread_self() as usize }
+    // A process-unique number handed out once per thread: `pthread_self`
+    // handles get reused by the C library, and a reused handle would
+    // inherit a dead thread's TLS rows.
+    THREAD_KEY.with(|key| *key)
+}
+
+thread_local! {
+    /// This thread's cell in the TLS value map, numbered from a counter
+    /// that never reuses a number.
+    static THREAD_KEY: usize = {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -274,6 +352,28 @@ pub fn tls_get_value(index: u32) -> usize {
 /// bundle.
 pub fn tls_set_value(index: u32, value: usize) -> bool {
     session_state_or_local().tls_set_value(index, value)
+}
+
+/// Allocate an FLS slot index in the active session's bundle.
+pub fn fls_alloc() -> Option<u32> {
+    session_state_or_local().fls_alloc()
+}
+
+/// Reclaim an FLS slot index in the active session's bundle.
+pub fn fls_free(index: u32) -> bool {
+    session_state_or_local().fls_free(index)
+}
+
+/// Read the calling thread's FLS slot value from the active session's
+/// bundle.
+pub fn fls_get_value(index: u32) -> usize {
+    session_state_or_local().fls_get_value(index)
+}
+
+/// Set the calling thread's FLS slot value in the active session's
+/// bundle.
+pub fn fls_set_value(index: u32, value: usize) -> bool {
+    session_state_or_local().fls_set_value(index, value)
 }
 
 // ---------------------------------------------------------------------------
@@ -516,12 +616,12 @@ mod tests {
         assert!(second.handle_table().remove(second_handle).is_some());
         assert_eq!(first.handle_table().get_fd(first_handle), Some(1));
 
-        assert_eq!(first.tls_alloc(), Some(0));
-        assert_eq!(second.tls_alloc(), Some(0));
+        assert_eq!(first.tls_alloc(), Some(1), "the reserved slot 0 is skipped");
+        assert_eq!(second.tls_alloc(), Some(1));
 
-        first.tls_set_value(0, 7);
-        assert_eq!(first.tls_get_value(0), 7);
-        assert_eq!(second.tls_get_value(0), 0, "values are the bundle's own");
+        first.tls_set_value(1, 7);
+        assert_eq!(first.tls_get_value(1), 7);
+        assert_eq!(second.tls_get_value(1), 0, "values are the bundle's own");
     }
 
     #[test]

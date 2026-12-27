@@ -1,8 +1,12 @@
 # The baseline of known divergences (issue #82, roadmap R9b): one entry per
-# line, `<case> <check site>`, keyed by case and check site — never by raw
-# output text, so a wine upgrade keeps the entries matching and does not
-# reclassify them. The check site spells `exit` for the exit-code pass and
-# `stdout/line-N` for the stdout pass.
+# line, `<case> <arch> <check site>`, keyed by case, arch, and check site —
+# never by raw output text, so a wine upgrade keeps the entries matching and
+# does not reclassify them. The check site spells `exit` for the exit-code
+# pass and `stdout/line-N` for the stdout pass. An entry carries an arch only
+# for a divergence that run answers differently; an arch-less entry covers
+# both runs. (Issue #95 added the arch slot: one arch's answer never hides
+# the other arch's entry, and a stale entry for one arch never retires the
+# other's.)
 #
 # A divergence the baseline names is reported but passes the lane. Drop an
 # entry for a check site that still diverges and the lane fails: coverage
@@ -11,143 +15,14 @@
 
 # Engine-dependent answer: GetTickCount counts different clocks on the two
 # engines, so line 2 of the capture answers differently every run.
-engine_answer stdout/line-2
+engine_answer x64 stdout/line-2
+engine_answer x86 stdout/line-2
 
-# Fallback-stub boot level: the run's own config forces gdi32.dll onto the
-# registry's fallback stub, and the default `terminate` disposition leaves
-# the rine run at exit 134 calling gdi32!GetStockObject through that stub,
-# while wine lets the guest exit clean. The report line names
-# gdi32!GetStockObject (stubbed import) and kernel32!GetDateFormatA
-# (stubbed ApiCall) among the exports the run crossed.
-fallback_stub exit
-
-# The vendored Wine thread case (issue #83, roadmap R9c, then #96/R9f): the
-# imports the loader once failed on (CreateRemoteThread, SuspendThread,
-# _assert, setvbuf, acos, …) now land, and the case reaches its main under
-# rine on both arches. The entries stand because the two engines' captures
-# still part at the first line: wine's capture is mostly the framework's
-# todo/silence chatter for tests rine's rows don't fail, while rine prints
-# its own deep failures, and the framework tallies count differently. The
-# stdout entries retire in the order the captures' lines agree again, and
-# the exit entry last, once the framework tallies agree.
-wine_thread exit
-# Issue #95: the x86 cross-build of this port registers the upstream
-# `#ifdef __i386__` tests, so wine's x86 run of the case prints one more
-# chatter line (line 50, the framework's own tally line) and exits 4
-# rather than 3. The x86 run's `ApiCall` rows and run record ride the
-# report entry beside the x64 run's.
-wine_thread stdout/line-50
-
-# Issue #110: with the affinity validation in, both arches' rine runs walk
-# past thread.c:902 (wine's own answer for the all-ones mask is a failure,
-# so the port's `retMask == processMask` gate keeps both engines out of
-# the NtSetInformationThread block) and print the port's deeper checks —
-# the x86 run's context-triple and TLS-threading failures, the TlsGetValue
-# threading rows, and the framework waits, through line 67. The x86 rine
-# run dies mid-capture on the helper's `set_thread_area` slot exhaustion.
-# These entries cover the lines that run past wine's capture.
-wine_thread stdout/line-51
-wine_thread stdout/line-52
-wine_thread stdout/line-53
-wine_thread stdout/line-54
-wine_thread stdout/line-55
-wine_thread stdout/line-56
-wine_thread stdout/line-57
-wine_thread stdout/line-58
-wine_thread stdout/line-59
-wine_thread stdout/line-60
-wine_thread stdout/line-61
-wine_thread stdout/line-62
-wine_thread stdout/line-63
-wine_thread stdout/line-64
-wine_thread stdout/line-65
-wine_thread stdout/line-66
-wine_thread stdout/line-67
-wine_thread stdout/line-1
-wine_thread stdout/line-2
-wine_thread stdout/line-3
-wine_thread stdout/line-4
-wine_thread stdout/line-5
-wine_thread stdout/line-6
-wine_thread stdout/line-7
-wine_thread stdout/line-8
-wine_thread stdout/line-9
-wine_thread stdout/line-10
-wine_thread stdout/line-11
-wine_thread stdout/line-12
-wine_thread stdout/line-13
-wine_thread stdout/line-14
-wine_thread stdout/line-15
-wine_thread stdout/line-16
-wine_thread stdout/line-17
-wine_thread stdout/line-18
-wine_thread stdout/line-19
-wine_thread stdout/line-20
-wine_thread stdout/line-21
-wine_thread stdout/line-22
-wine_thread stdout/line-23
-wine_thread stdout/line-24
-wine_thread stdout/line-25
-wine_thread stdout/line-26
-wine_thread stdout/line-27
-wine_thread stdout/line-28
-wine_thread stdout/line-29
-wine_thread stdout/line-30
-wine_thread stdout/line-31
-wine_thread stdout/line-32
-wine_thread stdout/line-33
-wine_thread stdout/line-34
-wine_thread stdout/line-35
-wine_thread stdout/line-36
-wine_thread stdout/line-37
-wine_thread stdout/line-38
-wine_thread stdout/line-39
-wine_thread stdout/line-40
-wine_thread stdout/line-41
-wine_thread stdout/line-42
-wine_thread stdout/line-43
-wine_thread stdout/line-44
-wine_thread stdout/line-45
-wine_thread stdout/line-46
-wine_thread stdout/line-47
-wine_thread stdout/line-48
-wine_thread stdout/line-49
-
-# Issue #111: with the ntdll thread-information rows and kernel32
-# GetCurrentThreadStackLimits answered, and the helper's fake-TEB install
-# pinned to a fixed kernel slot, the x86 rine run survives thread.c:902
-# and reaches its framework tally (311 tests, 83 failures): the port's
-# x86-only checks now run and part — the context-triple and selector
-# expectations that ride the stubbed GetThreadContext and
-# GetThreadSelectorEntry rows, the TlsGetValue threading rows, the
-# active-context rows, and the run's own tally line, through line 92.
-# The x64 run's lines 50-67 agree again — those baseline entries are
-# ready to retire, and stay because the x86 run still parts there.
-wine_thread stdout/line-68
-wine_thread stdout/line-69
-wine_thread stdout/line-70
-wine_thread stdout/line-71
-wine_thread stdout/line-72
-wine_thread stdout/line-73
-wine_thread stdout/line-74
-wine_thread stdout/line-75
-wine_thread stdout/line-76
-wine_thread stdout/line-77
-wine_thread stdout/line-78
-wine_thread stdout/line-79
-wine_thread stdout/line-80
-wine_thread stdout/line-81
-wine_thread stdout/line-82
-wine_thread stdout/line-83
-wine_thread stdout/line-84
-wine_thread stdout/line-85
-wine_thread stdout/line-86
-wine_thread stdout/line-87
-wine_thread stdout/line-88
-wine_thread stdout/line-89
-wine_thread stdout/line-90
-wine_thread stdout/line-91
-wine_thread stdout/line-92
+# Fallback-stub answer: the run calls gdi32!GetStockObject through the
+# registry's fallback stub, whose default `terminate` disposition kills the
+# guest at the import, so rine exits 134 where wine exits clean (issue #63).
+fallback_stub x64 exit
+fallback_stub x86 exit
 
 # Vendored Wine power case (issue #97, roadmap R9g): both engines run the
 # five-check port clean, exit 0 both sides, and the checks agree because
@@ -156,4 +31,29 @@ wine_thread stdout/line-92
 # whose `%04x:` prefix is the process id the engine's host gave its
 # process — an environmental value, different on every run, never a
 # port gap. The entry pins that site as known-environmental.
-wine_power stdout/line-2
+wine_power x64 stdout/line-2
+wine_power x86 stdout/line-2
+
+# Vendored Wine thread case (issue #83, roadmap R9c, then #96/R9f, #110,
+# #111 and #112): the imports the loader once failed on (CreateRemoteThread,
+# SuspendThread, _assert, setvbuf, acos, ...) now land, and issue #112
+# closed the rows the two engines used to disagree on: the context triple
+# (GetThreadContext/SetThreadContext/GetThreadSelectorEntry) answers a
+# synthesized LDT and a fixed selector set, the thread's redirect seam rides
+# its resume so SetThreadContext lands before the entry runs, the msvcrt
+# math rows land in both msvcrt shims (_isnan, _clearfp, _control87), TLS
+# slots are process-global with per-thread values, every thread starts at
+# the Windows FPU control word, the activation-context stack is per thread
+# and inherits across CreateThread, SetThreadIdealProcessor answers the
+# failure for a number past the guest's processor space, the
+# RtlGetThreadErrorMode/RtlSetThreadErrorMode pair round-trips the kernel32
+# thread error mode and maps it onto the RTL spelling, the terminated-row
+# ResumeThread answer and the Vista "any processor" affinity flag answer as
+# wine does, and the ntdll wine markers (wine, wine_get_version,
+# wine_server_call) land on the gate row with the `todo` tag. The port's
+# `thread.c:1436` todos print under the rine run with
+# WINETEST_PLATFORM=wine, the x86 `wine_server_call` row at `thread.c:931`
+# prints the same failure line both engines print, and the framework
+# tallies land the same on both engines: 802 executed / 3 failures on x64,
+# 856 executed / 4 failures on x86. The whole thread baseline retired — no
+# entry below names wine_thread.

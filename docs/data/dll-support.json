@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-27T01:52:33.435327+00:00",
+  "generatedAt": "2026-12-27T21:11:09.231133+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -457,7 +457,7 @@
     },
     {
       "name": "kernel32.dll",
-      "functionCount": 160,
+      "functionCount": 181,
       "functions": [
         {
           "name": "ActivateActCtx",
@@ -483,6 +483,32 @@
             "status": "partial",
             "symbol": "file::CloseHandle",
             "source": "kernel32 - file.rs"
+          }
+        },
+        {
+          "name": "CloseThreadpool",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::CloseThreadpool",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::CloseThreadpool",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "CloseThreadpoolWork",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::CloseThreadpoolWork",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::CloseThreadpoolWork",
+            "source": "kernel32 - thread.rs"
           }
         },
         {
@@ -651,6 +677,32 @@
           "x86": {
             "status": "partial",
             "symbol": "thread::CreateThread",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "CreateThreadpool",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::CreateThreadpool",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::CreateThreadpool",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "CreateThreadpoolWork",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::CreateThreadpoolWork",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::CreateThreadpoolWork",
             "source": "kernel32 - thread.rs"
           }
         },
@@ -847,6 +899,58 @@
             "status": "implemented",
             "symbol": "file::FindNextFileW",
             "source": "kernel32 - file.rs"
+          }
+        },
+        {
+          "name": "FlsAlloc",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::FlsAlloc",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::FlsAlloc",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "FlsFree",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::FlsFree",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::FlsFree",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "FlsGetValue",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::FlsGetValue",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::FlsGetValue",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "FlsSetValue",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::FlsSetValue",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::FlsSetValue",
+            "source": "kernel32 - thread.rs"
           }
         },
         {
@@ -1403,8 +1507,34 @@
             "source": null
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "thread::GetThreadContext",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "GetThreadErrorMode",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::GetThreadErrorMode",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::GetThreadErrorMode",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "GetThreadGroupAffinity",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::GetThreadGroupAffinity",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::GetThreadGroupAffinity",
             "source": "kernel32 - thread.rs"
           }
         },
@@ -1422,6 +1552,19 @@
           }
         },
         {
+          "name": "GetThreadPriorityBoost",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::GetThreadPriorityBoost",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::GetThreadPriorityBoost",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
           "name": "GetThreadSelectorEntry",
           "x64": {
             "status": "unimplemented",
@@ -1429,7 +1572,7 @@
             "source": null
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "thread::GetThreadSelectorEntry",
             "source": "kernel32 - thread.rs"
           }
@@ -1708,6 +1851,19 @@
           }
         },
         {
+          "name": "IsWow64Process",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::IsWow64Process",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::IsWow64Process",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
           "name": "LeaveCriticalSection",
           "x64": {
             "status": "implemented",
@@ -1838,6 +1994,19 @@
           }
         },
         {
+          "name": "OpenThread",
+          "x64": {
+            "status": "partial",
+            "symbol": "thread::OpenThread",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::OpenThread",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
           "name": "QueryPerformanceCounter",
           "x64": {
             "status": "implemented",
@@ -1851,6 +2020,19 @@
           }
         },
         {
+          "name": "QueueUserWorkItem",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::QueueUserWorkItem",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::QueueUserWorkItem",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
           "name": "ReadFile",
           "x64": {
             "status": "partial",
@@ -1861,6 +2043,19 @@
             "status": "partial",
             "symbol": "file::ReadFile",
             "source": "kernel32 - file.rs"
+          }
+        },
+        {
+          "name": "RegisterWaitForSingleObject",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::RegisterWaitForSingleObject",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::RegisterWaitForSingleObject",
+            "source": "kernel32 - thread.rs"
           }
         },
         {
@@ -2040,8 +2235,34 @@
             "source": null
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "thread::SetThreadContext",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "SetThreadErrorMode",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::SetThreadErrorMode",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::SetThreadErrorMode",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "SetThreadGroupAffinity",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::SetThreadGroupAffinity",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::SetThreadGroupAffinity",
             "source": "kernel32 - thread.rs"
           }
         },
@@ -2072,6 +2293,19 @@
           }
         },
         {
+          "name": "SetThreadPriorityBoost",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::SetThreadPriorityBoost",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::SetThreadPriorityBoost",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
           "name": "SetUnhandledExceptionFilter",
           "x64": {
             "status": "partial",
@@ -2092,8 +2326,21 @@
             "source": "kernel32 - thread.rs"
           },
           "x86": {
-            "status": "implemented",
+            "status": "partial",
             "symbol": "thread::Sleep",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "SubmitThreadpoolWork",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::SubmitThreadpoolWork",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::SubmitThreadpoolWork",
             "source": "kernel32 - thread.rs"
           }
         },
@@ -2202,6 +2449,19 @@
           }
         },
         {
+          "name": "UnregisterWait",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::UnregisterWait",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::UnregisterWait",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
           "name": "VirtualAlloc",
           "x64": {
             "status": "partial",
@@ -2276,6 +2536,19 @@
           "x86": {
             "status": "implemented",
             "symbol": "thread::WaitForSingleObject",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "WaitForThreadpoolWorkCallbacks",
+          "x64": {
+            "status": "implemented",
+            "symbol": "thread::WaitForThreadpoolWorkCallbacks",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "thread::WaitForThreadpoolWorkCallbacks",
             "source": "kernel32 - thread.rs"
           }
         },
@@ -2769,12 +3042,12 @@
         {
           "name": "_clearfp",
           "x64": {
-            "status": "stubbed",
+            "status": "implemented",
             "symbol": "crt_support::_clearfp",
             "source": "msvcrt - crt_support.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "implemented",
             "symbol": "crt_support::_clearfp",
             "source": "msvcrt - crt_support.rs"
           }
@@ -2795,12 +3068,12 @@
         {
           "name": "_control87",
           "x64": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "crt_support::_control87",
             "source": "msvcrt - crt_support.rs"
           },
           "x86": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "crt_support::_control87",
             "source": "msvcrt - crt_support.rs"
           }
@@ -2912,12 +3185,12 @@
         {
           "name": "_isnan",
           "x64": {
-            "status": "stubbed",
+            "status": "implemented",
             "symbol": "math::_isnan",
             "source": "msvcrt - math.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "implemented",
             "symbol": "math::_isnan",
             "source": "msvcrt - math.rs"
           }
@@ -3420,7 +3693,7 @@
     },
     {
       "name": "ntdll.dll",
-      "functionCount": 13,
+      "functionCount": 15,
       "functions": [
         {
           "name": "NtClose",
@@ -3589,6 +3862,32 @@
             "status": "partial",
             "symbol": "thread::RtlRemoveVectoredExceptionHandler",
             "source": "ntdll - thread.rs"
+          }
+        },
+        {
+          "name": "wine_get_version",
+          "x64": {
+            "status": "partial",
+            "symbol": "rtl::wine_get_version",
+            "source": "ntdll - rtl.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "rtl::wine_get_version",
+            "source": "ntdll - rtl.rs"
+          }
+        },
+        {
+          "name": "wine_server_call",
+          "x64": {
+            "status": "partial",
+            "symbol": "rtl::wine_server_call",
+            "source": "ntdll - rtl.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "rtl::wine_server_call",
+            "source": "ntdll - rtl.rs"
           }
         }
       ]
@@ -4868,17 +5167,17 @@
     }
   ],
   "totals": {
-    "functions": 370,
+    "functions": 393,
     "x64": {
-      "implemented": 127,
-      "partial": 206,
-      "stubbed": 31,
+      "implemented": 150,
+      "partial": 208,
+      "stubbed": 29,
       "unimplemented": 6
     },
     "x86": {
-      "implemented": 127,
-      "partial": 208,
-      "stubbed": 34,
+      "implemented": 149,
+      "partial": 214,
+      "stubbed": 29,
       "unimplemented": 1
     }
   }

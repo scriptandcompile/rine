@@ -1,11 +1,15 @@
 //! Activation contexts: the `CreateActCtxW`/`ActivateActCtx` family the CRT
 //! startup walks before the guest reaches its entry point.
 //!
-//! The run answers the family from one state cell in the session bundle:
-//! a live set of context handles `CreateActCtxW` handed out, and the stack
-//! of contexts the run has activated. Windows keeps that stack per thread;
-//! rine keeps one stack for the run and says so below.
+//! The run answers the family from two pieces of state: a live set of
+//! context handles `CreateActCtxW` handed out in the session bundle, and
+//! the stack of contexts the **calling thread** has activated, which
+//! Windows keeps per thread and rine keeps per thread too. A thread the
+//! guest spawns inherits the stack its creating thread had at the moment
+//! `CreateThread` ran, the way Windows seeds a thread's context stack from
+//! the creating thread (issue #112).
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,16 +19,27 @@ use rine_types::handles::HANDLE;
 
 use crate::process::set_last_error;
 
-/// The run's activation-context state: the live handles and the activation
-/// stack, in one cell of the session bundle.
+thread_local! {
+    /// This thread's activation stack, innermost context last.
+    static ACT_CTX_STACK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The run's activation-context state: the live handles, shared across
+/// threads, in one cell of the session bundle.
 #[derive(Default)]
 struct ActCtxCell {
     /// The next context handle, a process-unique tagged pointer stand-in.
     next_handle: AtomicUsize,
     /// Handles `CreateActCtxW` handed out and `ReleaseActCtx` has not seen.
     live: Mutex<HashSet<usize>>,
-    /// The run's activation stack, innermost context last.
-    stack: Mutex<Vec<usize>>,
+}
+
+impl ActCtxCell {
+    /// The handle's live flag: a handle `CreateActCtxW` handed out and not
+    /// yet released by the last `ReleaseActCtx`.
+    fn is_live(&self, handle: usize) -> bool {
+        self.live.lock().unwrap().contains(&handle)
+    }
 }
 
 fn act_ctx_cell() -> &'static ActCtxCell {
@@ -61,7 +76,7 @@ pub fn create_act_ctx(_act_ctx: *const u8) -> HANDLE {
     HANDLE::from_raw(handle as isize)
 }
 
-/// Activate the current thread's context stack by pushing a context.
+/// Activate the calling thread's context stack by pushing a context.
 ///
 /// # Arguments
 /// * `context`: The context handle from `CreateActCtxW` to activate.
@@ -76,17 +91,9 @@ pub fn create_act_ctx(_act_ctx: *const u8) -> HANDLE {
 ///
 /// # Notes
 /// Missing implementation features:
-/// - The stack is the run's, not the calling thread's: Windows keeps one
-///   activation stack per thread.
 /// - No manifest lookup or assembly resolution rides the activation.
 pub fn activate_act_ctx(context: HANDLE, cookie: Option<&mut usize>) -> BOOL {
-    let cell = act_ctx_cell();
-    if !cell
-        .live
-        .lock()
-        .unwrap()
-        .contains(&(context.as_raw() as usize))
-    {
+    if !act_ctx_cell().is_live(context.as_raw() as usize) {
         set_last_error(ERROR_INVALID_HANDLE);
         return BOOL::FALSE;
     }
@@ -94,18 +101,18 @@ pub fn activate_act_ctx(context: HANDLE, cookie: Option<&mut usize>) -> BOOL {
     if let Some(cookie) = cookie {
         *cookie = context.as_raw() as usize;
     }
-    cell.stack.lock().unwrap().push(context.as_raw() as usize);
+    ACT_CTX_STACK.with(|stack| stack.borrow_mut().push(context.as_raw() as usize));
     BOOL::TRUE
 }
 
-/// Pop an activation from the context stack by cookie.
+/// Pop an activation from the calling thread's context stack by cookie.
 ///
 /// # Arguments
 /// * `index`: Which activation to pop; only `0` (the innermost) is honored.
 /// * `cookie`: The cookie `ActivateActCtx` handed the activation.
 ///
 /// # Safety
-/// The cookie must name an activation the run is holding.
+/// The cookie must name an activation the thread is holding.
 ///
 /// # Returns
 /// `BOOL::TRUE` when the cookie names a live context; `BOOL::FALSE` with
@@ -116,25 +123,23 @@ pub fn activate_act_ctx(context: HANDLE, cookie: Option<&mut usize>) -> BOOL {
 /// - `index` other than `0` is not honored: Windows deactivates a context
 ///   at a stack depth, rine only pops the innermost.
 pub fn deactivate_act_ctx(index: u32, cookie: usize) -> BOOL {
-    let cell = act_ctx_cell();
-    if !cell.live.lock().unwrap().contains(&cookie) {
+    let _ = index;
+    let popped = ACT_CTX_STACK.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        match stack.iter().rposition(|entry| *entry == cookie) {
+            Some(position) => {
+                stack.remove(position);
+                true
+            }
+            None => false,
+        }
+    });
+    // A cookie the thread never pushed names no activation, unless it
+    // still names a live context the thread can drop without activating.
+    if !popped && !act_ctx_cell().is_live(cookie) {
         set_last_error(ERROR_INVALID_HANDLE);
         return BOOL::FALSE;
     }
-    let _ = index;
-
-    let mut stack = cell.stack.lock().unwrap();
-    if let Some(top) = stack.last() {
-        if *top == cookie {
-            stack.pop();
-        } else {
-            let position = stack.iter().rposition(|entry| *entry == cookie);
-            if let Some(position) = position {
-                stack.remove(position);
-            }
-        }
-    }
-
     BOOL::TRUE
 }
 
@@ -159,7 +164,7 @@ pub fn release_act_ctx(context: HANDLE) {
         .remove(&(context.as_raw() as usize));
 }
 
-/// Read the context the run has innermost activated.
+/// Read the context the calling thread has innermost activated.
 ///
 /// # Arguments
 /// * `context`: Receives the innermost activated context handle.
@@ -168,29 +173,33 @@ pub fn release_act_ctx(context: HANDLE) {
 /// `context` must be a writable slot when given.
 ///
 /// # Returns
-/// `BOOL::TRUE` with `context` written when the run holds an activation;
-/// `BOOL::FALSE` with `ERROR_INVALID_HANDLE` when it holds none.
+/// `BOOL::TRUE` with `context` written: the innermost activation when the
+/// thread holds one, and `0`, the null context Windows hands a thread with
+/// no activation of its own.
 ///
 /// # Notes
 /// Missing implementation features:
-/// - The read answers the run's stack, not the calling thread's; Windows
-///   keeps one activation stack per thread.
-/// - Windows answers no activation with `ERROR_NO_ACTIVE_CONTEXTS`; rine
-///   reports the plain invalid-handle code.
+/// - The null context answers with `0` rather than the process default
+///   manifest context's handle: the run parses no manifest to activate.
 pub fn get_current_act_ctx(context: Option<&mut usize>) -> BOOL {
-    let stack = act_ctx_cell().stack.lock().unwrap();
-    match stack.last() {
-        Some(cookie) => {
-            if let Some(context) = context {
-                *context = *cookie;
-            }
-            BOOL::TRUE
-        }
-        None => {
-            set_last_error(ERROR_INVALID_HANDLE);
-            BOOL::FALSE
-        }
+    let innermost = ACT_CTX_STACK.with(|stack| stack.borrow().last().copied());
+    if let Some(context) = context {
+        *context = innermost.unwrap_or(0);
     }
+    BOOL::TRUE
+}
+
+/// The calling thread's activation stack, for `CreateThread` to inherit
+/// from: Windows seeds a new thread's context stack from the thread that
+/// created it (issue #112).
+pub(crate) fn current_thread_stack() -> Vec<usize> {
+    ACT_CTX_STACK.with(|stack| stack.borrow().clone())
+}
+
+/// Seed the calling thread's activation stack, from the snapshot
+/// `current_thread_stack` took on the creating thread.
+pub(crate) fn set_current_thread_stack(stack: &[usize]) {
+    ACT_CTX_STACK.with(|cell| *cell.borrow_mut() = stack.to_vec());
 }
 
 #[cfg(test)]
@@ -209,9 +218,10 @@ mod tests {
         assert_eq!(current, cookie);
         assert!(deactivate_act_ctx(0, cookie).is_true());
         assert!(
-            get_current_act_ctx(Some(&mut current)).is_false(),
-            "the popped stack answers no activation",
+            get_current_act_ctx(Some(&mut current)).is_true(),
+            "the popped stack answers the null context",
         );
+        assert_eq!(current, 0, "the null context is `0`");
 
         release_act_ctx(context);
         assert!(
@@ -225,5 +235,24 @@ mod tests {
         let mut cookie = 0;
         assert!(activate_act_ctx(HANDLE::from_raw(0x1234), Some(&mut cookie)).is_false());
         assert!(deactivate_act_ctx(0, 0x1234).is_false());
+    }
+
+    #[test]
+    fn a_new_thread_carries_its_creating_thread_stack() {
+        let context = create_act_ctx(std::ptr::null());
+        let mut cookie = 0;
+        assert!(activate_act_ctx(context, Some(&mut cookie)).is_true());
+        let inherited = current_thread_stack();
+        assert_eq!(inherited, vec![context.as_raw() as usize]);
+
+        // The snapshot seeds a new thread, which sees the inherited
+        // context and pops its own copy.
+        set_current_thread_stack(&inherited);
+        assert!(get_current_act_ctx(Some(&mut cookie)).is_true());
+        assert_eq!(cookie, context.as_raw() as usize, "inherited context");
+        deactivate_act_ctx(0, cookie);
+        assert!(get_current_act_ctx(Some(&mut cookie)).is_true());
+        assert_eq!(cookie, 0, "the thread popped its own copy");
+        release_act_ctx(context);
     }
 }

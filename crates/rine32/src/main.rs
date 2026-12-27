@@ -404,6 +404,11 @@ fn run(
         rine_common_kernel32::process::host_exit_code_stage,
     );
 
+    // The guest's process starts its main thread at the x87 word a
+    // Windows process hands its first thread, the way every thread the
+    // row later spawns stands at it (issue #112).
+    rine_types::fpu_default::set_fpu_default();
+
     let resolved = resolve_exe_path(exe_path);
     ensure_pe32(&resolved)?;
     // A `--config <path>` the launcher forwarded supplies the whole

@@ -48,7 +48,7 @@ pub unsafe extern "win64" fn acos(x: f64) -> f64 {
 ///
 /// # Returns
 /// `1` when `x` is a NaN, `0` otherwise.
-#[rine_dlls::stubbed]
+#[rine_dlls::implemented]
 pub unsafe extern "win64" fn _isnan(x: f64) -> i32 {
     common::isnan(x)
 }
