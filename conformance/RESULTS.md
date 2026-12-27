@@ -11,16 +11,16 @@ RINE_CONFORMANCE_REPORT=$PWD/target/conformance/report.json \
     cargo test -p rine --test conformance -- --nocapture
 ```
 
-Snapshot taken at issue #112's thread-capture agreement (on top of
-#107 through #111's thread rows and `GetCurrentThreadStackLimits`),
+Snapshot taken at issue #113's `GetDateFormatA` answer — the lane's last
+coverage pick — on top of issue #112's thread-capture agreement,
 wine-11.0, both arches built (the x64 guests ride the CLI process seam,
 the x86 guests the helper runtime). Report format `conformance-report-v4`.
 
 The lane's own verdict was **green**: every divergence the run caught is
 baselined in `baseline/divergences.txt`, so no case failed the lane
 outright. Everything below is a case where wine and rine *still disagree*
-— the coverage work R9's next steps steer by, opened as issue #104
-(R9h).
+— the three engine-environmental entries that stay pinned, and the
+`crosses` rows the boot-level report names beside each case.
 
 ## Cases that agree clean
 
@@ -63,9 +63,12 @@ failures on x86.
   registry's fallback stub with the default `terminate` disposition, so
   rine exits 134 where wine exits clean. The boot-level report names the
   exports the run crossed: `kernel32.dll!GetDateFormatA` carries its
-  `partial` tag (issue #113: the wrapper now formats the invariant English
-  dates, so the case's date call crosses a real answer and not the stub's
-  zero).
+  `partial` tag on the x64 and x86 runs alike (issue #113: the wrapper now
+  formats the invariant English dates, so the case's date call crosses a
+  real answer and not the stub's zero), while `GDI32.dll!GetStockObject`
+  still crosses on its `stubbed` import row on both arches. The x86 run's
+  msvcrt lane also crosses a `stubbed` row of its own,
+  `msvcrt.dll!__C_specific_handler`.
 - `wine_thread` — the case now agrees clean on both arches (issue #112):
   the x64 run reaches its framework tally with the same answer as wine's
   (802 tests executed, 3 failures, exit 3), and the x86 run answers 856
@@ -92,6 +95,11 @@ failures on x86.
   the same failure line on both engines. The coverage picks earlier
   snapshots named inside these regions retire with the entries: no
   divergence is left in `wine_thread` to steer a pick by.
+- `engine_answer` — the case prints `GetTickCount`'s millisecond count at
+  `stdout/line-2`, and the two engines read different clocks, so the line
+  diverges every run on both arches; the entry pins it as
+  engine-environmental, and its boot-level report carries no
+  maturity-tagged `crosses` row.
 
 ## Baseline entries ready to retire
 
@@ -100,8 +108,11 @@ failures on x86.
 
 Issue #112 retired the whole `wine_thread` cluster — every entry naming a
 `wine_thread` check site left `baseline/divergences.txt` once the two
-engines' captures agreed line-for-line. No other entry answers no
-divergence today.
+engines' captures agreed line-for-line — and the refresh at issue #113's
+`GetDateFormatA` landing changed no entry: the `crosses` tags that moved
+are reported beside the case, but the case still diverges only at the
+forced fallback stub's `terminate` disposition, so its `exit` entry
+stands. No other entry answers no divergence today.
 
 No baseline entry was unobserved (no case that never ran), and no
 divergence went unbaselined.
