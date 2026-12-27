@@ -56,12 +56,12 @@ the run now walks past where it used to die.
   exports the run crossed: `GDI32.dll!GetStockObject` and
   `kernel32.dll!GetDateFormatA` carry `stubbed` tags — those two are the
   coverage picks this case puts on the table.
-- `wine_thread` — since issue #110's affinity validation the
-  `SetThreadAffinityMask` bad-argument pass-through no longer names
-  either capture, and neither rine run dies at `thread.c:902` anymore.
+- `wine_thread` — since issue #110's affinity validation the captures no
+  longer name the `SetThreadAffinityMask` bad-argument pass-through at
+  `thread.c:891`, and neither rine run dies at `thread.c:902` anymore.
   Wine-11.0 answers the `thread.c:894` all-ones "all processors" flag
-  with `ERROR_INVALID_PARAMETER` — how its `broken()` arm reads — and
-  rine now matches, so the port's `retMask == processMask` gate at
+  with `ERROR_INVALID_PARAMETER` too — how its `broken()` arm reads.
+  Rine now matches. The port's `retMask == processMask` gate at
   `thread.c:898` keeps both engines out of the `NtSetInformationThread`
   block whose NULL call killed the guest.
   - On x64 the rine run completes the port and exits on its framework

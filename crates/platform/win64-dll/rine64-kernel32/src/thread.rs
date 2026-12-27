@@ -528,7 +528,8 @@ pub unsafe extern "win64" fn SetThreadIdealProcessor(thread: HANDLE, ideal_proce
 ///
 /// # Arguments
 /// * `thread`: Handle of the thread to steer.
-/// * `affinity_mask`: Bitmask of processors the thread may run on.
+/// * `affinity_mask`: Bitmask of processors the thread may run on, the
+///   `DWORD_PTR` width the Win64 export carries.
 ///
 /// # Safety
 /// `thread` must name a thread row or the `GetCurrentThread` pseudo-handle.
@@ -538,7 +539,7 @@ pub unsafe extern "win64" fn SetThreadIdealProcessor(thread: HANDLE, ideal_proce
 #[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn SetThreadAffinityMask(thread: HANDLE, affinity_mask: u32) -> usize {
+pub unsafe extern "win64" fn SetThreadAffinityMask(thread: HANDLE, affinity_mask: usize) -> usize {
     common_thread::set_thread_affinity_mask(thread, affinity_mask)
 }
 

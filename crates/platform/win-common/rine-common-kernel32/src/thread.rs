@@ -894,7 +894,8 @@ pub fn set_thread_ideal_processor(thread: HANDLE, ideal_processor: u32) -> u32 {
 ///
 /// # Arguments
 /// * `thread`: Handle of the thread to steer.
-/// * `affinity_mask`: Bitmask of processors the thread may run on.
+/// * `affinity_mask`: Bitmask of processors the thread may run on, the
+///   `DWORD_PTR` width the Win32 export answers for.
 ///
 /// # Safety
 /// `thread` must name a `CreateThread` row of the kernel handle space, or
@@ -911,7 +912,7 @@ pub fn set_thread_ideal_processor(thread: HANDLE, ideal_processor: u32) -> u32 {
 /// - The host scheduler is not steered: the mask is checked, not applied,
 ///   and the answer describes the run's processors rather than a mask the
 ///   thread was ever limited to.
-pub fn set_thread_affinity_mask(thread: HANDLE, affinity_mask: u32) -> usize {
+pub fn set_thread_affinity_mask(thread: HANDLE, affinity_mask: usize) -> usize {
     if !thread_row(thread) {
         crate::process::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -921,7 +922,7 @@ pub fn set_thread_affinity_mask(thread: HANDLE, affinity_mask: u32) -> usize {
     // can answer for: wine-11.0 pins the whole illegal set — zero, one bit
     // past the process mask, and the all-ones flag — to the same error.
     let process_mask = process_affinity_mask();
-    if affinity_mask == 0 || (affinity_mask as usize) & !process_mask != 0 {
+    if affinity_mask == 0 || affinity_mask & !process_mask != 0 {
         crate::process::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -1722,10 +1723,9 @@ mod tests {
     }
 
     #[test]
-    fn affinity_masks_answer_the_run_processors_and_reject_zero() {
+    fn affinity_masks_answer_the_run_processors() {
         let previous = set_thread_affinity_mask(current_thread(), 1);
         assert_ne!(previous, 0, "the run answers at least one processor");
-        assert_eq!(set_thread_affinity_mask(current_thread(), 0), 0);
 
         let mut process_mask = 0;
         let mut system_mask = 0;
@@ -1770,7 +1770,7 @@ mod tests {
         );
 
         assert_eq!(
-            set_thread_affinity_mask(current_thread(), (process_mask + 1) as u32),
+            set_thread_affinity_mask(current_thread(), process_mask.wrapping_add(1)),
             0,
             "the port's thread.c:891 shape: one bit past the process mask fails",
         );
@@ -1780,16 +1780,21 @@ mod tests {
             "the illegal mask sets the documented error",
         );
 
-        assert_eq!(
-            set_thread_affinity_mask(current_thread(), u32::MAX),
-            0,
-            "the port's thread.c:894 shape: the all-ones flag is no subset either",
-        );
-        assert_eq!(
-            crate::process::get_last_error(),
-            ERROR_INVALID_PARAMETER,
-            "the all-ones flag sets the documented error too",
-        );
+        // A host answering every bit (64 processors) makes the all-ones
+        // flag a subset, and wine accepts it there; the run's host answers
+        // a mask that cannot cover that width.
+        if process_mask != usize::MAX {
+            assert_eq!(
+                set_thread_affinity_mask(current_thread(), usize::MAX),
+                0,
+                "the port's thread.c:894 shape: the all-ones flag is no subset either",
+            );
+            assert_eq!(
+                crate::process::get_last_error(),
+                ERROR_INVALID_PARAMETER,
+                "the all-ones flag sets the documented error too",
+            );
+        }
 
         assert_eq!(
             set_thread_affinity_mask(current_thread(), 0),

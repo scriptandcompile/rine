@@ -565,7 +565,7 @@ pub unsafe extern "stdcall" fn SetThreadIdealProcessor(
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "stdcall" fn SetThreadAffinityMask(thread: HANDLE, affinity_mask: u32) -> u32 {
-    common_thread::set_thread_affinity_mask(thread, affinity_mask) as u32
+    common_thread::set_thread_affinity_mask(thread, affinity_mask as usize) as u32
 }
 
 /// Read the process and system processor affinity masks.
