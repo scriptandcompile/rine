@@ -13,8 +13,8 @@ use std::sync::Mutex;
 
 use crate::registry::RegistryKeyState;
 use crate::threading::{
-    EventWaitable, MutexWaitable, ProcessWaitable, SemaphoreWaitable, ThreadSuspension,
-    ThreadWaitable, Waitable,
+    EventWaitable, MutexWaitable, ProcessWaitable, SemaphoreWaitable, ThreadAffinity,
+    ThreadSuspension, ThreadWaitable, Waitable,
 };
 use crate::windows::{Accel, HWND};
 use std::sync::Arc;
@@ -274,6 +274,76 @@ impl HandleTable {
         }
     }
 
+    /// Stamp the host OS thread number the row's guest thread runs as,
+    /// as the spawned host thread does before it runs the guest start
+    /// routine (issue #111).
+    ///
+    /// False when the handle names no thread row of this table.
+    pub fn set_thread_id(&self, h: HANDLE, thread_id: u32) -> bool {
+        let inner = self.inner.lock().unwrap();
+        match inner.map.get(&h.as_raw()) {
+            Some(HandleEntry::Thread(t)) => {
+                t.thread_id
+                    .store(thread_id, std::sync::atomic::Ordering::Release);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Read a thread row's host OS thread number, which answers 0 for a
+    /// row whose host thread never spawned far enough to stamp it.
+    ///
+    /// None for a handle naming no thread row of this table.
+    pub fn get_thread_id(&self, h: HANDLE) -> Option<u32> {
+        let inner = self.inner.lock().unwrap();
+        match inner.map.get(&h.as_raw()) {
+            Some(HandleEntry::Thread(t)) => {
+                Some(t.thread_id.load(std::sync::atomic::Ordering::Acquire))
+            }
+            _ => None,
+        }
+    }
+
+    /// Clone a thread row's processor-affinity record, which the
+    /// `GetProcessAffinityMask` and `SetThreadAffinityMask` exports and
+    /// the ntdll thread-information rows answer and gate without
+    /// holding the table lock (issue #111).
+    ///
+    /// None for a handle naming no thread row of this table.
+    pub fn get_thread_affinity(&self, h: HANDLE) -> Option<Arc<ThreadAffinity>> {
+        let inner = self.inner.lock().unwrap();
+        match inner.map.get(&h.as_raw()) {
+            Some(HandleEntry::Thread(t)) => Some(t.affinity.clone()),
+            _ => None,
+        }
+    }
+
+    /// Clone the processor-affinity record of the thread row whose host
+    /// thread answers the given OS thread number, which is what the
+    /// `GetCurrentThread` pseudo-handle names for an ntdll thread row to
+    /// resolve (issue #111).
+    ///
+    /// None when no row answers that number — including the rows whose
+    /// host threads never stamped it.
+    pub fn get_thread_affinity_by_os_thread_id(
+        &self,
+        os_thread_id: u32,
+    ) -> Option<Arc<ThreadAffinity>> {
+        if os_thread_id == 0 {
+            return None;
+        }
+        let inner = self.inner.lock().unwrap();
+        inner.map.values().find_map(|entry| match entry {
+            HandleEntry::Thread(t)
+                if t.thread_id.load(std::sync::atomic::Ordering::Acquire) == os_thread_id =>
+            {
+                Some(t.affinity.clone())
+            }
+            _ => None,
+        })
+    }
+
     /// Signal a thread row's wait rows, as `TerminateThread` does when
     /// the row terminates before its host thread ever exits.
     ///
@@ -418,6 +488,8 @@ mod tests {
             exit_code: Arc::new(AtomicU32::new(STILL_ACTIVE)),
             completed: Arc::new((Mutex::new(false), Condvar::new())),
             priority: Arc::new(AtomicI32::default()),
+            thread_id: Arc::new(AtomicU32::default()),
+            affinity: Arc::new(ThreadAffinity::default()),
             suspension: Arc::new(ThreadSuspension::new()),
         };
         let h = table.insert(HandleEntry::Thread(tw));
@@ -429,6 +501,21 @@ mod tests {
         assert_eq!(table.get_thread_priority(h), Some(0));
         assert!(table.set_thread_priority(h, 15));
         assert_eq!(table.get_thread_priority(h), Some(15));
+
+        assert_eq!(table.get_thread_id(h), Some(0));
+        assert!(table.set_thread_id(h, 4242));
+        assert_eq!(table.get_thread_id(h), Some(4242));
+
+        // The affinity row answers the run's process mask with every
+        // thread mask inside it (issue #111).
+        let affinity = table.get_thread_affinity(h).expect("thread row");
+        assert_eq!(affinity.process_mask(), u32::MAX);
+        assert_eq!(affinity.thread_mask(), affinity.process_mask());
+        assert!(affinity.within_process_mask(0x3));
+        assert!(!affinity.within_process_mask(0)); // the all-ones failure of wine (issue #110)
+        assert_eq!(affinity.land_thread_mask(0x3), affinity.process_mask());
+        assert_eq!(affinity.thread_mask(), 0x3);
+        assert_eq!(affinity.land_thread_mask(u32::MAX), 0x3);
     }
 
     #[test]
@@ -467,6 +554,8 @@ mod tests {
             exit_code: Arc::new(AtomicU32::new(STILL_ACTIVE)),
             completed: Arc::new((Mutex::new(false), Condvar::new())),
             priority: Arc::new(AtomicI32::default()),
+            thread_id: Arc::new(AtomicU32::default()),
+            affinity: Arc::new(ThreadAffinity::default()),
             suspension: Arc::new(ThreadSuspension::new()),
         };
         let h = table.insert(HandleEntry::Thread(tw));

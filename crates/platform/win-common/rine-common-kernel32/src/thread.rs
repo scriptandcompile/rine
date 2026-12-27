@@ -8,8 +8,8 @@ use rine_types::errors::{
 };
 use rine_types::handles::{HANDLE, HandleEntry, handle_table};
 use rine_types::threading::{
-    INFINITE, STILL_ACTIVE, TLS_OUT_OF_INDEXES, ThreadSuspension, ThreadWaitable, WaitStatus,
-    Waitable,
+    INFINITE, STILL_ACTIVE, TLS_OUT_OF_INDEXES, ThreadAffinity, ThreadSuspension, ThreadWaitable,
+    WaitStatus, Waitable,
 };
 use threading_runtime as threading;
 use tracing::{debug, warn};
@@ -161,10 +161,18 @@ where
     let completed = Arc::new((Mutex::new(false), Condvar::new()));
     let tid = thread_id_cell().next.fetch_add(1, Ordering::Relaxed);
 
+    // The row's affinity record starts at the run's process mask, the
+    // mask Windows answers a new thread's mask by, which
+    // `GetProcessAffinityMask` and the ntdll thread-information rows
+    // gate the next masks against (issue #111).
     let waitable = ThreadWaitable {
         exit_code: Arc::clone(&exit_code),
         completed: Arc::clone(&completed),
         priority: Arc::new(AtomicI32::new(THREAD_PRIORITY_NORMAL)),
+        thread_id: Arc::new(AtomicU32::new(0)),
+        affinity: Arc::new(ThreadAffinity::with_process_mask(
+            process_affinity_mask() as u32
+        )),
         suspension: Arc::clone(&suspension),
     };
     let h = handle_table().insert(HandleEntry::Thread(waitable));
@@ -206,6 +214,11 @@ where
         // table's bookkeeping.
         FAKE_THREAD_ID.with(|cell| cell.set(Some(tid)));
         let os_tid = os_thread_id();
+        // Stamp the host OS thread number on the row, which lets the
+        // `GetCurrentThread` pseudo-handle find it from the running host
+        // thread's own id — how the ntdll thread-family rows resolve the
+        // pseudo-handle and its `GetCurrentThreadId` answer (issue #111).
+        handle_table().set_thread_id(h, os_tid);
         rine_types::dev_notify!(on_thread_created(
             h.as_raw() as i64,
             os_tid,
@@ -971,6 +984,53 @@ pub fn get_process_affinity_mask(
     BOOL::TRUE
 }
 
+/// Read the stack bounds of the asked-for thread.
+///
+/// # Arguments
+/// * `stack_low`: Receives the lower bound of the thread's stack range.
+/// * `stack_high`: Receives the upper bound of the thread's stack range.
+/// * `stack_bounds`: The pair the bitness adapter read from the asked-for
+///   thread's fake TEB: its stack limit and stack base.
+///
+/// # Safety
+/// The two output pointers must be writable when given.
+///
+/// # Returns
+/// `BOOL::TRUE` with both bounds written; `BOOL::FALSE` with
+/// `ERROR_INVALID_PARAMETER` for a null output or a fake TEB answering no
+/// stack window.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The bounds answer from the stack window the fake TEB names, not a
+///   Windows stack reservation: the adapter crates read the fields their
+///   `CreateThread` seams and the process startup install, so the pair
+///   describes the run's host thread stacks as the fake TEB spells them.
+pub unsafe fn get_current_thread_stack_limits(
+    stack_low: *mut usize,
+    stack_high: *mut usize,
+    stack_bounds: (usize, usize),
+) -> BOOL {
+    if stack_low.is_null() || stack_high.is_null() {
+        crate::process::set_last_error(ERROR_INVALID_PARAMETER);
+        return BOOL::FALSE;
+    }
+
+    let (stack_limit, stack_base) = stack_bounds;
+    if stack_limit == 0 || stack_base == 0 {
+        crate::process::set_last_error(ERROR_INVALID_PARAMETER);
+        return BOOL::FALSE;
+    }
+
+    // The null check above doubles as the borrow: both outputs are
+    // non-null, writable slots the caller hands over.
+    let stack_low = unsafe { &mut *stack_low };
+    let stack_high = unsafe { &mut *stack_high };
+    *stack_low = stack_limit;
+    *stack_high = stack_base;
+    BOOL::TRUE
+}
+
 /// Read a thread's creation, exit, kernel, and user times.
 ///
 /// # Arguments
@@ -1414,6 +1474,8 @@ mod tests {
             exit_code: Arc::new(AtomicU32::new(STILL_ACTIVE)),
             completed: Arc::new((Mutex::new(false), Condvar::new())),
             priority: Arc::new(AtomicI32::new(THREAD_PRIORITY_NORMAL)),
+            thread_id: Arc::new(AtomicU32::new(0)),
+            affinity: Arc::new(ThreadAffinity::new()),
             suspension: Arc::new(ThreadSuspension::new()),
         }))
     }
@@ -1840,5 +1902,45 @@ mod tests {
         );
         assert!(!thread_selector_handle_ok(HANDLE::from_raw(0xDEAD)));
         handle_table().remove(thread);
+    }
+
+    #[test]
+    fn the_stack_limits_pair_writes_the_fake_teb_window_and_fails_a_null_one() {
+        // The port's thread.c:1032 shape (issue #111): the pair writes
+        // the fake TEB's stack window — the limit as the low bound, the
+        // base as the high — and answers failure with
+        // ERROR_INVALID_PARAMETER where no thread answers a window.
+        let (mut low, mut high) = (0, 0);
+        assert!(
+            // SAFETY: the pair hands writable slots the test owns.
+            unsafe { get_current_thread_stack_limits(&mut low, &mut high, (0x1000, 0x2000)) }
+                .is_true(),
+            "the pair writes the window the adapter read"
+        );
+        assert_eq!(
+            low, 0x1000,
+            "the fake TEB's stack limit names the low bound"
+        );
+        assert_eq!(
+            high, 0x2000,
+            "the fake TEB's stack base names the high bound"
+        );
+
+        assert!(
+            unsafe {
+                get_current_thread_stack_limits(std::ptr::null_mut(), &mut high, (0x2000, 0x1000))
+            }
+            .is_false(),
+            "a null output answers failure"
+        );
+        assert!(
+            unsafe { get_current_thread_stack_limits(&mut low, &mut high, (0, 0)) }.is_false(),
+            "a thread answering no stack window answers failure"
+        );
+        assert_eq!(
+            crate::process::get_last_error(),
+            ERROR_INVALID_PARAMETER,
+            "the missing window lands the documented error",
+        );
     }
 }

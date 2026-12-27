@@ -2,6 +2,7 @@ pub mod file;
 pub mod memory;
 pub mod process;
 pub mod rtl;
+pub mod thread;
 
 use rine_dlls::DllPlugin;
 

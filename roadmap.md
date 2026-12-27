@@ -235,6 +235,25 @@ panics on `set_thread_area` slot exhaustion. 17 new baseline entries
 sites; no entry retired, because the captures still part lines
 further up.
 
+Landed as #111 (R9h.7): the ntdll thread-family rows the port pulls
+from ntdll by `GetProcAddress` answer on both arches — the
+`NtSetInformationThread` and `NtQueryInformationThread` pair carry the
+handle to the thread row it names (the pseudo-handle through the host
+thread id), the affinity-mask class lands its mask on the row's
+affinity record behind the same process-mask gate the kernel32 pair
+uses, and the `RtlGetThreadErrorMode` and vectored-handler pair answer
+their partial shapes. kernel32 `GetCurrentThreadStackLimits` answers
+the stack window the asked-for thread's fake TEB names. The x86
+helper's fake-TEB install pins a fixed kernel `set_thread_area` slot,
+so the port's nested guest threads stop exhausting the kernel's slots
+and the helper stops panicking mid-capture. The x64 rine run's capture
+lines 50 through 67 agree with wine's again, and the x86 run survives
+`thread.c:902` to print its own framework tally (311 tests, 83
+failures) — its 25 new baseline entries (`wine_thread:stdout/line-68`
+… `line-92`) record the deeper checks it now runs; the `exit` entry
+stands, because only the two engines' tallies disagree on the failure
+count, not the run's death.
+
 ## Endgame — definition of done for the oracle objective
 
 The objective is met when calxgloss points `CALXGLOSS_WINE` at a rine

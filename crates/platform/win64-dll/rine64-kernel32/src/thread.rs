@@ -568,6 +568,56 @@ pub unsafe extern "win64" fn GetProcessAffinityMask(
     })
 }
 
+/// Read the stack bounds of the asking-for thread.
+///
+/// # Arguments
+/// * `stack_low`: Receives the lower bound of the thread's stack range.
+/// * `stack_high`: Receives the upper bound of the thread's stack range.
+///
+/// # Safety
+/// Both output pointers must be writable when given.
+///
+/// # Returns
+/// `BOOL::TRUE` on success — see [`common_thread::get_current_thread_stack_limits`].
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetCurrentThreadStackLimits(
+    stack_low: *mut usize,
+    stack_high: *mut usize,
+) -> BOOL {
+    unsafe {
+        common_thread::get_current_thread_stack_limits(
+            stack_low,
+            stack_high,
+            fake_teb_stack_bounds(),
+        )
+    }
+}
+
+/// Read the stack window the calling thread's `gs`-named fake TEB answers:
+/// the TIB's stack-limit and stack-base fields, in that order (issue #111).
+fn fake_teb_stack_bounds() -> (usize, usize) {
+    // The x64 TIB offsets the setup sites wrote.
+    const TIB_STACK_LIMIT: usize = 0x10;
+    const TIB_STACK_BASE: usize = 0x08;
+
+    let stack_limit: u64;
+    let stack_base: u64;
+    unsafe {
+        core::arch::asm!(
+            "mov {0}, gs:[{1}]",
+            "mov {2}, gs:[{3}]",
+            out(reg) stack_limit,
+            in(reg) TIB_STACK_LIMIT,
+            out(reg) stack_base,
+            in(reg) TIB_STACK_BASE,
+            options(nostack),
+        );
+    }
+    (stack_limit as usize, stack_base as usize)
+}
+
 /// Read a thread's creation, exit, kernel, and user times.
 ///
 /// # Arguments

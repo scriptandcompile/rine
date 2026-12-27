@@ -113,6 +113,42 @@ wine_thread stdout/line-47
 wine_thread stdout/line-48
 wine_thread stdout/line-49
 
+# Issue #111: with the ntdll thread-information rows and kernel32
+# GetCurrentThreadStackLimits answered, and the helper's fake-TEB install
+# pinned to a fixed kernel slot, the x86 rine run survives thread.c:902
+# and reaches its framework tally (311 tests, 83 failures): the port's
+# x86-only checks now run and part — the context-triple and selector
+# expectations that ride the stubbed GetThreadContext and
+# GetThreadSelectorEntry rows, the TlsGetValue threading rows, the
+# active-context rows, and the run's own tally line, through line 92.
+# The x64 run's lines 50-67 agree again — those baseline entries are
+# ready to retire, and stay because the x86 run still parts there.
+wine_thread stdout/line-68
+wine_thread stdout/line-69
+wine_thread stdout/line-70
+wine_thread stdout/line-71
+wine_thread stdout/line-72
+wine_thread stdout/line-73
+wine_thread stdout/line-74
+wine_thread stdout/line-75
+wine_thread stdout/line-76
+wine_thread stdout/line-77
+wine_thread stdout/line-78
+wine_thread stdout/line-79
+wine_thread stdout/line-80
+wine_thread stdout/line-81
+wine_thread stdout/line-82
+wine_thread stdout/line-83
+wine_thread stdout/line-84
+wine_thread stdout/line-85
+wine_thread stdout/line-86
+wine_thread stdout/line-87
+wine_thread stdout/line-88
+wine_thread stdout/line-89
+wine_thread stdout/line-90
+wine_thread stdout/line-91
+wine_thread stdout/line-92
+
 # Vendored Wine power case (issue #97, roadmap R9g): both engines run the
 # five-check port clean, exit 0 both sides, and the checks agree because
 # both engines read the same host's power-supply class through the same

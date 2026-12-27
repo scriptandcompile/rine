@@ -51,8 +51,20 @@ unsafe fn setup_child_teb() {
         std::ptr::write(teb.add(TEB_PEB) as *mut u32, peb as u32);
     }
 
+    // Install the descriptor on a fixed slot rather than letting the
+    // kernel's auto-allocator pick one: on an ia32-compat process the
+    // kernel hands out only two slots (the run-time loader took the one
+    // below, and a third auto-install answers ENOSPC), and a nested
+    // `CreateThread` chain starts where its creating thread's pool left
+    // off, exhausting the pool on deep guest-thread nesting (issue #111).
+    // An explicit install onto a slot that already answers a descriptor
+    // always lands — the kernel replaces the slot's entry — and every OS
+    // thread gets its own GDT copy on context switch, so each guest
+    // thread installs slot 13 privately and they never see each other.
+    const GDT_TLS_SLOT: u32 = 13;
+
     let mut user_desc = UserDesc {
-        entry_number: u32::MAX,
+        entry_number: GDT_TLS_SLOT,
         base_addr: teb as u32,
         limit: 0xFFFFF,
         flags: USER_DESC_SEG_32BIT | USER_DESC_LIMIT_IN_PAGES | USER_DESC_USEABLE,
@@ -603,6 +615,56 @@ pub unsafe extern "stdcall" fn GetProcessAffinityMask(
         }
     }
     answered
+}
+
+/// Read the stack bounds of the asking-for thread.
+///
+/// # Arguments
+/// * `stack_low`: Receives the lower bound of the thread's stack range.
+/// * `stack_high`: Receives the upper bound of the thread's stack range.
+///
+/// # Safety
+/// Both output pointers must be writable when given.
+///
+/// # Returns
+/// `BOOL::TRUE` on success — see [`common_thread::get_current_thread_stack_limits`].
+#[rine_dlls::partial]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn GetCurrentThreadStackLimits(
+    stack_low: *mut u32,
+    stack_high: *mut u32,
+) -> BOOL {
+    unsafe {
+        common_thread::get_current_thread_stack_limits(
+            stack_low.cast::<usize>(),
+            stack_high.cast::<usize>(),
+            fake_teb_stack_bounds(),
+        )
+    }
+}
+
+/// Read the stack window the calling thread's `fs`-named fake TEB answers:
+/// the TIB's stack-limit and stack-base fields, in that order (issue #111).
+fn fake_teb_stack_bounds() -> (usize, usize) {
+    // The x86 TIB offsets the setup sites wrote.
+    const TIB_STACK_LIMIT: u32 = 0x08;
+    const TIB_STACK_BASE: u32 = 0x04;
+
+    let stack_limit: u32;
+    let stack_base: u32;
+    unsafe {
+        core::arch::asm!(
+            "mov {0}, fs:[{1}]",
+            "mov {2}, fs:[{3}]",
+            out(reg) stack_limit,
+            in(reg) TIB_STACK_LIMIT,
+            out(reg) stack_base,
+            in(reg) TIB_STACK_BASE,
+            options(nostack),
+        );
+    }
+    (stack_limit as usize, stack_base as usize)
 }
 
 /// Read a thread's creation, exit, kernel, and user times.

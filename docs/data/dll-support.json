@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-26T21:11:39.171742+00:00",
+  "generatedAt": "2026-12-27T01:52:33.435327+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -457,7 +457,7 @@
     },
     {
       "name": "kernel32.dll",
-      "functionCount": 159,
+      "functionCount": 160,
       "functions": [
         {
           "name": "ActivateActCtx",
@@ -1002,6 +1002,19 @@
           "x86": {
             "status": "implemented",
             "symbol": "thread::GetCurrentThreadId",
+            "source": "kernel32 - thread.rs"
+          }
+        },
+        {
+          "name": "GetCurrentThreadStackLimits",
+          "x64": {
+            "status": "partial",
+            "symbol": "thread::GetCurrentThreadStackLimits",
+            "source": "kernel32 - thread.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::GetCurrentThreadStackLimits",
             "source": "kernel32 - thread.rs"
           }
         },
@@ -3407,7 +3420,7 @@
     },
     {
       "name": "ntdll.dll",
-      "functionCount": 8,
+      "functionCount": 13,
       "functions": [
         {
           "name": "NtClose",
@@ -3449,6 +3462,19 @@
           }
         },
         {
+          "name": "NtQueryInformationThread",
+          "x64": {
+            "status": "partial",
+            "symbol": "thread::NtQueryInformationThread",
+            "source": "ntdll - thread.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::NtQueryInformationThread",
+            "source": "ntdll - thread.rs"
+          }
+        },
+        {
           "name": "NtReadFile",
           "x64": {
             "status": "partial",
@@ -3459,6 +3485,19 @@
             "status": "partial",
             "symbol": "file::NtReadFile",
             "source": "ntdll - file.rs"
+          }
+        },
+        {
+          "name": "NtSetInformationThread",
+          "x64": {
+            "status": "partial",
+            "symbol": "thread::NtSetInformationThread",
+            "source": "ntdll - thread.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::NtSetInformationThread",
+            "source": "ntdll - thread.rs"
           }
         },
         {
@@ -3488,6 +3527,32 @@
           }
         },
         {
+          "name": "RtlAddVectoredExceptionHandler",
+          "x64": {
+            "status": "partial",
+            "symbol": "thread::RtlAddVectoredExceptionHandler",
+            "source": "ntdll - thread.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::RtlAddVectoredExceptionHandler",
+            "source": "ntdll - thread.rs"
+          }
+        },
+        {
+          "name": "RtlGetThreadErrorMode",
+          "x64": {
+            "status": "partial",
+            "symbol": "thread::RtlGetThreadErrorMode",
+            "source": "ntdll - thread.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::RtlGetThreadErrorMode",
+            "source": "ntdll - thread.rs"
+          }
+        },
+        {
           "name": "RtlGetVersion",
           "x64": {
             "status": "partial",
@@ -3511,6 +3576,19 @@
             "status": "partial",
             "symbol": "rtl::RtlInitUnicodeString",
             "source": "ntdll - rtl.rs"
+          }
+        },
+        {
+          "name": "RtlRemoveVectoredExceptionHandler",
+          "x64": {
+            "status": "partial",
+            "symbol": "thread::RtlRemoveVectoredExceptionHandler",
+            "source": "ntdll - thread.rs"
+          },
+          "x86": {
+            "status": "partial",
+            "symbol": "thread::RtlRemoveVectoredExceptionHandler",
+            "source": "ntdll - thread.rs"
           }
         }
       ]
@@ -4790,16 +4868,16 @@
     }
   ],
   "totals": {
-    "functions": 364,
+    "functions": 370,
     "x64": {
       "implemented": 127,
-      "partial": 200,
+      "partial": 206,
       "stubbed": 31,
       "unimplemented": 6
     },
     "x86": {
       "implemented": 127,
-      "partial": 202,
+      "partial": 208,
       "stubbed": 34,
       "unimplemented": 1
     }

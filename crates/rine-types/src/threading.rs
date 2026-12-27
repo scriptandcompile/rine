@@ -53,9 +53,95 @@ pub struct ThreadWaitable {
     /// lands on the row and answers from, `THREAD_PRIORITY_NORMAL` (0)
     /// where the pair has landed none yet (issue #108).
     pub priority: Arc<AtomicI32>,
+    /// The host OS thread id this row's guest thread runs as. The row
+    /// answers 0 until the spawned host thread stamps it, which it does
+    /// before running the guest start routine (issue #111). The
+    /// `NtQueryInformationThread` row matches handles against
+    /// `GetCurrentThreadId` answers with it, which answers a host thread
+    /// id for a host thread no `CreateThread` row started (issue #105).
+    pub thread_id: Arc<AtomicU32>,
+    /// The row's processor-affinity record, answered by
+    /// `GetProcessAffinityMask`, gated by `SetThreadAffinityMask`, and
+    /// gated again by the ntdll thread-information rows (issue #111).
+    pub affinity: Arc<ThreadAffinity>,
     /// The row's suspend-count state, counted by the
     /// `SuspendThread`/`ResumeThread` pair (issue #107).
     pub suspension: Arc<ThreadSuspension>,
+}
+
+/// The processor-affinity record one thread row keeps: the process
+/// mask, which `GetProcessAffinityMask` answers as its own and
+/// `SetThreadAffinityMask` gates a thread mask against, and the thread
+/// mask the row last answered. Every mask rides inside
+/// `PROCESS_AFFINITY_MASK`, the process affinity of the run: Windows
+/// answers a thread mask naming no processor inside the process mask
+/// `ERROR_INVALID_PARAMETER`, and wine-11.0 fails even the all-ones
+/// "all processors" flag that way (issue #110). The ntdll
+/// thread-information rows re-check that gate at 32 bits, where a
+/// larger mask hides the bits that make it illegal (issue #111).
+#[derive(Debug)]
+pub struct ThreadAffinity {
+    process_mask: AtomicU32,
+    thread_mask: AtomicU32,
+}
+
+impl Default for ThreadAffinity {
+    /// The fresh record every row starts at: the run's whole process
+    /// mask, and every thread mask inside it — the same answer
+    /// [`ThreadAffinity::new`] gives (issue #111).
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The process affinity mask of the run: every logical processor a
+/// single-process job spans.
+const PROCESS_AFFINITY_MASK: u32 = u32::MAX;
+
+impl ThreadAffinity {
+    /// A fresh record: `GetProcessAffinityMask` answers the run's whole
+    /// process mask, and every thread mask inside it.
+    pub fn new() -> Self {
+        Self {
+            process_mask: AtomicU32::new(PROCESS_AFFINITY_MASK),
+            thread_mask: AtomicU32::new(PROCESS_AFFINITY_MASK),
+        }
+    }
+
+    /// A record whose process mask is the run's: every thread mask the
+    /// gate passes rides inside it.
+    pub fn with_process_mask(process_mask: u32) -> Self {
+        Self {
+            process_mask: AtomicU32::new(process_mask),
+            thread_mask: AtomicU32::new(process_mask),
+        }
+    }
+
+    /// The mask `GetProcessAffinityMask` answers for the process.
+    pub fn process_mask(&self) -> u32 {
+        self.process_mask.load(Ordering::Acquire)
+    }
+
+    /// The mask `SetThreadAffinityMask` last answered for the row.
+    pub fn thread_mask(&self) -> u32 {
+        self.thread_mask.load(Ordering::Acquire)
+    }
+
+    /// True when `mask` names at least one processor, all of them
+    /// inside the process mask: the gate `SetThreadAffinityMask` and the
+    /// ntdll thread-information rows check before landing a mask. A
+    /// zero mask names none, and where the process mask answers all-ones
+    /// — the run's answer today, wine's answer (issue #110) — the gate
+    /// passes every other mask.
+    pub fn within_process_mask(&self, mask: u32) -> bool {
+        mask != 0 && mask & !self.process_mask.load(Ordering::Acquire) == 0
+    }
+
+    /// Land a thread mask the gate already passed, answering the mask
+    /// the row held before.
+    pub fn land_thread_mask(&self, mask: u32) -> u32 {
+        self.thread_mask.swap(mask, Ordering::AcqRel)
+    }
 }
 
 impl fmt::Debug for ThreadWaitable {
