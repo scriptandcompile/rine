@@ -40,7 +40,7 @@ The cutover definition-of-done (§Endgame) replays this contract green.
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
-| R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | the thread port's baseline entries retire behind #104, picked from the lane's own report (#104 lists the run in `conformance/RESULTS.md`) |
+| R9 | **Differential conformance runner** — Wine and rine run the same cases; the diffs steer coverage | `crates/rine/tests`, new `conformance/` harness | R2, R3, R4 | the lane's last coverage pick — the `fallback_stub` run crosses `stubbed`-tagged `GetStockObject` and `GetDateFormatA` (#104's thread-port picks landed through #112, and the `wine_thread` baseline cluster retired with them) |
 
 R1–R8 and R10–R11 landed before this file started honoring its rule, and
 their closed issues and sub-issues carry their designs; what they decided
@@ -51,7 +51,7 @@ lives in the code and `GLOSSARY.md`.
 - **R9** makes conformance work self-steering: divergence diffs pick the next
   API targets, and each divergence carries its exact call + maturity tag.
 - Coverage picks between R9's slices stay ordered by the lane's own
-  reports, not by this file — see `conformance/RESULTS.md` and #104.
+  reports, not by this file — see `conformance/RESULTS.md`.
 
 ## Track briefs
 
