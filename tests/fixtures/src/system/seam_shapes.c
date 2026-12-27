@@ -57,10 +57,10 @@ static int std_handle_roundtrip(void) {
     return 0;
 }
 
-// Issue #41: the stubbed GetDateFormatA crosses the `LCID` pub-field
-// seam, and `GetLocalTime` builds its parameter through `LPSYSTEMTIME`.
-// The fixture does not inspect the date: the lane inspects the slots the
-// event carries. The stub answers zero, and the u32 answer rides back
+// Issue #41: the partially implemented GetDateFormatA crosses the `LCID`
+// pub-field seam, and `GetLocalTime` builds its parameter through
+// `LPSYSTEMTIME`. The fixture does not inspect the date: the lane
+// inspects the slots the event carries. The formatted answer rides back
 // out widened.
 static int locale_date_format(void) {
     SYSTEMTIME stamp;

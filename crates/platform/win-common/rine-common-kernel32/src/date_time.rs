@@ -2,12 +2,16 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Timelike, Utc};
 
 use rine_types::date_time::{FILETIME, LPFILETIME, LPLARGE_INTEGER, LPSYSTEMTIME, SYSTEMTIME};
-use rine_types::errors::BOOL;
+use rine_types::errors::{
+    BOOL, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FLAGS, ERROR_INVALID_PARAMETER,
+};
 use rine_types::locale::LCID;
 use rine_types::strings::{LPCSTR, LPSTR};
+
+use crate::process::set_last_error;
 
 // ---------------------------------------------------------------------------
 // The virtual clock (issue #52)
@@ -168,7 +172,7 @@ fn instant_to_utc(instant: u64) -> Option<DateTime<Utc>> {
 }
 
 /// A clock instant in FILETIME 100 ns units as a UTC datetime. The instant
-/// stands behind a Unix-seconds epoch — [`DeterminismConfig::epoch`] is
+/// stands beside a Unix-seconds epoch — [`DeterminismConfig::epoch`] is
 /// spelled in Unix seconds (issue #52) — so it always sits in chrono's
 /// representable range.
 ///
@@ -220,7 +224,7 @@ pub unsafe fn get_local_time(lp_system_time: LPSYSTEMTIME) {
 /// * `lp_system_time` - A pointer to a SYSTEMTIME structure to receive the current UTC date and time.
 ///
 /// # Safety
-/// This function is unsafe because it dereferences a raw pointer.
+/// This function is unsafe because it dereferences raw pointers.
 /// The caller must ensure that the pointer is valid and points to a properly initialized SYSTEMTIME structure.
 pub unsafe fn get_system_time(lp_system_time: LPSYSTEMTIME) {
     if lp_system_time.is_null() {
@@ -236,7 +240,7 @@ pub unsafe fn get_system_time(lp_system_time: LPSYSTEMTIME) {
 /// * `lp_file_time` - A pointer to a FILETIME structure to receive the current date and time.
 ///
 /// # Safety
-/// This function is unsafe because it dereferences a raw pointer.
+/// This function is unsafe because it dereferences raw pointers.
 /// The caller must ensure that the pointer is valid and points to a properly initialized FILETIME structure.
 pub unsafe fn get_system_time_as_file_time(mut lp_file_time: LPFILETIME) {
     if lp_file_time.is_null() {
@@ -271,7 +275,7 @@ pub fn get_tick_count_64() -> u64 {
 /// * `lp_performance_count` - A pointer to a LARGE_INTEGER that receives the current counter value.
 ///
 /// # Safety
-/// This function is unsafe because it dereferences a raw pointer.
+/// This function is unsafe because it dereferences raw pointers.
 /// The caller must ensure that the pointer is valid and points to a properly initialized LARGE_INTEGER.
 ///
 /// # Returns
@@ -319,6 +323,162 @@ pub unsafe fn get_time_format(
     0
 }
 
+/// Invariant English date names (issue #113). Month and day names ride
+/// this locale, not the `locale` argument: the LCID picks nothing here
+/// yet, the gap note the `partial` maturity tag carries.
+const DAY_NAMES: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+
+const ABBREV_DAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+const ABBREV_MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+// The GetDateFormat flags this implementation answers (issue #113). The
+// year-over-month flag is the pattern-selecting one wine probes at
+// 0x0008: a null lp_format answers month over year, and the flag
+// conflicts with the other pattern flags and with a lp_format.
+const DATE_SHORTDATE: u32 = 0x0001;
+const DATE_LONGDATE: u32 = 0x0002;
+const DATE_YEARS_MONTHS: u32 = 0x0008;
+
+/// The pattern behind a null `lp_format`: the invariant English short or
+/// long date under the matching flag, the year-over-month pattern under
+/// `DATE_YEARS_MONTHS`, and nothing when the flags name a pair that
+/// picks no pattern at all.
+fn default_date_pattern(dw_flags: u32) -> Option<&'static str> {
+    match dw_flags & (DATE_SHORTDATE | DATE_LONGDATE | DATE_YEARS_MONTHS) {
+        DATE_SHORTDATE | 0 => Some("M/d/yyyy"),
+        DATE_LONGDATE => Some("dddd, MMMM d, yyyy"),
+        DATE_YEARS_MONTHS => Some("MMMM yyyy"),
+        // Every other pattern-flag pair names no pattern to select.
+        _ => None,
+    }
+}
+
+/// Expands one date-format pattern beside the guest's date, answering
+/// false when the date fields or the time fields name no instant.
+fn format_date_pattern(pattern: &str, date: &SYSTEMTIME, out: &mut String) -> bool {
+    // The round-trip through a chrono calendar: the date fields the guest
+    // filled, validated the way wine's FILETIME round-trip validates them.
+    let Some(checked) =
+        NaiveDate::from_ymd_opt(date.wYear as i32, date.wMonth as u32, date.wDay as u32)
+    else {
+        return false;
+    };
+    if date.wHour > 23 || date.wMinute > 59 || date.wSecond > 59 {
+        return false;
+    }
+    // Sunday-first like the guest's `wDayOfWeek` field, numbered 0..=6.
+    // chrono counts Sunday as 1, the shift lands the name index.
+    let weekday = (checked.weekday().number_from_sunday() - 1) as usize;
+
+    // The pattern read one character at a time: a token run counts equal
+    // neighbors, and a multibyte character stands as one token
+    // candidate, so the scan never outruns its own index or strands a
+    // character the guest spelled.
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\'' {
+            // A quoted literal: the run to the closing quote, with a
+            // doubled quote inside naming one quote character.
+            let mut j = i + 1;
+            while j < chars.len() {
+                if chars[j] == '\'' {
+                    if chars.get(j + 1) == Some(&'\'') {
+                        out.push('\'');
+                        j += 2;
+                    } else {
+                        break;
+                    }
+                } else {
+                    out.push(chars[j]);
+                    j += 1;
+                }
+            }
+            // The scan closed the quote at chars[j] and moves past it; an
+            // unterminated run rode to the pattern's end, where the scan
+            // ends as well.
+            i = j + 1;
+            continue;
+        }
+        let count = chars[i..].iter().take_while(|c| **c == ch).count();
+        match ch {
+            'd' => match count {
+                1 | 2 => push_padded(out, date.wDay, count),
+                3 => out.push_str(ABBREV_DAY_NAMES[weekday]),
+                _ => out.push_str(DAY_NAMES[weekday]),
+            },
+            // The month name indexes ride after the calendar check above,
+            // which answers nothing for a month outside the twelve.
+            'M' => match count {
+                1 | 2 => push_padded(out, date.wMonth, count),
+                3 => out.push_str(ABBREV_MONTH_NAMES[date.wMonth as usize - 1]),
+                _ => out.push_str(MONTH_NAMES[date.wMonth as usize - 1]),
+            },
+            'y' => {
+                if count <= 2 {
+                    push_padded(out, date.wYear % 100, 2);
+                } else {
+                    out.push_str(&date.wYear.to_string());
+                }
+            }
+            'h' => {
+                let hour12 = date.wHour % 12;
+                push_padded(out, if hour12 == 0 { 12 } else { hour12 }, count);
+            }
+            'H' => push_padded(out, date.wHour, count),
+            'm' => push_padded(out, date.wMinute, count),
+            's' => push_padded(out, date.wSecond, count),
+            't' => {
+                let marker = if date.wHour < 12 { "AM" } else { "PM" };
+                if count == 1 {
+                    out.push_str(&marker[..1]);
+                } else {
+                    out.push_str(marker);
+                }
+            }
+            _ => out.push(ch),
+        }
+        i += count;
+    }
+    true
+}
+
+/// The zero-padded decimal, to `width` digits when the token repeated.
+fn push_padded(out: &mut String, value: u16, width: usize) {
+    if width > 1 {
+        out.push_str(&format!("{value:0width$}"));
+    } else {
+        out.push_str(&value.to_string());
+    }
+}
+
 /// Formats a date as a string based on the specified locale and format string.
 ///
 /// # Arguments
@@ -334,22 +494,111 @@ pub unsafe fn get_time_format(
 /// The caller must ensure that the pointers are valid and point to properly initialized structures and buffers.
 ///
 /// # Returns
-/// The function returns the number of characters written to the buffer, not including the null terminator, or 0 if the function fails.
+/// The number of characters copied into the buffer, including the
+/// terminating null character, or 0 when the call fails with the last
+/// error naming `ERROR_INSUFFICIENT_BUFFER` for a buffer too small,
+/// `ERROR_INVALID_FLAGS` for a format beside a pattern flag, and
+/// `ERROR_INVALID_PARAMETER` for an argument the call cannot answer.
 ///
 /// # Notes
-/// This is a stub implementation and does not perform actual formatting.
-/// It always returns 0.
-/// In a complete implementation, this function would format the date according to the specified locale and format string,
-/// and write the result to the provided buffer. Further, it would also set the last error code on `GetLastError` appropriately in case of failure.
+/// Missing implementation features:
+/// - Month and day names ride the invariant English locale: the `locale`
+///   argument picks no other locale's names or patterns.
 pub unsafe fn get_date_format_a(
     _locale: LCID,
-    _dw_flags: u32,
-    _lp_date: *const SYSTEMTIME,
-    _lp_format: LPCSTR,
-    _lp_date_str: LPSTR,
-    _cch_date: u32,
+    dw_flags: u32,
+    lp_date: *const SYSTEMTIME,
+    lp_format: LPCSTR,
+    lp_date_str: LPSTR,
+    cch_date: u32,
 ) -> u32 {
-    0
+    // The caller's date, or the clock's local day when none names one —
+    // the way wine's date format reads a null lpDate.
+    let date: SYSTEMTIME = if lp_date.is_null() {
+        local_system_time()
+    } else {
+        // The guest's date, read through the `LPSYSTEMTIME` helper the
+        // way every other guest struct in this crate lands.
+        let lp = LPSYSTEMTIME::from_raw(lp_date.cast_mut());
+        *lp.as_ref()
+    };
+
+    // The caller's own pattern, or the flag-selected invariant English
+    // default beside a null format.
+    let pattern = if lp_format.is_null() {
+        match default_date_pattern(dw_flags) {
+            Some(pattern) => pattern.to_string(),
+            None => {
+                set_last_error(ERROR_INVALID_FLAGS);
+                return 0;
+            }
+        }
+    } else {
+        // A custom pattern beside a pattern-selecting flag names no one
+        // pattern to answer — the flag and the string disagree.
+        if dw_flags & (DATE_SHORTDATE | DATE_LONGDATE | DATE_YEARS_MONTHS) != 0 {
+            set_last_error(ERROR_INVALID_FLAGS);
+            return 0;
+        }
+        match lp_format.read_string() {
+            Some(pattern) => pattern,
+            None => {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+        }
+    };
+
+    let mut formatted = String::new();
+    if !format_date_pattern(&pattern, &date, &mut formatted) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    // Win32 answers the character count including the written null
+    // terminator, and a zero-size request answers the size needed.
+    let written = formatted.len() as u32 + 1;
+
+    // A null buffer beside a zero size answers the size needed, wine's
+    // probe; beside a nonzero size it answers nothing.
+    if lp_date_str.is_null() {
+        if cch_date != 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        return written;
+    }
+    if cch_date == 0 {
+        return written;
+    }
+    if cch_date < written {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    let buffer = lp_date_str.as_mut_ptr();
+    // Safety: the checks above bound `cch_date` at or above `written`,
+    // the formatted string's length plus its null terminator, so this
+    // copy and terminator land inside the guest's buffer.
+    unsafe {
+        std::ptr::copy_nonoverlapping(formatted.as_ptr(), buffer, formatted.len());
+        std::ptr::write(buffer.add(formatted.len()), 0);
+    }
+    written
+}
+
+/// The SYSTEMTIME spelling of the clock's local instant.
+fn local_system_time() -> SYSTEMTIME {
+    let now = clock().local_now();
+    SYSTEMTIME {
+        wYear: now.year() as u16,
+        wMonth: now.month() as u16,
+        wDay: now.day() as u16,
+        wDayOfWeek: now.weekday().number_from_sunday() as u16,
+        wHour: now.hour() as u16,
+        wMinute: now.minute() as u16,
+        wSecond: now.second() as u16,
+        wMilliseconds: (now.nanosecond() / 1_000_000).min(999) as u16,
+    }
 }
 
 #[cfg(test)]
@@ -555,5 +804,332 @@ mod tests {
             "the counter answers to a real buffer"
         );
         assert!(counter.QuadPart >= 0, "the counter reads its own elapsed");
+    }
+
+    // ── GetDateFormat (issue #113) ───────────────────────────────────────
+
+    /// A pinned date the tests format: the date fields stand alone, the
+    /// clock never reads them.
+    fn stamp(year: u16, month: u16, day: u16) -> SYSTEMTIME {
+        SYSTEMTIME {
+            wYear: year,
+            wMonth: month,
+            wDay: day,
+            wDayOfWeek: 0,
+            wHour: 0,
+            wMinute: 0,
+            wSecond: 0,
+            wMilliseconds: 0,
+        }
+    }
+
+    const SHORTDATE: u32 = 0x0001;
+    const LONGDATE: u32 = 0x0002;
+    const YEARS_MONTHS: u32 = 0x0008;
+
+    fn null_lpstr() -> LPSTR {
+        LPSTR::from_raw(std::ptr::null_mut())
+    }
+
+    fn null_lpcstr() -> LPCSTR {
+        LPCSTR::from_raw(std::ptr::null())
+    }
+
+    #[test]
+    fn the_short_date_default_answers_the_invariant_english_short_date() {
+        let date = stamp(2014, 7, 4);
+        let mut buffer = [0u8; 24];
+        let written = unsafe {
+            get_date_format_a(
+                LCID(0),
+                SHORTDATE,
+                &date,
+                null_lpcstr(),
+                LPSTR::from_raw(buffer.as_mut_ptr()),
+                buffer.len() as u32,
+            )
+        };
+        // Win32 answers the character count including the written null
+        // terminator.
+        assert_eq!(written, "7/4/2014".len() as u32 + 1);
+        assert_eq!(
+            std::str::from_utf8(&buffer[..written as usize])
+                .expect("the formatted buffer answers utf-8"),
+            "7/4/2014\0"
+        );
+    }
+
+    #[test]
+    fn the_long_date_default_answers_the_invariant_english_long_date() {
+        let date = stamp(2014, 7, 4);
+        let mut buffer = [0u8; 32];
+        let written = unsafe {
+            get_date_format_a(
+                LCID(0),
+                LONGDATE,
+                &date,
+                null_lpcstr(),
+                LPSTR::from_raw(buffer.as_mut_ptr()),
+                buffer.len() as u32,
+            )
+        };
+        assert_eq!(written, "Friday, July 4, 2014".len() as u32 + 1);
+        assert_eq!(
+            std::str::from_utf8(&buffer[..written as usize])
+                .expect("the formatted buffer answers utf-8"),
+            "Friday, July 4, 2014\0"
+        );
+    }
+
+    #[test]
+    fn a_custom_pattern_answers_the_named_tokens_and_quoted_literal() {
+        let date = stamp(2014, 7, 4);
+        let date_at_noon = SYSTEMTIME {
+            wHour: 13,
+            wMinute: 5,
+            wSecond: 9,
+            ..date
+        };
+        let pattern = b"dddd, MMMM d, yyyy 'in' h:mm tt\0";
+        let mut buffer = [0u8; 64];
+        let written = unsafe {
+            get_date_format_a(
+                LCID(0),
+                0,
+                &date_at_noon,
+                LPCSTR::from_raw(pattern.as_ptr()),
+                LPSTR::from_raw(buffer.as_mut_ptr()),
+                buffer.len() as u32,
+            )
+        };
+        assert_eq!(written, "Friday, July 4, 2014 in 1:05 PM".len() as u32 + 1);
+        assert_eq!(
+            std::str::from_utf8(&buffer[..written as usize])
+                .expect("the formatted buffer answers utf-8"),
+            "Friday, July 4, 2014 in 1:05 PM\0"
+        );
+    }
+
+    #[test]
+    fn a_custom_pattern_pads_the_repeated_tokens_and_keeps_quoted_letters() {
+        // MMM repeats the month name, dd the padded day, HH/mm/ss the
+        // padded clock fields, and the quoted 'M' stays the literal M.
+        let date = SYSTEMTIME {
+            wYear: 2001,
+            wMonth: 1,
+            wDay: 2,
+            wHour: 3,
+            wMinute: 4,
+            wSecond: 5,
+            ..stamp(2001, 1, 2)
+        };
+        let pattern = b"MMM dd, yyyy 'M' HH:mm:ss\0";
+        let mut buffer = [0u8; 64];
+        let written = unsafe {
+            get_date_format_a(
+                LCID(0),
+                0,
+                &date,
+                LPCSTR::from_raw(pattern.as_ptr()),
+                LPSTR::from_raw(buffer.as_mut_ptr()),
+                buffer.len() as u32,
+            )
+        };
+        assert_eq!(
+            std::str::from_utf8(&buffer[..written as usize])
+                .expect("the formatted buffer answers utf-8"),
+            "Jan 02, 2001 M 03:04:05\0"
+        );
+    }
+
+    #[test]
+    fn a_smaller_buffer_answers_zero_and_names_the_insufficient_buffer() {
+        let date = stamp(2014, 7, 4);
+        let mut buffer = [0u8; 8];
+        crate::process::set_last_error(0);
+        let written = unsafe {
+            get_date_format_a(
+                LCID(0),
+                SHORTDATE,
+                &date,
+                null_lpcstr(),
+                LPSTR::from_raw(buffer.as_mut_ptr()),
+                buffer.len() as u32,
+            )
+        };
+        assert_eq!(written, 0, "the eight-byte buffer holds eight at most");
+        assert_eq!(
+            crate::process::get_last_error(),
+            rine_types::errors::ERROR_INSUFFICIENT_BUFFER
+        );
+    }
+
+    #[test]
+    fn a_null_buffer_with_size_answers_the_needed_size_without_writing() {
+        let date = stamp(2014, 7, 4);
+        let written =
+            unsafe { get_date_format_a(LCID(0), SHORTDATE, &date, null_lpcstr(), null_lpstr(), 0) };
+        assert_eq!(written, 9, "the probe answers the size the string needs");
+    }
+
+    #[test]
+    fn a_bad_argument_answers_zero_and_names_the_invalid_argument() {
+        // A null buffer beside a nonzero size answers nothing, and the
+        // last error names the argument the call cannot read.
+        crate::process::set_last_error(0);
+        let date = stamp(2014, 7, 4);
+        let written = unsafe {
+            get_date_format_a(LCID(0), SHORTDATE, &date, null_lpcstr(), null_lpstr(), 24)
+        };
+        assert_eq!(written, 0);
+        assert_eq!(
+            crate::process::get_last_error(),
+            rine_types::errors::ERROR_INVALID_PARAMETER
+        );
+    }
+
+    #[test]
+    fn a_doubled_quote_inside_a_quoted_run_names_one_quote() {
+        // wine probes `d 'it''s' yy` at 1998-07-04 as "4 it's 98": a
+        // doubled quote inside the quotes names one quote character, and
+        // the run closes only at the quote that follows.
+        let date = stamp(1998, 7, 4);
+        let pattern = b"d 'it''s' yy\0";
+        let mut buffer = [0u8; 24];
+        let written = unsafe {
+            get_date_format_a(
+                LCID(0),
+                0,
+                &date,
+                LPCSTR::from_raw(pattern.as_ptr()),
+                LPSTR::from_raw(buffer.as_mut_ptr()),
+                buffer.len() as u32,
+            )
+        };
+        assert_eq!(written, 10, "\"4 it's 98\" plus the terminator");
+        assert_eq!(
+            std::str::from_utf8(&buffer[..written as usize])
+                .expect("the formatted buffer answers utf-8"),
+            "4 it's 98\0"
+        );
+    }
+
+    #[test]
+    fn a_multibyte_pattern_letter_rides_through_and_never_stalls_the_scan() {
+        // A multibyte pattern character is no token: it rides through as a
+        // literal, and the scan never strands its own index.
+        let date = stamp(2014, 7, 4);
+        let pattern = [0xc3, 0xa9, b' ', b'd', 0];
+        let mut buffer = [0u8; 24];
+        let written = unsafe {
+            get_date_format_a(
+                LCID(0),
+                0,
+                &date,
+                LPCSTR::from_raw(pattern.as_ptr()),
+                LPSTR::from_raw(buffer.as_mut_ptr()),
+                buffer.len() as u32,
+            )
+        };
+        assert_eq!(
+            std::str::from_utf8(&buffer[..written as usize])
+                .expect("the formatted buffer answers utf-8"),
+            "é 4\0"
+        );
+    }
+
+    #[test]
+    fn years_months_answers_the_invariant_year_over_month_pattern() {
+        // The flag's rule beside a null format, pinned beside wine: the
+        // date answers month over year and names no day.
+        let date = stamp(2026, 7, 4);
+        let mut buffer = [0u8; 24];
+        let written = unsafe {
+            get_date_format_a(
+                LCID(0),
+                YEARS_MONTHS,
+                &date,
+                null_lpcstr(),
+                LPSTR::from_raw(buffer.as_mut_ptr()),
+                buffer.len() as u32,
+            )
+        };
+        assert_eq!(
+            written, 10,
+            "\"July 2026\" is nine characters plus the terminator"
+        );
+        assert_eq!(
+            std::str::from_utf8(&buffer[..written as usize])
+                .expect("the formatted buffer answers utf-8"),
+            "July 2026\0"
+        );
+    }
+
+    #[test]
+    fn years_months_beside_the_short_date_flag_answers_zero_and_names_the_bad_flags() {
+        crate::process::set_last_error(0);
+        let date = stamp(2014, 7, 4);
+        let mut buffer = [0u8; 24];
+        let written = unsafe {
+            get_date_format_a(
+                LCID(0),
+                SHORTDATE | YEARS_MONTHS,
+                &date,
+                null_lpcstr(),
+                LPSTR::from_raw(buffer.as_mut_ptr()),
+                buffer.len() as u32,
+            )
+        };
+        assert_eq!(written, 0, "two pattern flags name no pattern");
+        assert_eq!(
+            crate::process::get_last_error(),
+            rine_types::errors::ERROR_INVALID_FLAGS
+        );
+    }
+
+    #[test]
+    fn years_months_beside_a_custom_pattern_answers_zero_and_names_the_bad_flags() {
+        crate::process::set_last_error(0);
+        let date = stamp(2014, 7, 4);
+        let pattern = b"yyyy\0";
+        let mut buffer = [0u8; 24];
+        let written = unsafe {
+            get_date_format_a(
+                LCID(0),
+                YEARS_MONTHS,
+                &date,
+                LPCSTR::from_raw(pattern.as_ptr()),
+                LPSTR::from_raw(buffer.as_mut_ptr()),
+                buffer.len() as u32,
+            )
+        };
+        assert_eq!(written, 0, "the flag names its own pattern");
+        assert_eq!(
+            crate::process::get_last_error(),
+            rine_types::errors::ERROR_INVALID_FLAGS
+        );
+    }
+
+    #[test]
+    fn a_format_beside_a_pattern_flag_answers_zero_and_names_the_bad_flags() {
+        crate::process::set_last_error(0);
+        let date = stamp(2014, 7, 4);
+        let mut buffer = [0u8; 32];
+        let pattern = b"yyyy";
+        let written = unsafe {
+            get_date_format_a(
+                LCID(0),
+                SHORTDATE,
+                &date,
+                LPCSTR::from_raw(pattern.as_ptr()),
+                LPSTR::from_raw(buffer.as_mut_ptr()),
+                buffer.len() as u32,
+            )
+        };
+        assert_eq!(written, 0, "the flag and the format disagree");
+        assert_eq!(
+            crate::process::get_last_error(),
+            rine_types::errors::ERROR_INVALID_FLAGS
+        );
     }
 }

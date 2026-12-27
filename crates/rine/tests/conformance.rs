@@ -1197,10 +1197,10 @@ fn a_baseline_entry_answering_no_divergence_is_ready_to_retire() {
 #[test]
 fn the_exit_divergence_line_names_exports_crossed_with_maturity_tags() {
     // The boot-level report line (issue #82): the exports the run crossed,
-    // maturity tags read from its rows — the wrapper's `stubbed` ApiCall
-    // row beside the loader's fallback-bound import row. A `stubbed`-tagged
-    // case calls one registered stubbed export and one fallback-bound
-    // import, so the line names both apart.
+    // maturity tags read from its rows — the wrapper's ApiCall row beside
+    // the loader's fallback-bound import row. The case calls one partially
+    // implemented export and one fallback-bound import, so the line names
+    // both apart.
     let kernel32_imports = |imports: Vec<ImportResolution>| DllSummary {
         dll_name: "kernel32.dll".to_string(),
         delay_load: false,
@@ -1214,7 +1214,7 @@ fn the_exit_divergence_line_names_exports_crossed_with_maturity_tags() {
         DevEvent::ApiCall {
             dll: "kernel32.dll".to_string(),
             name: "GetDateFormatA".to_string(),
-            maturity: "stubbed".to_string(),
+            maturity: "partial".to_string(),
             args: Vec::new(),
             retval: Some(0),
             thread_id: 1,
@@ -1247,7 +1247,7 @@ fn the_exit_divergence_line_names_exports_crossed_with_maturity_tags() {
     assert_eq!(
         crossed_exports(&events),
         [
-            "kernel32.dll!GetDateFormatA (stubbed ApiCall)".to_string(),
+            "kernel32.dll!GetDateFormatA (partial ApiCall)".to_string(),
             "kernel32.dll!GetUserGeoID (unimplemented import)".to_string(),
         ],
     );

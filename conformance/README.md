@@ -85,7 +85,8 @@ particular wine build or rine coverage state:
   number reaches the diff. If you add an `answer:` spelling to the
   collapse pass, the line stops diverging and the baseline entry retires.
 - `fallback_stub.c` crosses a registered kernel32 export whose wrapper
-  stamps an `ApiCall` row with the `stubbed` maturity tag, then calls a
+  stamps an `ApiCall` row with the `partial` maturity tag (issue #113
+  promoted `GetDateFormatA` off `stubbed`), then calls a
   gdi32 export whose ordinary import the run's **own config file** places
   on the registry's fallback stub: the lane runs this case with
   `--config` and `[dll] force_stub = ["gdi32.dll"]`, the documented

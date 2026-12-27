@@ -1,6 +1,7 @@
 // A fallback-stub export for the differential lane (issue #82, roadmap
-// R9b): the case crosses a registered export rine answers with its
-// `stubbed` maturity tag, then calls a gdi32 export whose ordinary import
+// R9b): the case crosses a registered kernel32 export that carries its
+// maturity tag (GetDateFormatA rides `partial` since issue #113), then
+// calls a gdi32 export whose ordinary import
 // the run's own config file puts on the registry's fallback stub — the
 // `dll.force_stub` exception `docs/standards.md` draws under "Fail loudly
 // at import time". The lane runs this case with `[dll] force_stub =
@@ -9,7 +10,7 @@
 // disposition leaves the rine run at exit 134 while wine lets the guest
 // exit clean. The lane reports that as a boot-level exit-code divergence,
 // and its report line names the exports the run crossed with the maturity
-// tags read from that run's rows: the wrapper's `stubbed` ApiCall row for
+// tags read from that run's rows: the wrapper's `partial` ApiCall row for
 // GetDateFormatA, the loader's import-resolution rows for GetStockObject.
 //
 // The markers go to stdout through kernel32 `WriteFile`, never CRT stdio:

@@ -158,14 +158,17 @@ pub unsafe extern "stdcall" fn GetTimeFormatA(
 /// The caller must ensure that the pointers are valid and point to properly initialized structures and buffers.
 ///
 /// # Returns
-/// The function returns the number of characters written to the buffer, not including the null terminator, or 0 if the function fails.
+/// The number of characters copied into the buffer, including the
+/// terminating null character, or 0 when the call fails with the last
+/// error naming `ERROR_INSUFFICIENT_BUFFER` for a buffer too small,
+/// `ERROR_INVALID_FLAGS` for a format beside a pattern flag, and
+/// `ERROR_INVALID_PARAMETER` for an argument the call cannot answer.
 ///
 /// # Notes
-/// This is a stub implementation and does not perform actual formatting.
-/// It always returns 0.
-/// In a complete implementation, this function would format the date according to the specified locale and format string,
-/// and write the result to the provided buffer. Further, it would also set the last error code on `GetLastError` appropriately in case of failure.
-#[rine_dlls::stubbed]
+/// Missing implementation features:
+/// - Month and day names ride the invariant English locale: the `locale`
+///   argument picks no other locale's names or patterns.
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "stdcall" fn GetDateFormatA(

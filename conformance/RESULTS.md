@@ -62,9 +62,10 @@ failures on x86.
 - `fallback_stub` — the run calls `gdi32!GetStockObject` through the
   registry's fallback stub with the default `terminate` disposition, so
   rine exits 134 where wine exits clean. The boot-level report names the
-  exports the run crossed: `GDI32.dll!GetStockObject` and
-  `kernel32.dll!GetDateFormatA` carry `stubbed` tags — those two are the
-  coverage picks this case puts on the table.
+  exports the run crossed: `kernel32.dll!GetDateFormatA` carries its
+  `partial` tag (issue #113: the wrapper now formats the invariant English
+  dates, so the case's date call crosses a real answer and not the stub's
+  zero).
 - `wine_thread` — the case now agrees clean on both arches (issue #112):
   the x64 run reaches its framework tally with the same answer as wine's
   (802 tests executed, 3 failures, exit 3), and the x86 run answers 856

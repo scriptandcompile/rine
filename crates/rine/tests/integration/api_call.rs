@@ -329,7 +329,7 @@ fn seam_shaped_calls_land_slot_arguments_and_widened_answers() {
     else {
         unreachable!("api_calls filters ApiCall events")
     };
-    assert_eq!(maturity.as_str(), "stubbed");
+    assert_eq!(maturity.as_str(), "partial");
     assert_eq!(args.len(), 6, "arity six lands as six slots");
     assert_eq!(args[0], 0x409, "the en-US LCID crosses its pub-field seam");
     assert_eq!(args[3], 0, "the NULL format rides the string seam as zero");
@@ -475,7 +475,7 @@ fn an_x86_guest_lands_the_seam_shaped_events() {
     else {
         unreachable!("api_calls filters ApiCall events")
     };
-    assert_eq!(maturity.as_str(), "stubbed");
+    assert_eq!(maturity.as_str(), "partial");
     assert_eq!(args.len(), 6, "arity six lands as six slots");
     assert_eq!(args[0], 0x409, "the en-US LCID crosses its pub-field seam");
     let guest_formatted = parse_marker(&capture.stdout_text, "seam_fmt_ret=");

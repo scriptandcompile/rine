@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-27T21:11:09.231133+00:00",
+  "generatedAt": "2026-12-27T22:25:51.923115+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -1125,12 +1125,12 @@
         {
           "name": "GetDateFormatA",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "date_time::GetDateFormatA",
             "source": "kernel32 - date_time.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "date_time::GetDateFormatA",
             "source": "kernel32 - date_time.rs"
           }
@@ -5170,14 +5170,14 @@
     "functions": 393,
     "x64": {
       "implemented": 150,
-      "partial": 208,
-      "stubbed": 29,
+      "partial": 209,
+      "stubbed": 28,
       "unimplemented": 6
     },
     "x86": {
       "implemented": 149,
-      "partial": 214,
-      "stubbed": 29,
+      "partial": 215,
+      "stubbed": 28,
       "unimplemented": 1
     }
   }
