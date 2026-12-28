@@ -33,7 +33,8 @@
         <p class="hero-text">
           The rine-dev app gives you a live view into runtime internals so you can inspect imports,
           file and memory activity, thread and synchronization state, window and dialog behavior,
-          graphics operations, event signaling, and process output while an application is running.
+          graphics operations, API call and fault records, event signaling, and process output while
+          an application is running.
         </p>
       </section>
 
@@ -116,6 +117,22 @@
             <p>Captures dialog interactions and state so common dialog flows can be inspected and verified.</p>
           </div>
           <img src="img/dev/dialogs.png" alt="rine-dev Dialogs tab screenshot">
+        </article>
+
+        <article class="screen-card" id="calls">
+          <div class="screen-copy">
+            <h2>Calls</h2>
+            <p>Streams every API call the run makes through the DLL registry — DLL, export, maturity tag, arguments, and return value — so the answers the guest actually got can be audited without a debugger.</p>
+          </div>
+          <img src="img/dev/calls.png" alt="rine-dev Calls tab screenshot">
+        </article>
+
+        <article class="screen-card" id="faults">
+          <div class="screen-copy">
+            <h2>Faults</h2>
+            <p>Tables the fault records the run streams: exception code, disposition obeyed, faulting address, and the DLL export whose stub or partial answer raised the fault.</p>
+          </div>
+          <img src="img/dev/faults.png" alt="rine-dev Faults tab screenshot">
         </article>
 
         <article class="screen-card" id="events">
