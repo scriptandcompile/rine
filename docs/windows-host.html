@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="A plain-English walkthrough of running rine as a library: your own program starts a Windows app, watches every Windows call it makes, and lists the handles, windows, threads and memory the run creates.">
+  <title>rine | Using rine as a Windows host — Technical Whitepaper</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/styles.css">
+  <link rel="stylesheet" href="css/whitepaper.css">
+</head>
+<body>
+  <div class="page-shell">
+    <header class="site-header site-header-solid">
+      <a class="brand" href="index.html" aria-label="rine home">
+        <span class="brand-mark">R</span>
+        <span class="brand-name">Rine</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a href="index.html">Home</a>
+        <a href="technical.html">Technical</a>
+        <div>|</div>
+        <a href="dll-support.html">DLL Support</a>
+        <a href="dev-app-tour.html">Dev App Tour</a>
+      </nav>
+    </header>
+
+    <main class="wp-hero">
+      <p class="eyebrow">Technical whitepaper · walkthrough</p>
+      <h1>Using rine as a Windows host.</h1>
+      <p class="hero-text">
+        rine runs Windows programs from the command line. The same loader is also a Rust library:
+        your own program can start a Windows app, watch every Windows call it makes and the answer
+        it gets, and list the handles, windows, threads and memory the run has — while the app is
+        still running. This walkthrough explains how that works and why it is what you need to check
+        another application's Windows behavior.
+      </p>
+      <ul class="wp-meta">
+        <li>Written against rine 0.1.4</li>
+        <li>December 2026</li>
+      </ul>
+    </main>
+
+    <div class="wp-layout">
+      <article class="wp-article">
+        <section id="why">
+          <h2><span class="wp-kicker">§1</span>Why run the loader from your own program</h2>
+          <p>
+            Suppose you want to know what a Windows program actually does: which Windows functions
+            it calls, with what arguments, what answers it gets back, what it opens, creates and
+            draws. A user sees a program work or fail. A tester wants to see all of that, and wants
+            to see it the same way every time.
+          </p>
+          <p>
+            That is a case rine is built for. rine does not call into a real Windows or borrow a
+            running one: the Windows layer itself — the kernel, the C runtime, the DLLs a PE
+            executable links against — is reimplemented in Rust. When a guest program calls
+            <code>CreateEvent</code> or <code>CreateWindowEx</code>, that call lands in code rine
+            wrote, which can record the call, answer it, and tell you what happened.
+          </p>
+          <p>
+            Running from the command line is fine for users, and useless for a tester who wants to
+            drive the run and ask questions while it is in flight. So rine also ships as a library
+            crate: the exact same engine the command uses, opened up to your code. Everything that
+            follows is about that library.
+          </p>
+        </section>
+
+        <section id="library">
+          <h2><span class="wp-kicker">§2</span>The library and the session object</h2>
+          <p>
+            The library is the <code>rine</code> crate, the same one whose binary you run as
+            <code>rine ./hello.exe</code>: the command builds a <em>session</em> out of your flags
+            and starts it. A library host builds that session in code instead. The type is
+            <code>GuestSession</code>: you construct it with the path of the program to run, add
+            whatever the run needs, and call <code>run()</code>.
+          </p>
+          <div class="wp-code">
+            <pre><code><span class="k">use</span> rine::session::<span class="t">GuestSession</span>;
+
+<span class="k">let</span> session = <span class="t">GuestSession</span>::<span class="f">new</span>(<span class="s">"hello.exe"</span>)
+    .<span class="f">with_guest_args</span>([<span class="s">"--quiet"</span>.<span class="f">into</span>()])          <span class="c">// args for the program itself</span>
+    .<span class="f">with_config</span>(<span class="t">AppConfig</span>::<span class="f">default</span>())            <span class="c">// configuration, typed, in memory</span>
+    .<span class="f">with_injected_env</span>(<span class="s">"COMSPEC"</span>, <span class="s">"C:\\windows\\system32\\cmd.exe"</span>)
+    .<span class="f">with_run_record_destination</span>(<span class="t">Destination</span>::<span class="f">File</span>(<span class="s">"run-record.json"</span>.<span class="f">into</span>()));
+
+<span class="k">match</span> session.<span class="f">run</span>() {
+    <span class="c">// `run` never returns normally: the program takes the process, and its</span>
+    <span class="c">// own exit code ends the process with it.</span>
+    <span class="t">Ok</span>(never) =&gt; <span class="k">match</span> never {},
+    <span class="t">Err</span>(error) =&gt; <span class="f">eprintln!</span>(<span class="s">"the program never started: {error}"</span>),
+}</code></pre>
+          </div>
+          <p>
+            Everything the command line can spell, the session exposes as typed input: the guest's
+            own arguments, a configuration file or a typed configuration object, environment
+            variables to give the guest (and which host variables it may keep), and where the run
+            should leave its record. Problems it can catch early — a bad path, a file that isn't a
+            valid PE, an import it cannot resolve — come back as ordinary typed errors before
+            anything is launched.
+          </p>
+          <p>
+            One behavior to understand: <code>run()</code> hands the process to the guest. The
+            guest runs until it exits, and its exit code becomes the process's exit code. A program
+            that wants to host many subjects, and stay alive itself, hosts each one in a small
+            child process and reads the exit code back — which is exactly what rine's own test suite
+            does.
+          </p>
+        </section>
+
+        <section id="state">
+          <h2><span class="wp-kicker">§3</span>Every run owns its own state</h2>
+          <p>
+            Here is the part that makes hosting worth it. Windows state is bookkeeping: a table of
+            every handle the program opened, every window it created, every patch of memory it
+            allocated, its environment, its copy of the registry. If that bookkeeping lived in one
+            global place, a second run would overwrite the first, and no answer you asked the
+            runtime would say <em>which</em> program it belonged to.
+          </p>
+          <p>
+            In rine, it doesn't. Each run carries its own set of that bookkeeping — the handle
+            table, the thread ids, the TLS slots, the window and class tables, the GDI drawing
+            objects, the memory regions, the loaded module list, the environment, the registry
+            store, the clock, and the C runtime tables. The run writes its state only into its own
+            copy, and every question the runtime answers comes out of the run's copy.
+          </p>
+          <p>
+            Two consequences, and they are the whole point for a tester: nothing is shared between
+            two runs that could collide, and every answer you get can be attributed to the run that
+            wrote it. If a run fails before its program starts, the next attempt starts clean —
+            fresh tables, no leftovers.
+          </p>
+        </section>
+
+        <section id="watching">
+          <h2><span class="wp-kicker">§4</span>Watching a run while it happens</h2>
+          <p>
+            A session gives you two ways to watch, and they both keep working while the guest is
+            running — from a thread of your own.
+          </p>
+          <h3>Events: what the program does</h3>
+          <p>
+            Pass a callback with <code>with_dev_event_sink</code> and rine streams the run to it as
+            structured rows: every Windows call the guest made with its arguments and the answer it
+            got, the same rows the developer dashboard shows, and a fault record when a guest
+            crashes. This is the raw material of checking another app: not a log a human parses, but
+            a table you can diff.
+          </p>
+          <h3>Queries: what the run has</h3>
+          <p>
+            The session also answers questions about the run's current state, each one a typed
+            method returning typed rows:
+          </p>
+          <ul>
+            <li><strong>memory regions</strong> — what the run has allocated: address, size, and what mapped it;</li>
+            <li><strong>open handles</strong> — every handle still open, with its kind — file, event, mutex, window… — and what the handle was made for;</li>
+            <li><strong>threads and child processes</strong> — with entry points and exit codes;</li>
+            <li><strong>TLS slots</strong> — the thread-local slots still allocated;</li>
+            <li><strong>windows</strong> — class name, title, and the parent-or-owner link;</li>
+            <li><strong>GDI objects</strong> — pens, brushes, fonts, bitmaps, and which device context selects them.</li>
+          </ul>
+          <p>
+            Every query names the row budget it was asked to cap at and the answer carries a format
+            version, so a checker can pin an answer without reading a log line. Tables update as the
+            run goes: a query issued right after the program closes a handle answers without that
+            handle.
+          </p>
+        </section>
+
+        <section id="example">
+          <h2><span class="wp-kicker">§5</span>Driving a run: the worked example</h2>
+          <p>
+            Put the pieces together and you get the shape rine's own test suite uses. The parent
+            process spawns a small child whose job is to host one guest. In the child, a watcher
+            thread asks questions while the guest runs; when the guest exits, the child's exit code
+            is the guest's exit code, and the parent asserts on what arrived.
+          </p>
+          <div class="wp-code">
+            <pre><code><span class="c">// In the child process: host the guest, watch from another thread.</span>
+<span class="k">use</span> std::sync::<span class="t">Arc</span>;
+<span class="k">use</span> std::time::<span class="t">Duration</span>;
+
+<span class="k">let</span> session = <span class="t">Arc</span>::<span class="f">new</span>(
+    <span class="t">GuestSession</span>::<span class="f">new</span>(<span class="s">"fixture.exe"</span>)
+        .<span class="f">with_config</span>(<span class="t">AppConfig</span>::<span class="f">default</span>())
+        .<span class="f">with_run_record_destination</span>(<span class="t">Destination</span>::<span class="f">File</span>(<span class="s">"record.json"</span>.<span class="f">into</span>()))
+        .<span class="f">with_dev_event_sink</span>(|event: <span class="t">DevEvent</span>| {
+            <span class="c">// Every call, argument, answer and fault lands here.</span>
+            <span class="f">record</span>(&amp;event);
+        }),
+);
+
+std::thread::<span class="f">spawn</span>({
+    <span class="k">let</span> session = <span class="t">Arc</span>::<span class="f">clone</span>(&amp;session);
+    <span class="k">move</span> || <span class="k">loop</span> {
+        <span class="k">let</span> handles = session.<span class="f">query_handle_table</span>(
+            <span class="t">StateQuery</span>::<span class="f">HandleTable</span> { max_rows: <span class="n">32</span> },
+        );
+        <span class="c">// The fixture opens an event and a mutex, then closes the event.</span>
+        <span class="k">if</span> handles.rows.<span class="f">iter</span>().<span class="f">any</span>(|row| row.kind == <span class="s">"Mutex"</span>) { <span class="k">break</span>; }
+        std::thread::<span class="f">sleep</span>(<span class="t">Duration</span>::<span class="f">from_millis</span>(<span class="n">25</span>));
+    }
+});
+
+session.<span class="f">run</span>(); <span class="c">// never returns; the fixture's exit code ends the child.</span></code></pre>
+          </div>
+          <p class="wp-figure-caption">
+            Simplified from <code>crates/rine/tests/embed_session.rs</code>, which drives real
+            fixtures this way and asserts on the answers, the record, and the exit code.
+          </p>
+          <p>
+            The watcher can keep asking questions until the answers it wants appear — a handle the
+            fixture opens shows up as a live row, and vanishes from the same query the moment the
+            fixture closes it. That is the difference between a black box you poke at after the
+            fact and a host you can interrogate mid-run.
+          </p>
+        </section>
+
+        <section id="hermetic">
+          <h2><span class="wp-kicker">§6</span>Making the check repeat</h2>
+          <p>
+            A check you can run twice and get different answers is not a check. rine's runs are
+            deliberately closed systems:
+          </p>
+          <ul>
+            <li>Pass a typed configuration and the run never reads a configuration file from disk;
+              everything it needs, including which drives map to which host paths — including host
+              paths with spaces and non-ASCII names — is in the object you built.</li>
+            <li>The registry store the run's <code>Reg*</code> calls answer from can be held in
+              memory, so nothing is written to any machine's real state.</li>
+            <li>The guest's environment is whatever you inject; the host variables it may see are
+              ones you allow by name.</li>
+            <li>The run leaves its record at a destination you name, and the record names which
+              build of rine ran the guest.</li>
+          </ul>
+          <p>
+            Run the same fixture twice and the inputs, the answers and the record are the same
+            inputs, answers and record — which is what lets you diff one run against another, or
+            against a capture you kept.
+          </p>
+        </section>
+
+        <section id="exit">
+          <h2><span class="wp-kicker">§7</span>Exit codes, crashes, and clean pipes</h2>
+          <p>
+            A harness needs to trust the plumbing around the guest:
+          </p>
+          <ul>
+            <li>The guest's exit code is the process's exit code. There is no rine code in the
+              way.</li>
+            <li>If the guest crashes, the process ends with exit code 133 — the harness's own
+              crash path, taken without a debugger and without a GUI. The crash also leaves a fault
+              record in the event stream naming the exception and the call that raised it.</li>
+            <li>Standard error carries the guest's own output only. rine's logs go to a file when
+              you ask for them, never onto a stream the harness is scanning for the guest's
+              markers.</li>
+            <li>The binary answers <code>--version</code> with a parseable version string, so a
+              harness can preflight which engine it just launched.</li>
+          </ul>
+        </section>
+
+        <section id="checking">
+          <h2><span class="wp-kicker">§8</span>The shape of the check</h2>
+          <p>
+            Put it together and here is how you check another application's Windows behavior with
+            rine as the host:
+          </p>
+          <ol>
+            <li>Build the subject as a small Windows console program — rine runs the same
+              cross-compiled GNU-toolchain binaries the test suites build.</li>
+            <li>Host it in a child process with a session that spells out its configuration, its
+              drives and its environment.</li>
+            <li>Capture the call stream, the state queries and the exit code while it runs.</li>
+            <li>Diff the answers against a capture you trust — recorded earlier, or from a reference
+              engine like Wine run over the same fixture.</li>
+            <li>Keep the diverges you understand in a baseline file, and let the new ones fail the
+              check.</li>
+          </ol>
+          <p>
+            None of this is a promise that rine answers everything a program asks: the DLL surface
+            is growing, and unsupported answers come back marked as such. A check built this way
+            sees exactly how far the program got, and which call made it stop.
+          </p>
+        </section>
+
+        <section id="boundaries">
+          <h2><span class="wp-kicker">§9</span>What it deliberately does not do</h2>
+          <p>
+            One guest at a time, per hosting process. When the guest exits, the process exits with
+            it, so a harness that wants many subjects spawns one small host per subject — that is
+            the isolation model, and it is on purpose: a run's state can't collide with anything
+            because there is nothing else in the process to collide with. There is no API that runs
+            two guests concurrently in one process. The event and query views above need rine's
+            <code>dev</code> feature, which is on by default.
+          </p>
+        </section>
+
+        <section id="files">
+          <h2><span class="wp-kicker">§10</span>Where this lives</h2>
+          <ul>
+            <li><code>crates/rine/src/session.rs</code> — the session object, its inputs, its queries;
+              the file's own comment states what a session is for.</li>
+            <li><code>crates/rine/tests/embed_session.rs</code> — the suite that drives the library
+              exactly the way this page describes.</li>
+            <li><a href="https://github.com/scriptandcompile/rine/blob/main/README.md">README.md</a> —
+            running programs from the command line, and what the engine supports today.</li>
+            <li><a href="https://github.com/scriptandcompile/rine/blob/main/GLOSSARY.md">GLOSSARY.md</a> —
+              the words the project uses for its own parts, if you want the precise names.</li>
+          </ul>
+        </section>
+      </article>
+
+      <aside class="wp-toc" aria-label="Table of contents">
+        <h2>Contents</h2>
+        <ol>
+          <li><a href="#why">Why run the loader from your own program</a></li>
+          <li><a href="#library">The library and the session object</a></li>
+          <li><a href="#state">Every run owns its own state</a></li>
+          <li><a href="#watching">Watching a run while it happens</a></li>
+          <li><a href="#example">Driving a run: the worked example</a></li>
+          <li><a href="#hermetic">Making the check repeat</a></li>
+          <li><a href="#exit">Exit codes, crashes, and clean pipes</a></li>
+          <li><a href="#checking">The shape of the check</a></li>
+          <li><a href="#boundaries">What it deliberately does not do</a></li>
+          <li><a href="#files">Where this lives</a></li>
+        </ol>
+      </aside>
+    </div>
+
+    <footer class="site-footer">
+      <p>rine project site</p>
+      <p><span id="current-year"></span> • using rine as a Windows host</p>
+    </footer>
+  </div>
+
+  <script src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="A plain-English walkthrough of the DLL machinery: how a Windows program's call becomes a lookup in the DLL registry, a maturity tag, a recorded answer, and what happens when nothing answers.">
+  <title>rine | What happens when a guest calls a Windows function — Technical Whitepaper</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/styles.css">
+  <link rel="stylesheet" href="css/whitepaper.css">
+</head>
+<body>
+  <div class="page-shell">
+    <header class="site-header site-header-solid">
+      <a class="brand" href="index.html" aria-label="rine home">
+        <span class="brand-mark">R</span>
+        <span class="brand-name">Rine</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a href="index.html">Home</a>
+        <a href="technical.html" aria-current="page">Technical</a>
+        <div>|</div>
+        <a href="dll-support.html">DLL Support</a>
+        <a href="dev-app-tour.html">Dev App Tour</a>
+      </nav>
+    </header>
+
+    <main class="wp-hero">
+      <p class="eyebrow">Technical whitepaper · walkthrough</p>
+      <h1>What happens when a guest calls a Windows function.</h1>
+      <p class="hero-text">
+        A Windows program running under rine calls <code>CreateEventW</code> or
+        <code>GetStockObject</code> and gets an answer from Rust code. This page follows one such
+        call from start to finish: how the loader fills in the executable's list of imports, how the
+        DLL registry maps a DLL name to a table of export addresses, what the maturity tags on every
+        export are for, and what happens when nothing answers the call.
+      </p>
+      <ul class="wp-meta">
+        <li>Written against rine 0.1.4</li>
+        <li>December 2026</li>
+      </ul>
+    </main>
+
+    <div class="wp-layout">
+      <article class="wp-article">
+        <section id="list">
+          <h2><span class="wp-kicker">§1</span>The list inside the executable</h2>
+          <p>
+            A Windows program does not carry a copy of <code>CreateEventW</code>. It carries a list:
+            the DLLs it wants, and the functions it wants from each one. To call a function, the
+            program reads the function's address out of that list — the import address table — and
+            jumps there.
+          </p>
+          <p>
+            rine builds its loader around one fact: the loader writes that list itself, before the
+            guest's first instruction runs. Every entry in the table ends up pointing into code rine
+            wrote. The guest knows nothing about this; it calls <code>kernel32!CreateEventW</code>
+            and lands in Rust. Because the call lands there, rine can record the call, answer it,
+            and hand the answer back.
+          </p>
+        </section>
+
+        <section id="walk">
+          <h2><span class="wp-kicker">§2</span>Walking the import table</h2>
+          <p>
+            After mapping the executable into memory, the loader walks the import table one DLL at a
+            time, and one function per DLL at a time. For each entry it asks the DLL registry a
+            question — "what answers <code>kernel32.dll!CreateEventW</code>?" — and writes the
+            answer into the slot the guest will read from. The answer is a function address; the
+            slot is eight bytes wide in a 64-bit image and four in a 32-bit one.
+          </p>
+          <p>
+            The walk records what it resolved: for each DLL, a count of implemented, partial,
+            stubbed and unimplemented imports, plus a line for each one the loader logged as it
+            bound them. A plain import nothing answers stops the run before the guest starts: the
+            loader fails the load and names the imports, in <code>dll!function</code> form, in the
+            error.
+          </p>
+          <p>
+            One exception is made for delay imports, a second table in the image. Windows binds
+            those lazily, on the guest's first call through a slot, so a delay import that nothing
+            answers would still run under Windows. rine resolves the delay table up front, writes the
+            registry's fallback into the slot, counts the import into the summary, and leaves the
+            failure until the guest actually calls through it.</p>
+        </section>
+
+        <section id="registry">
+          <h2><span class="wp-kicker">§3</span>The DLL registry answers a name</h2>
+          <p>
+            The loader asks; the registry answers. The registry is a table of DLL names, each holding
+            a table of exports — function addresses keyed by export name, ordinal numbers keyed
+            apart, and a few data exports whose slots hold the address of a variable instead of a
+            function.
+          </p>
+          <p>
+            DLL names get matched case-insensitively and gain the <code>.dll</code> suffix if the
+            spelling lacks it, so <code>KERNEL32</code>, <code>kernel32</code> and
+            <code>kernel32.dll</code> all name the same table. A DLL's exports come from a plugin:
+            either one compiled into the loader — a kernel32 plugin, a gdi32 plugin — or a separate
+            provider image the configuration file names, opened on demand. Either way, a plugin
+            hands the registry a table of export addresses for the DLL names it declares. The
+            registry installs a DLL's table the first time a lookup names it, and it lets the most
+            recently registered provider keep the exports the two have in common, so a replacement
+            can cover a built-in DLL.
+          </p>
+          <p>
+            A function lookup that misses its DLL's table falls through to the registry's fallback
+            stub — a placeholder with one behavior, covered in section 7 below.
+          </p>
+        </section>
+
+        <section id="tags">
+          <h2><span class="wp-kicker">§4</span>Maturity tags live in the source</h2>
+          <p>
+            Every export written for rine carries a tag above its function:
+            <code>#[rine_dlls::implemented]</code>, <code>#[partial]</code> or
+            <code>#[stubbed]</code>. They are not comments. The build reads them: a build script
+            parses each DLL crate's source, and the tags decide which generated export table an
+            export lands in, whether an ordinal lookup should reach it too, and how the loader warns
+            about it. A <code>partial</code> or <code>stubbed</code> export logs a warning as the
+            import walk binds it, and its doc comment has to say what is missing. The same tags back
+            the public <a href="dll-support.html">DLL support matrix</a>, and a CI check fails the
+            build if any DLL plugin hand-wrote its export table instead of generating it from the
+            tags. The counts in the matrix page are the counts in the source — nothing is
+            hand-maintained twice.
+          </p>
+        </section>
+
+        <section id="example">
+          <h2><span class="wp-kicker">§5</span>One call end to end: CreateEventW</h2>
+          <p>
+            Take <code>CreateEventW</code>. The x64 kernel32 crate declares it tagged
+            <code>partial</code>: events without a name work, named events do not — the name
+            argument is read, but ignored.
+          </p>
+          <div class="wp-code">
+            <pre><code><span class="t">#[rine_dlls::partial]</span>
+<span class="t">#[allow(non_snake_case)]</span>
+<span class="t">#[unsafe(no_mangle)]</span>
+<span class="k">pub unsafe extern</span> <span class="s">"win64"</span> <span class="k">fn</span> <span class="f">CreateEventW</span>(
+    _security_attrs: <span class="t">usize</span>,
+    manual_reset: <span class="t">BOOL</span>,
+    initial_state: <span class="t">BOOL</span>,
+    _name: <span class="t">LPCWSTR</span>,
+) -&gt; <span class="t">HANDLE</span> {
+    <span class="k">let</span> handle = common::sync::<span class="f">create_event</span>(manual_reset, initial_state);
+    <span class="c">// ... the handle is returned, after a dev notification names it an "Event"</span>
+}</code></pre>
+          </div>
+          <p class="wp-figure-caption">
+            The export as it stands in <code>crates/platform/win64-dll/rine64-kernel32/src/sync.rs</code>,
+            body shortened. Its own doc comment explains the tag right on the name argument:
+            "Currently ignored, as named events are not implemented, but it is still read for dev
+            notification purposes."
+          </p>
+          <p>
+            Now follow a guest calling it. The import walk asked the registry for
+            <code>kernel32.dll!CreateEventW</code>, and the registry installed kernel32's table
+            because it was the first lookup of that DLL. The answer for this export is a generated
+            wrapper around the real function, and the wrapper carries the maturity tag
+            <code>partial</code> in its call record. The wrapper calls through to one shared,
+            bitness-neutral event implementation; the x64 and x86 declarations and the ANSI twin
+            <code>CreateEventA</code> all converge on it.
+          </p>
+          <p>
+            That call-through creates a handle in the run's own handle table, and the shared code
+            fires a small dev notification so the dashboard's Events view can show a new event
+            handle, marked manual-reset or auto-reset. The guest gets the handle back in the return
+            register, exactly as the Windows API says it should.
+          </p>
+        </section>
+
+        <section id="wrapper">
+          <h2><span class="wp-kicker">§6</span>The recording wrapper</h2>
+          <p>
+            The address the loader writes into a resolved export's slot is almost never the bare
+            function. When the export's signature allows it, the generated table registers a
+            recording wrapper in its place: the wrapper declares one integer slot per parameter,
+            calls through to the real export, and then emits a record of the call — the DLL name,
+            the export name, the maturity tag, the argument words, and the return value. For
+            signatures built on floats or by-value structs, a typed wrapper declares the real types,
+            so the architecture's float registers arrive whole and the record carries their bits.
+          </p>
+          <p>
+            A few signatures cannot be mirrored this way — a variadic signature has no fixed
+            parameter list to mirror, and a signature without an external ABI cannot promise the
+            guest's calling convention. Those keep their bare registration: the slot holds the
+            function directly, and no call record is emitted. The build prints a warning naming each
+            such export, so the gap between "what runs" and "what the trace covers" is visible
+            without reading the code. When nobody is listening — no dashboard attached, no embedding
+            program — emitting a record costs a single never-taken branch.
+          </p>
+        </section>
+
+        <section id="miss">
+          <h2><span class="wp-kicker">§7</span>When nothing answers</h2>
+          <p>
+            A lookup that matches no export, no stub and no partial gets the registry's fallback
+            stub, and the import walk counts it <code>unimplemented</code>. As of section 2, an
+            ordinary import counted this way already stopped the run at load time. The stub only
+            gets reached when the guest calls through a slot the run configured: a delay import
+            nothing answered, or a DLL the configuration file pins to the fallback with
+            <code>dll.force_stub</code>. What the stub then does is one of three things:
+          </p>
+          <div class="wp-code">
+            <pre><code><span class="k">fn</span> <span class="f">answer_stub</span>() -&gt; <span class="t">u64</span> {
+    <span class="k">match</span> <span class="f">stub_disposition</span>() {
+        <span class="t">StubDisposition::Terminate</span> =&gt; std::process::<span class="f">abort</span>(),
+        <span class="t">StubDisposition::ReturnZero</span> =&gt; <span class="n">0</span>,
+        <span class="t">StubDisposition::Raise</span> =&gt; <span class="f">raise_unimplemented_export_fault</span>(),
+    }
+}</code></pre>
+          </div>
+          <p class="wp-figure-caption">
+            The fallback's whole decision, from <code>crates/rine-dlls/src/registry.rs</code>. The
+            configuration file's runtime section chooses; <code>terminate</code> is the default.
+          </p>
+          <p>
+            <strong>terminate</strong> ends the process through a deliberate abort. A captured run
+            left this way exits with status 134 — the shell's spelling of the abort signal.
+            <strong>return-zero</strong> hands the guest a zero in the return register and lets the
+            run continue. <strong>raise</strong> synthesizes a fault record carrying the
+            customer-definable code <code>0x406E0001</code>, names the DLL and function of the last
+            lookup the registry served with its fallback, and walks the run's exception chain with
+            it. Unless a debugger-like filter resumes the run, the run leaves through the exit-code
+            stage; captured runs end at 134 this way too. The fault record also streams on the same
+            channel as the call records, so the fault that ends a run names itself.
+          </p>
+        </section>
+
+        <section id="records">
+          <h2><span class="wp-kicker">§8</span>Where the records go</h2>
+          <p>
+            The records leave the plugin code through a dev hook installed on the run: each call
+            becomes one row carrying the DLL name, the export name, the maturity tag, the argument
+            words, the return value and the id of the thread that made the call. Those rows stream
+            to the rine-dev dashboard's Calls tab while the app runs, and to the callback of a
+            program hosting rine as a library — the same rows, no debugger attached.
+          </p>
+        </section>
+
+        <section id="hosting">
+          <h2><span class="wp-kicker">§9</span>Why this matters for hosting</h2>
+          <p>
+            That log is the point. The full record of the Windows calls an application made, with
+            their arguments and the answers it got, is viewable in the rine-dev dashboard's Calls tab
+            and streamable to an embedding program. That is what lets another developer check what a
+            program actually did on Windows — call by call, answer by answer. The
+            <a href="windows-host.html">hosting walkthrough</a> shows the same stream from the
+            embedder's side, alongside the state the run left behind.
+          </p>
+        </section>
+
+        <section id="files">
+          <h2><span class="wp-kicker">§10</span>Where this lives</h2>
+          <ul>
+            <li><code>crates/rine-runtime-core/src/loader/resolver.rs</code> — the import walk: the
+            DLL-by-DLL lookup, the IAT writes, the resolution summary.</li>
+            <li><code>crates/rine-dlls/src/registry.rs</code> — the DLL registry: name matching,
+            provider installs, name and ordinal lookups, the fallback stub and its dispositions.</li>
+            <li><code>crates/platform/win64-dll/</code> and <code>crates/platform/win32-dll/</code>
+            — the tagged exports, per bitness; the shared implementations live under
+            <code>crates/platform/win-common/</code>.</li>
+            <li><code>crates/rine-dll-build/src/lib.rs</code> — the build that turns the maturity
+            tags into the generated export tables and reports bare registrations.</li>
+            <li><code>crates/rine-dev/src/lib.rs</code> and <code>crates/rine-channel/src/lib.rs</code>
+            — the call-record row and its path to the dashboard and the embedding program.</li>
+          </ul>
+        </section>
+      </article>
+
+      <aside class="wp-toc" aria-label="Table of contents">
+        <h2>Contents</h2>
+        <ol>
+          <li><a href="#list">The list inside the executable</a></li>
+          <li><a href="#walk">Walking the import table</a></li>
+          <li><a href="#registry">The DLL registry answers a name</a></li>
+          <li><a href="#tags">Maturity tags live in the source</a></li>
+          <li><a href="#example">One call end to end: CreateEventW</a></li>
+          <li><a href="#wrapper">The recording wrapper</a></li>
+          <li><a href="#miss">When nothing answers</a></li>
+          <li><a href="#records">Where the records go</a></li>
+          <li><a href="#hosting">Why this matters for hosting</a></li>
+          <li><a href="#files">Where this lives</a></li>
+        </ol>
+      </aside>
+    </div>
+
+    <footer class="site-footer">
+      <p>rine project site</p>
+      <p><span id="current-year"></span> • what happens when a guest calls a Windows function</p>
+    </footer>
+  </div>
+
+  <script src="js/app.js"></script>
+</body>
+</html>

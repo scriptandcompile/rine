@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="rine technical hub: whitepapers and deep dives on the runtime, plus pages generated from the code itself.">
+  <title>rine | Technical</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/styles.css">
+  <link rel="stylesheet" href="css/whitepaper.css">
+</head>
+<body>
+  <div class="page-shell">
+    <header class="site-header site-header-solid">
+      <a class="brand" href="index.html" aria-label="rine home">
+        <span class="brand-mark">R</span>
+        <span class="brand-name">Rine</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a href="index.html">Home</a>
+        <a href="technical.html" aria-current="page">Technical</a>
+        <div>|</div>
+        <a href="dll-support.html">DLL Support</a>
+        <a href="dev-app-tour.html">Dev App Tour</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="wp-hero">
+        <p class="eyebrow">Technical hub</p>
+        <h1>How the runtime works, from the inside.</h1>
+        <p class="hero-text">
+          Whitepapers and deep dives on the parts of rine you can't see from the CLI: how a run
+          carries its state, how the DLL surface is generated, and what the tooling shows while an
+          app runs. Some of these pages are hand-written; the matrix pages are generated straight
+          from the source exports.
+        </p>
+      </section>
+
+      <section class="section" aria-label="Technical documents">
+        <div class="feature-grid hub-grid">
+          <article class="feature-card hub-card">
+            <p class="eyebrow">Whitepaper · walkthrough</p>
+            <h3>Using rine as a Windows host</h3>
+            <p>
+              How to use rine as a Rust library: your own program starts a Windows app inside the
+              loader, watches every Windows call it makes and the answer it gets, and lists the
+              handles, windows, threads and memory the run creates — a plain-English guide to
+              checking another application's Windows behavior.
+            </p>
+            <a class="button button-primary" href="windows-host.html">Read the whitepaper</a>
+          </article>
+
+          <article class="feature-card hub-card">
+            <p class="eyebrow">Whitepaper · walkthrough</p>
+            <h3>What happens when a guest calls a Windows function</h3>
+            <p>
+              How a guest's Windows call reaches Rust code: the loader fills the executable's import
+              table, the DLL registry maps a DLL name to a table of export addresses, maturity tags
+              on every export decide how much is answered and recorded, and a lookup that misses
+              still gets a controlled end.
+            </p>
+            <a class="button button-primary" href="dll-machinery.html">Read the whitepaper</a>
+          </article>
+
+          <article class="feature-card hub-card">
+            <p class="eyebrow">Generated from source</p>
+            <h3>DLL support matrix</h3>
+            <p>
+              Every exported DLL function with its x64 and x86 support status, generated from the
+              tagged exports in the DLL crates and validated by the CI build.
+            </p>
+            <a class="button button-secondary" href="dll-support.html">Open the matrix</a>
+          </article>
+
+          <article class="feature-card hub-card">
+            <p class="eyebrow">Walkthrough</p>
+            <h3>Dev app tour</h3>
+            <p>
+              A guided tour of the rine-dev dashboard: the live tabs for imports, memory, handles,
+              threads, windows, GDI, API calls and faults while an application is running.
+            </p>
+            <a class="button button-secondary" href="dev-app-tour.html">Take the tour</a>
+          </article>
+        </div>
+      </section>
+
+      <section class="hub-reading" aria-label="Source-side reading">
+        <div class="status-card">
+          <div>
+            <p class="eyebrow">Source-side reading</p>
+            <h2>The docs that live with the code.</h2>
+            <p>
+              These stay in the repository on purpose: the coding standards and the glossary are
+              kept true alongside the code they describe.
+            </p>
+          </div>
+          <ul class="status-list">
+            <li><a href="https://github.com/scriptandcompile/rine/blob/main/README.md">README</a> — running Windows programs with rine, and what the engine supports today.</li>
+            <li><a href="https://github.com/scriptandcompile/rine/blob/main/docs/standards.md">Coding standards</a> — the Win32 interface is the contract the guest app sees; the implementation is bitness-neutral Rust.</li>
+            <li><a href="https://github.com/scriptandcompile/rine/blob/main/GLOSSARY.md">Glossary</a> — the words the project uses for its own parts, when you want the precise names.</li>
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <p>rine project site</p>
+      <p><span id="current-year"></span> • technical hub</p>
+    </footer>
+  </div>
+
+  <script src="js/app.js"></script>
+</body>
+</html>

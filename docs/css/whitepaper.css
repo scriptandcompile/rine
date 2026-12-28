@@ -1,0 +1,323 @@
+/* Shared look for the technical hub and whitepaper pages.
+   Every page styles itself on top of css/styles.css, whose tokens
+   (--bg, --line, --accent, radii, feature-grid, terminal-card...) are
+   all this file reuses. */
+
+/* Anchor jumps (the whitepaper's table of contents) land clear of the
+   sticky header instead of starting underneath it. */
+html {
+  scroll-padding-top: 7rem;
+}
+
+/* Long prose pages sit under the sticky bar for their whole length, so
+   the bar reads as solid on them rather than frosted. */
+.site-header-solid {
+  background: rgba(8, 17, 31, 0.94);
+}
+
+/* Hero for the two pages: same parts as the index hero, shorter title. */
+.wp-hero {
+  padding: 3rem 0 1rem;
+}
+
+.wp-hero h1 {
+  margin: 0;
+  max-width: 26ch;
+  font-size: clamp(2.6rem, 6vw, 4.4rem);
+  line-height: 1.02;
+  letter-spacing: -0.04em;
+}
+
+.wp-hero .hero-text {
+  margin-top: 1.25rem;
+}
+
+/* Chip row under the hero: status, issue numbers, date. */
+.wp-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.8rem;
+  list-style: none;
+  padding: 0;
+  margin: 1.5rem 0 0;
+}
+
+.wp-meta li {
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.03);
+  padding: 0.7rem 1rem;
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+/* Article + sticky table of contents. */
+.wp-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 280px;
+  gap: 3rem;
+  align-items: start;
+  padding-bottom: 4rem;
+}
+
+.wp-article {
+  max-width: 74ch;
+}
+
+.wp-article section {
+  padding: 1.5rem 0 0.5rem;
+}
+
+.wp-article h2,
+.wp-article h3 {
+  margin: 0 0 1rem;
+  letter-spacing: -0.03em;
+}
+
+.wp-article h2 {
+  font-size: clamp(1.7rem, 4vw, 2.4rem);
+  line-height: 1.05;
+}
+
+.wp-article h3 {
+  font-size: 1.2rem;
+  margin-top: 1.75rem;
+}
+
+.wp-article p,
+.wp-article li {
+  color: var(--muted);
+  line-height: 1.7;
+}
+
+.wp-article p {
+  margin: 0 0 1.1rem;
+}
+
+.wp-article ul,
+.wp-article ol {
+  margin: 0 0 1.25rem;
+  padding-left: 1.25rem;
+}
+
+.wp-article li {
+  margin-bottom: 0.45rem;
+}
+
+.wp-article strong,
+.wp-article em {
+  color: var(--text);
+}
+
+.wp-article code {
+  color: #d9fff1;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  padding: 0.08rem 0.35rem;
+  font-size: 0.88em;
+}
+
+/* The section marker rides inside the h2 itself: same size and color as
+   the heading, so it reads as part of the title, not a tag on it. */
+.wp-article h2 .wp-kicker {
+  margin-right: 0.5em;
+  color: inherit;
+  font-family: "IBM Plex Mono", monospace;
+  font-weight: 700;
+}
+
+/* Code figures: plain marked-up code panels, not terminal windows. */
+.wp-article .wp-code {
+  margin: 0 0 1.5rem;
+  padding: 1.25rem 1.5rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel-strong);
+}
+
+.wp-code pre {
+  margin: 0;
+  overflow-x: auto;
+  line-height: 1.6;
+}
+
+/* Undo the prose inline-code chip inside the block-level samples. */
+.wp-code code {
+  background: none;
+  border: none;
+  padding: 0;
+  color: #e6edf3;
+  font-size: 0.92rem;
+}
+
+/* Rust token palette: keywords, types, names, strings, comments, numbers. */
+.wp-code .k { color: #ff7b72; }
+.wp-code .t { color: #79c0ff; }
+.wp-code .f { color: #d2a8ff; }
+.wp-code .s { color: #a5d6ff; }
+.wp-code .c { color: #8b949e; }
+.wp-code .n { color: #79c0ff; }
+
+/* The caption that follows a code figure hugs it; see wp-article spacing. */
+.wp-figure-caption {
+  margin: -1rem 0 1.5rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+/* Prose tables, if a page grows one. */
+.wp-table-shell {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  overflow-x: auto;
+  margin: 0 0 1.5rem;
+}
+
+.wp-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.92rem;
+}
+
+.wp-table caption {
+  text-align: left;
+  padding: 1rem 1.25rem 0.5rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.wp-table th,
+.wp-table td {
+  text-align: left;
+  padding: 0.8rem 1.25rem;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+  color: var(--muted);
+}
+
+.wp-table th {
+  color: var(--accent);
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.wp-table td {
+  line-height: 1.55;
+}
+
+.wp-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.wp-table code {
+  color: #d9fff1;
+  background: rgba(0, 0, 0, 0.28);
+  border-radius: 0.4rem;
+  padding: 0.06rem 0.3rem;
+}
+
+/* Callout: the premise / pull-quote card. */
+.wp-callout {
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-md);
+  background: var(--panel-strong);
+  padding: 1.25rem 1.5rem;
+  margin: 0 0 1.5rem;
+}
+
+.wp-callout p {
+  margin: 0;
+}
+
+.wp-callout p + p {
+  margin-top: 0.75rem;
+}
+
+/* Table of contents card, sticky beside the article. */
+.wp-toc {
+  position: sticky;
+  top: 6rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  padding: 1.25rem 1.4rem;
+}
+
+.wp-toc h2 {
+  margin: 0 0 0.75rem;
+  font-size: 0.85rem;
+  font-weight: 700;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.wp-toc ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.45rem;
+}
+
+.wp-toc a {
+  color: var(--muted);
+  font-size: 0.9rem;
+  line-height: 1.4;
+}
+
+.wp-toc a:hover,
+.wp-toc a:focus-visible {
+  color: var(--text);
+}
+
+/* Hub cards on the technical page. */
+.hub-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.hub-card h3 {
+  font-size: 1.35rem;
+}
+
+.hub-card .button {
+  margin-top: 1rem;
+  min-height: 2.4rem;
+}
+
+.hub-reading {
+  padding: 5rem 0 3rem;
+}
+
+.hub-reading .status-card {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+}
+
+.hub-reading .status-list a {
+  color: var(--text);
+}
+
+.hub-reading .status-list a:hover {
+  color: var(--accent);
+}
+
+@media (max-width: 980px) {
+  .wp-layout,
+  .hub-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .wp-toc {
+    position: static;
+    order: -1;
+  }
+
+  .hub-reading .status-card {
+    grid-template-columns: 1fr;
+  }
+}
