@@ -1,12 +1,20 @@
-# rine Roadmap — the oracle track
+# rine roadmap
 
-> **Purpose:** index of open tracks toward one objective: **make rine a
-> testing oracle good enough to replace Wine in calxgloss's capture lanes**
-> (baseline, reference-app, scenario). API conformance work continues
-> underneath, and the differential lane steers coverage picks by its own
-> reports — see `conformance/RESULTS.md`.
+> **Purpose:** index of open tracks toward the rine project: **make standard
+> Windows programs run on Linux** — every one of them faithful through the
+> Win32 interface a guest app sees, honored exactly per `docs/standards.md`,
+> and API coverage growing wherever the differential lane says rine
+> diverges.
 >
-> **Where this comes from:** the calxgloss research corpus
+> The project has two objectives, and one feeds the other: the **run
+> objective** (a standard Windows program runs, draws, and exits with the
+> right answers) and the **oracle objective** — **make rine a testing oracle
+> good enough to replace Wine in calxgloss's capture lanes** (baseline,
+> reference-app, scenario). The oracle objective is this file's §Endgame,
+> not its whole picture: conformance work feeds both, since an oracle worth
+> replacing Wine with is a machine standard programs run on.
+>
+> **Where the objective came from:** the calxgloss research corpus
 > `docs/research/rine-oracle/` (reviewed at this repo's `da46c32`). Its
 > finding: rine's strategic advantage over Wine as a harness is that one
 > codegen seam — `rine-dll-build::generate_metadata_code` + `DllRegistry` —
@@ -19,24 +27,6 @@
 > track leaves the matrix and this file — its design lives in its closed
 > issue, and its decisions land in the code and the glossary.
 
-## The wire contract we must honor
-
-calxgloss drives its emulator through a narrow contract, pinned in
-`crates/pipeline/calxgloss-testgen/src/wine.rs`. To drop into those lanes
-`CALXGLOSS_WINE`-style, rine must:
-
-- answer `--version` with a parseable version string;
-- run a cross-compiled `x86_64-pc-windows-gnu` console EXE with piped
-  stdio and a controlled env/CWD, and exit with the guest's own exit code —
-  including a crash path that exits `133` via the harness's
-  `SetUnhandledExceptionFilter` → `TerminateProcess`, with no debugger and
-  no GUI;
-- keep **stderr free of rine's own logs** (calxgloss scans stderr for the
-  harness's `module base = 0x…` line);
-- support a host-path drive mapping that tolerates non-ASCII host paths.
-
-The cutover definition-of-done (§Endgame) replays this contract green.
-
 ## Status matrix
 
 | # | Track | Area | Blocked by | Next step |
@@ -45,7 +35,16 @@ The cutover definition-of-done (§Endgame) replays this contract green.
 | R12 | **Golden-standard visual harness** — golden-image regression of control drawing against pinned canonical environments | new `crates/rine-test-utils`, `crates/platform/win-common/rine-common-user32` composition, `tests/goldens/` | R14's pixels | transfer the branch's self-contained scaffolding; issue #115 carries the design |
 | R13 | **MSI installer scope for configuration** — one config base per installed package, per-executable overrides, direct-run behavior unchanged | `crates/rine-types` config scope keys, runtime config load/merge, registry + WIN.INI paths, `rine-config` | — | land scope primitives and identity resolution; issue #116 carries the design |
 
-Coverage picks come from the differential lane's own reports and from the baseline entries those reports retire — `conformance/RESULTS.md` and `conformance/baseline/divergences.txt`. A track aimed at the objective below gets a row when it is opened.
+Coverage picks come from two directions, and a track aimed at either
+objective gets a row when it is opened:
+
+- the differential lane's own reports and the baseline entries those
+  reports retire — `conformance/RESULTS.md` and
+  `conformance/baseline/divergences.txt`;
+- what stops a standard program cold at load: the frontier right now is
+  `ws2_32` an empty placeholder crate, `comctl32` no crate at all (the
+  listview/treeview/tab layer standard apps carry their controls on), and
+  `shell32` answering only its drag-drop and `ShellExecute` exports.
 
 ## Track briefs
 
@@ -111,6 +110,24 @@ or installer markers yet — so the first slice pins the identity model and
 its evidence rules with fixtures before any runtime path moves. The
 migration stays lazy, seeding an installer base from an existing per-app
 config on first access rather by rewriting the `~/.rine/apps` tree.
+
+## The wire contract the oracle objective must honor
+
+calxgloss drives its emulator through a narrow contract, pinned in
+`crates/pipeline/calxgloss-testgen/src/wine.rs`. To drop into those lanes
+`CALXGLOSS_WINE`-style, rine must:
+
+- answer `--version` with a parseable version string;
+- run a cross-compiled `x86_64-pc-windows-gnu` console EXE with piped
+  stdio and a controlled env/CWD, and exit with the guest's own exit code —
+  including a crash path that exits `133` via the harness's
+  `SetUnhandledExceptionFilter` → `TerminateProcess`, with no debugger and
+  no GUI;
+- keep **stderr free of rine's own logs** (calxgloss scans stderr for the
+  harness's `module base = 0x…` line);
+- support a host-path drive mapping that tolerates non-ASCII host paths.
+
+The cutover definition-of-done (§Endgame) replays this contract green.
 
 ## Endgame — definition of done for the oracle objective
 
