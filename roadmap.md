@@ -39,10 +39,37 @@ The cutover definition-of-done (§Endgame) replays this contract green.
 
 ## Status matrix
 
-No open track rows. Coverage picks come from the differential lane's own
-reports and from the baseline entries those reports retire —
-`conformance/RESULTS.md` and `conformance/baseline/divergences.txt`. A
-track aimed at the objective below gets a row when it is opened.
+| # | Track | Area | Blocked by | Next step |
+|---|-------|------|-----------|-----------|
+| R12 | **Golden-standard visual harness** — golden-image regression of control drawing against pinned canonical environments | new `crates/rine-test-utils`, `crates/platform/win-common/rine-common-user32` composition, `tests/goldens/` | — | transfer the branch's self-contained scaffolding; issue #115 carries the design |
+
+Coverage picks come from the differential lane's own reports and from the baseline entries those reports retire — `conformance/RESULTS.md` and `conformance/baseline/divergences.txt`. A track aimed at the objective below gets a row when it is opened.
+
+## Track briefs
+
+The matrix names the tracks; the briefs carry their designs. Pick up a
+track by checking what the code answers today — status lives in the code
+and the issues, not in this file.
+
+### R12 — Golden-standard visual harness
+
+Opened as #115. The June 2026 `golden-harness` branch carries the design
+(`docs/plans/golden-harness-plan.md`) under an earlier decision that kept
+it archived: only its canonical-environment pieces were cherry-picked to
+main — today `crates/rine-types/src/canonical_env.rs`, consumed by the
+session and the environment runtime — while the theme harness stayed on
+the branch. Picking the track up supersedes that decision: the branch's
+self-contained scaffolding (PNG compare, JSON assertion engine,
+matrix-aware golden paths, `RenderTheme`) transfers to main, while
+everything welded to the June internals — the user32 composition harness,
+mismatch reporting, CI wiring — rebuilds over the seams main grew since:
+the composition module and window/GDI fixture traffic, the differential
+lane's report-and-artifact pattern, the dev-hook run record, and
+`wine-11.0` as the pinned reference engine. The branch stays an archive:
+six commits, 174 behind main, and its two-dot diff would delete the very
+fixture traffic main needs. Goldens are reference captures, so R12 serves
+the objective's reference-app lane after cutover, not the Endgame cutover
+itself; API coverage picks stay differential-lane-driven.
 
 ## Endgame — definition of done for the oracle objective
 
