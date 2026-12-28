@@ -188,7 +188,7 @@
         </section>
 
         <section id="binding">
-          <h2><span class="wp-kicker">§5</span>The binding seam: filling the import table</h2>
+          <h2><span class="wp-kicker">§5</span>The binding step: filling the import table</h2>
           <p>
             The import directory is the image's list of debts: one entry per DLL it wants to call,
             each pointing at a lookup table naming the functions wanted and at a matching table of
@@ -274,8 +274,7 @@
             data mapped and relocated, an import table full of working addresses, a thread
             environment block on the segment register, and its command line waiting to be asked
             for. Most Windows programs never return from the jump — they end the run by calling
-            <code>ExitProcess</code>, which leaves through rine's exit stage, the same one the
-            crash-handling walkthrough's exit codes ride. A rare guest whose entry point really
+            <code>ExitProcess</code>, which leaves through rine's exit stage, the same one the crash-handling walkthrough follows. A rare guest whose entry point really
             does return exits with its return value: rine calls <code>std::process::exit</code> with
             whatever the entry left in the return register
             (<code>crates/rine/src/session.rs</code>).
@@ -290,7 +289,7 @@
             wants. That is also why a hand-written frame is all that was needed: Windows startup
             code does not look for arguments on the stack the way a Linux program's startup does.
             A guest asks for its command line: the launcher publishes the guest's image path and
-            trailing arguments as the run's argv before entry, and every seam that hands out
+            trailing arguments as the run's argv before entry, and every place that hands out
             arguments — the <code>GetCommandLineA</code> and <code>GetCommandLineW</code> pair, the
             C runtime's argument arrays, the linker's command-line data cell — reads that one row,
             so a guest that takes an argument hears the run's, not rine's own command line
@@ -338,8 +337,7 @@
             <li><code>crates/rine-runtime-core/src/loader/memory.rs</code> — the mapping:
             <code>mmap</code> at the preferred base or an arbitrary one, section copying,
             relocations, and the final section protections.</li>
-            <li><code>crates/rine-runtime-core/src/loader/resolver.rs</code> — the binding seam:
-            the import walk, the four maturity counts, the delay-import pass, and the IAT write.</li>
+            <li><code>crates/rine-runtime-core/src/loader/resolver.rs</code> — the binding pass: the import walk, the four maturity counts, the delay-import pass, and the import-table write.</li>
             <li><code>crates/rine-runtime-core/src/loader/entry.rs</code> — the bounds check, the
             x64 and x86 trampolines, and the returned exit code.</li>
             <li><code>crates/rine/src/session.rs</code> — the order of work, the pre-entry state:
@@ -363,7 +361,7 @@
           <li><a href="#readfile">From file to a picture of the program</a></li>
           <li><a href="#mapping">Where the sections land, and when they get their protections</a></li>
           <li><a href="#relocs">Base relocations: fixing the addresses an image bakes in</a></li>
-          <li><a href="#binding">The binding seam: filling the import table</a></li>
+          <li><a href="#binding">The binding step: filling the import table</a></li>
           <li><a href="#threadstate">Thread state: a TEB the guest can read</a></li>
           <li><a href="#entry">The jump: what the entry point sees</a></li>
           <li><a href="#stackheap">Stack, heap, and the command line</a></li>

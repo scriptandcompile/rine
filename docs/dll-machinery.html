@@ -95,8 +95,7 @@
             function.
           </p>
           <p>
-            DLL names get matched case-insensitively and gain the <code>.dll</code> suffix if the
-            spelling lacks it, so <code>KERNEL32</code>, <code>kernel32</code> and
+            DLL names get matched case-insensitively and gain the <code>.dll</code> suffix if the name lacks it, so <code>KERNEL32</code>, <code>kernel32</code> and
             <code>kernel32.dll</code> all name the same table. A DLL's exports come from a plugin:
             either one compiled into the loader — a kernel32 plugin, a gdi32 plugin — or a separate
             provider image the configuration file names, opened on demand. Either way, a plugin
@@ -219,7 +218,7 @@
           </p>
           <p>
             <strong>terminate</strong> ends the process through a deliberate abort. A captured run
-            left this way exits with status 134 — the shell's spelling of the abort signal.
+            left this way exits with status 134 — the shell's convention for the abort signal.
             <strong>return-zero</strong> hands the guest a zero in the return register and lets the
             run continue. <strong>raise</strong> synthesizes a fault record carrying the
             customer-definable code <code>0x406E0001</code>, names the DLL and function of the last
@@ -257,7 +256,7 @@
           <h2><span class="wp-kicker">§10</span>Where this lives</h2>
           <ul>
             <li><code>crates/rine-runtime-core/src/loader/resolver.rs</code> — the import walk: the
-            DLL-by-DLL lookup, the IAT writes, the resolution summary.</li>
+            DLL-by-DLL lookup, the import-table writes, the resolution summary.</li>
             <li><code>crates/rine-dlls/src/registry.rs</code> — the DLL registry: name matching,
             provider installs, name and ordinal lookups, the fallback stub and its dispositions.</li>
             <li><code>crates/platform/win64-dll/</code> and <code>crates/platform/win32-dll/</code>

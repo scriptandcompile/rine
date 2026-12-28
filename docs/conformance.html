@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="A plain-English walkthrough of the differential check: how a small Windows program runs under Wine and under rine, why the raw answers would never line up, and what the lane does with the lines that still disagree.">
+  <meta name="description" content="A plain-English walkthrough of the differential check: how a small Windows program runs under Wine and under rine, why the raw answers would never line up, and what the check does with the lines that still disagree.">
   <title>rine | How rine checks itself — Technical Whitepaper</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -61,13 +61,13 @@
             Wine: an independent implementation of the same Windows API, which has had two decades
             of real applications leaning on it. Wine is not the standard, but it is the engine the
             project trusts enough to diff against, and its own test suites — the files the Wine
-            developers use to check Wine — are ported into the lane as fixtures. So the lane puts
+            developers use to check Wine — are ported in as fixtures. So the check puts
             one small Windows program in front of both engines, unmodified, and puts their answers
             side by side.
           </p>
           <p>
-            The lane itself is a Rust test target: <code>cargo test -p rine --test
-            conformance</code>. Every case reports its own answer, and the lane's own verdict is
+            The check itself is a Rust test target: <code>cargo test -p rine --test
+            conformance</code>. Every case reports its own answer, and its own verdict is
             narrow — no disagreement that the project has not already agreed to accept. Everything
             else on this page is how that verdict stays meaningful.
           </p>
@@ -85,11 +85,10 @@
             C library printing, nothing the loader would have to invent.
           </p>
           <p>
-            Alongside those hand-written cases sit the ported Wine test suites. The lane carries two
-            of them, taken from a pinned tag of Wine's own tree: the thread suite and the power
+            Alongside those hand-written cases sit the ported Wine test suites. The check carries two of them, taken from a pinned tag of Wine's own tree: the thread suite and the power
             suite. They arrive with Wine's test framework, so their output lines are the
             framework's own — a tally, failures, a few skips — which means both engines print lines
-            in the same words without the project writing any of them. The lane hands each port its
+            in the same words without the project writing any of them. The check hands each port its
             registered test name as an argument, so both engines run the same list of checks.
           </p>
           <p>
@@ -97,14 +96,14 @@
             with no built case binaries it says run the build script first. The 32-bit cases skip
             when the 32-bit cross-compiler was never installed, and when the staged 32-bit helper
             runtime is missing, since that is how a 32-bit Windows program reaches rine at all. A
-            skipped arch never quietly hides a failing one: the run says which arch it skipped and
+            skipped bitness never quietly hides a failing one: the run says which bitness it skipped and
             why.
           </p>
           <div class="wp-code">
             <pre><code><span class="c"># build the guests for both bitnesses</span>
 ./<span class="f">conformance/build.sh</span>
 
-<span class="c"># run the lane, with the human summary</span>
+<span class="c"># run the check, with the human summary</span>
 cargo <span class="f">test</span> -p rine --test conformance -- <span class="f">--nocapture</span>
 
 <span class="c"># the same run, writing its machine report</span>
@@ -112,7 +111,7 @@ RINE_CONFORMANCE_REPORT=<span class="s">$PWD/target/conformance/report.json</spa
     cargo <span class="f">test</span> -p rine --test conformance</code></pre>
           </div>
           <p class="wp-figure-caption">
-            The whole lane, from <code>conformance/README.md</code>. The report variable names the
+            The whole check, from <code>conformance/README.md</code>. The report variable names the
             report file's path; with no variable set the human summary still prints, and no report
             file is written.
           </p>
@@ -121,7 +120,7 @@ RINE_CONFORMANCE_REPORT=<span class="s">$PWD/target/conformance/report.json</spa
         <section id="capture">
           <h2><span class="wp-kicker">§3</span>Capturing each engine's answer</h2>
           <p>
-            The reference side runs the case under Wine. The lane gives that run a fresh temporary
+            The reference side runs the case under Wine. The check gives that run a fresh temporary
             directory for Wine's own state, turns Wine's logging off, runs the case and
             throws the directory away afterwards, so one case's reference capture never inherits
             another's. It keeps the exit code, standard output and standard error of the run.
@@ -129,13 +128,13 @@ RINE_CONFORMANCE_REPORT=<span class="s">$PWD/target/conformance/report.json</spa
           <p>
             The other side hands the very same file to the command everyone uses to run Windows
             programs under rine. For a 32-bit case the launcher routes the image to the staged
-            32-bit helper runtime — the lane points it there with one environment variable — so the
+            32-bit helper runtime — the check points it there with one environment variable — so the
             32-bit answers are rine's own, not somebody else's emulation. The same exit code,
             standard output and standard error come back.
           </p>
           <p>
             The rine side gives one thing extra. While the guest runs, the loader streams its own
-            record of the Windows calls it answered down a socket the lane listens on: which export,
+            record of the Windows calls it answered down a socket the check listens on: which export,
             which thread, which answer, with the maturity tag that export carries. Those rows never
             enter the text comparison — they are what the report files beside a divergence, so the
             disagreement names the exports it crossed. The comparison itself is only ever what the
@@ -168,7 +167,7 @@ tick: <span class="n">-1855056676</span>         tick: <span class="n">0</span> 
 region: <span class="n">0x7ffffe8f0000</span>    region: <span class="n">0x715a21b4d000</span>  region: <span class="s">0xptr</span></code></pre>
           </div>
           <p class="wp-figure-caption">
-            The collapse the lane pins in its own test in
+            The collapse the check proves in its own test in
             <code>crates/rine/tests/conformance.rs</code>: shaped answers become placeholders, while
             the words around them — the labels, the fixed markers, the framework's own tally text —
             keep their spelling.
@@ -193,7 +192,7 @@ region: <span class="n">0x7ffffe8f0000</span>    region: <span class="n">0x715a2
           <p>
             A case that prints the same collapsed lines and exits the same way reports no sites at
             all, and reports that as a clean case. A case that differs at line two and on its exit
-            reports two sites. Those site names are the whole currency of the lane: the baseline,
+            reports two sites. Those site names are the whole currency of the check: the baseline,
             the report and the failure message all speak them.
           </p>
         </section>
@@ -204,7 +203,7 @@ region: <span class="n">0x7ffffe8f0000</span>    region: <span class="n">0x715a2
             Some disagreements are simply the world. Two engines counting milliseconds from
             different starting points cannot agree; one engine answers a call with a placeholder that
             ends the run, so the shell sees exit 134 where the other's guest finishes cleanly; a Wine
-            test framework line carries the process id of whoever ran it. The lane is not interested
+            test framework line carries the process id of whoever ran it. The check is not interested
             in a noise-free run — it is interested in whether the project's own coverage is what
             changed.
           </p>
@@ -238,8 +237,8 @@ fallback_stub <span class="t">x86</span> <span class="s">exit</span></code></pre
           </p>
           <p>
             A disagreement the file names is reported and passes: the case says which sites it
-            diverged at, marks them as already known, and the lane stays green. A disagreement the
-            file does not name fails the lane, and the failure message names the case and the site.
+            diverged at, marks them as already known, and the check stays green. A disagreement the
+            file does not name fails the check, and the failure message names the case and the site.
             That is the whole difference between a known disagreement and a new one — the second is
             a signal something in the coverage just moved.
           </p>
@@ -249,7 +248,7 @@ fallback_stub <span class="t">x86</span> <span class="s">exit</span></code></pre
           <h2><span class="wp-kicker">§7</span>Keeping that list honest</h2>
           <p>
             A list of accepted disagreements is only useful if it shrinks as coverage lands, so the
-            lane watches that from both directions. When a run stops diverging at a site an entry
+            check watches that from both directions. When a run stops diverging at a site an entry
             names, the entry reports itself ready to retire, and the report shows those rows per
             bitness — an entry that stopped diverging on 64-bit runs retires there, even while the
             32-bit run still diverges at the same site, and the other way around. The rule for the
@@ -257,9 +256,9 @@ fallback_stub <span class="t">x86</span> <span class="s">exit</span></code></pre
           </p>
           <p>
             The other direction is the safety catch. Delete an entry whose disagreement is still
-            there and the lane fails, naming the case and site — coverage progress has to come from
+            there and the check fails, naming the case and site — coverage progress has to come from
             the engine actually answering the question, not from clearing housekeeping. An entry that
-            names a case the lane never ran is reported beside the ready-to-retire rows, because a
+            names a case the check never ran is reported beside the ready-to-retire rows, because a
             run that did not happen says nothing about whether a disagreement is gone.
           </p>
         </section>
@@ -267,25 +266,25 @@ fallback_stub <span class="t">x86</span> <span class="s">exit</span></code></pre
         <section id="green">
           <h2><span class="wp-kicker">§8</span>What a green run gives you</h2>
           <p>
-            Green means: every site the lane saw is one the list already names. It is not "every
+            Green means: every site the check saw is one the list already names. It is not "every
             answer agreed" — it is "nothing moved that the project didn't decide". Cases report
             <code>pass</code> when they printed no sites and <code>baselined</code> when the sites
             they printed are covered; a case that leaves one uncovered fails the run, and the
             failure names it.
           </p>
           <p>
-            Point the report variable at a path and the lane writes a machine-readable report —
+            Point the report variable at a path and the check writes a machine-readable report —
             format <code>conformance-report-v4</code> — beside each case's raw captures, uncollapsed,
             in their own directory. Each case entry says which bitness's run it came from, both
             engines' exit codes, its sites with the tags of the exports an exit-code divergence
             crossed, and the loader's own call rows that explain them. The 32-bit captures sit in a
             directory named after the case with the bitness on the end, and only a case's own
-            directory is wiped between runs. So whoever files what a failed lane found can quote the
+            directory is wiped between runs. So whoever files what a failed check found can quote the
             captures, the trace and the site key without asking for a re-run.
           </p>
           <p>
-            A dated snapshot of the lane's summary also sits in
-            <code>conformance/RESULTS.md</code>, which says what the lane caught last time someone
+            A dated snapshot of the check's summary also sits in
+            <code>conformance/RESULTS.md</code>, which says what the check caught last time someone
             looked, which disagreements were still standing, and how to run it again.
           </p>
         </section>
@@ -293,7 +292,7 @@ fallback_stub <span class="t">x86</span> <span class="s">exit</span></code></pre
         <section id="tying">
           <h2><span class="wp-kicker">§9</span>Why the check looks like hosting</h2>
           <p>
-            Look closely at the lane and it is the hosting story, pointed at the engine itself: a
+            Look closely at the check and it is the hosting story, pointed at the engine itself: a
             small Windows program hosted in a child process, its call stream and exit code captured,
             its answers compared with something you already trust. That is exactly what the
             <a href="windows-host.html">hosting walkthrough</a> shows you building for someone
@@ -317,12 +316,12 @@ fallback_stub <span class="t">x86</span> <span class="s">exit</span></code></pre
             cases and the ported Wine test files, with their provenance notes.</li>
             <li><code>conformance/baseline/divergences.txt</code> — the accepted disagreements, keyed
             by case, bitness and check site.</li>
-            <li><code>crates/rine/tests/conformance.rs</code> — the lane: both engines' runs, the
+            <li><code>crates/rine/tests/conformance.rs</code> — the check: both engines' runs, the
             collapsing pass, the diff, the verdict and the report.</li>
-            <li><code>crates/rine/tests/integration/common.rs</code> — the process seam that launches
+            <li><code>crates/rine/tests/integration/common.rs</code> — the shared process harness that launches
             a guest and listens on the dev socket, shared with the other suites.</li>
             <li><code>conformance/README.md</code> and <code>conformance/RESULTS.md</code> — how to
-            run the lane, and the last recorded snapshot of what it said.</li>
+            run the check, and the last recorded snapshot of what it said.</li>
           </ul>
         </section>
       </article>

@@ -94,7 +94,7 @@
 }</code></pre>
           </div>
           <p>
-            Everything the command line can spell, the session exposes as typed input: the guest's
+            Everything you can pass on the command line, the session exposes as typed input: the guest's
             own arguments, a configuration file or a typed configuration object, environment
             variables to give the guest (and which host variables it may keep), and where the run
             should leave its record. Problems it can catch early — a bad path, a file that isn't a
@@ -271,7 +271,7 @@ session.<span class="f">run</span>(); <span class="c">// never returns; the fixt
           <ol>
             <li>Build the subject as a small Windows console program — rine runs the same
               cross-compiled GNU-toolchain binaries the test suites build.</li>
-            <li>Host it in a child process with a session that spells out its configuration, its
+            <li>Host it in a child process with a session that carries its configuration, its
               drives and its environment.</li>
             <li>Capture the call stream, the state queries and the exit code while it runs.</li>
             <li>Diff the answers against a capture you trust — recorded earlier, or from a reference

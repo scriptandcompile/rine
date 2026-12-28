@@ -47,7 +47,7 @@
 
     <div class="wp-layout">
       <article class="wp-article">
-        <section id="lane">
+        <section id="caught">
           <h2><span class="wp-kicker">§1</span>A crash that never kills the loader</h2>
           <p>
             When a guest program runs a bad instruction, the host machine reports the trouble to the
@@ -83,7 +83,7 @@
             process code holds the whole mapping; here it is shortened.
           </p>
           <div class="wp-code">
-            <pre><code><span class="t">host signal</span>   <span class="t">how the kernel spells it</span>            <span class="t">Windows exception code</span>
+            <pre><code><span class="t">host signal</span>   <span class="t">how the kernel names it</span>            <span class="t">Windows exception code</span>
 SIGSEGV       an address fault                        EXCEPTION_ACCESS_VIOLATION
 SIGSEGV       <span class="s">SI_KERNEL</span> — the <span class="f">int 1</span> debug probe        STATUS_SINGLE_STEP
 SIGBUS        a misaligned address                    STATUS_DATATYPE_MISALIGNMENT
@@ -100,15 +100,15 @@ SIGABRT       a host abort()                          names no record at all</co
           <p class="wp-figure-caption">
             The intake mapping from <code>crates/platform/win-common/rine-common-kernel32/src/process.rs</code>
             and the code list in <code>crates/rine-types/src/fault_record.rs</code>. The odd case: the
-            kernel spells the guest's <code>int 1</code> probe as a segmentation fault because no
-            debug register can point at it, so that spelling becomes the single-step code instead of
+            kernel reports the guest's <code>int 1</code> probe as a segmentation fault because no
+            debug register can point at it, so that report becomes the single-step code instead of
             an access violation.
           </p>
           <p>
             The fault address follows its own rule. A memory fault carries the bad address the
             kernel reports, and the record keeps it in <code>fault_address</code>; every other kind
             of fault names no address, and the field stays at 0, the record's marker for "no address
-            belongs to this fault". The test lanes prove the whole translation end to end: a guest
+            belongs to this fault". The test suites prove the whole translation end to end: a guest
             that dereferences address <code>0xdead</code> exits 139, and its record carries
             <code>EXCEPTION_ACCESS_VIOLATION</code> — <code>0xC000_0005</code> — with the address
             <code>0xdead</code>
@@ -136,7 +136,7 @@ SIGABRT       a host abort()                          names no record at all</co
           </div>
           <p class="wp-figure-caption">
             The record, from <code>crates/rine-types/src/fault_record.rs</code>, filled with the
-            values the test lane for a synthesized fault sees: a stubbed
+            values the synthesized-fault test records: a stubbed
             <code>kernel32!broken_helper</code> call whose filter stage answered
             "nobody handled it".
           </p>
@@ -195,7 +195,7 @@ SIGABRT       a host abort()                          names no record at all</co
             (0), and <code>EXCEPTION_EXECUTE_HANDLER</code> (1). The dispatcher stores whichever the
             filter returned in the record — or the search value when there was no filter to answer.
             For a real hardware fault, though, whatever the filter answers, the run ends through the
-            exit-code stage after the filter returns. The access-violation test lane shows the
+            exit-code stage after the filter returns. The access-violation test shows the
             result plainly: the record carries <code>EXCEPTION_CONTINUE_EXECUTION</code> from the
             guest C runtime's filter, and the run still exits 128 + the segmentation fault's signal
             number. The filter sees the crash, records its view of it, and the run ends.
@@ -217,7 +217,7 @@ SIGABRT       a host abort()                          names no record at all</co
         <section id="synthesized">
           <h2><span class="wp-kicker">§6</span>Faults rine makes up: the fallback stub</h2>
           <p>
-            Not every fault on the crash lane begins as a processor event. A guest call to an export
+            Not every crash begins as a processor event. A guest call to an export
             the registry never registered, or a DLL an embedder forced to stub, is answered by a
             fallback slot that returns an answer shaped like the call. What that slot does is named
             in the run's config file among three dispositions: <code>terminate</code>, the default;
@@ -225,7 +225,7 @@ SIGABRT       a host abort()                          names no record at all</co
             (<code>crates/rine-dlls/src/registry.rs</code>).
           </p>
           <p>
-            <code>terminate</code> aborts the run, which travels the crash lane: exit 134 — that is
+            <code>terminate</code> aborts the run, which ends the run the crash way: exit 134 — that is
             128 + the abort signal's number — with no exception code named, because a host abort
             corresponds to no Windows exception. <code>return-zero</code> hands the guest a zero in
             the return register and the run carries on, later calls answered as always, and the run
@@ -240,11 +240,11 @@ SIGABRT       a host abort()                          names no record at all</co
             returns zero and the guest keeps running.
           </p>
           <p>
-            All three exits are pinned in a test lane
+            All three exits are pinned in one test file
             (<code>crates/rine/tests/integration/disposition.rs</code>): 134 for
             <code>terminate</code> and <code>raise</code>, and exit 0 when the guest runs on after
             <code>return-zero</code>. A fault rine makes up and a fault the processor reports land
-            in the same place, which is the point: the crash lane is one lane, whatever raised it.
+            in the same place, which is the point: the crash path is one path, whatever raised it.
           </p>
         </section>
 
@@ -263,15 +263,14 @@ SIGABRT       a host abort()                          names no record at all</co
             reading the engine's own log lines.
           </p>
           <p>
-            The run record gets its own courtesy, too: the crash path stamps the run record the run
-            staged with the exit code the crash names — a run that staged no record writes none —
+            The run record gets its own courtesy, too: the crash path writes into the run record the run staged the exit code the crash names — a run that staged no record writes none —
             so whoever reads the run record afterwards reads one document either way.
           </p>
           <p>
             The two text streams stay themselves. The guest's standard output and standard error
             carry only what the guest wrote; rine's own log lines are off by default and land on
             standard error only when <code>RINE_LOG</code> turns them on, where they sit beside the
-            guest's output rather than over it. Every crash lane asserts standard error is
+            guest's output rather than over it. Every crash test asserts standard error is
             empty on the default run, so nothing the crash reports sneaks into a stream the guest
             owns.
           </p>
@@ -300,12 +299,11 @@ return-zero, and the guest ran on to finish         the guest's own code, say <s
           </div>
           <p class="wp-figure-caption">
             The crash exit codes, pinned in <code>crates/rine/tests/integration/fault_record.rs</code>
-            and <code>crates/rine/tests/integration/disposition.rs</code>. The exception code never
-            rides the exit code; only the fault record and run record name it.
+            and <code>crates/rine/tests/integration/disposition.rs</code>. The exception code never appears in the exit code; only the fault record and run record name it.
           </p>
           <p>
             One fault streams one record, and the exit code repeats the fault stage's arithmetic on
-            every crash lane. That is what a harness can hold: the code says which kind of trouble
+            every crash test. That is what a harness can hold: the code says which kind of trouble
             ended the run, the record says what the fault was and how the filter answered, and the
             run record says the same code the harness saw.
           </p>
@@ -314,7 +312,7 @@ return-zero, and the guest ran on to finish         the guest's own code, say <s
         <section id="tying">
           <h2><span class="wp-kicker">§9</span>Why this is the hosting story again</h2>
           <p>
-            Point the crash lane at the
+            Point the crash story at the
             <a href="windows-host.html">hosting walkthrough</a> and nothing changes for the person
             hosting an application: the run is a child, its output streams are the guest's own, and
             the crash adds a fault record row and an exit code in the same places a clean run
@@ -341,12 +339,12 @@ return-zero, and the guest ran on to finish         the guest's own code, say <s
             <code>terminate</code>, <code>return-zero</code> and <code>raise</code> dispositions,
             and the record a raised stub synthesizes.</li>
             <li><code>crates/rine/tests/integration/fault_record.rs</code> and
-            <code>crates/rine/tests/integration/disposition.rs</code> — the lanes that pin the exit
+            <code>crates/rine/tests/integration/disposition.rs</code> — the two files that pin the exit
             codes, the streamed records and the clean streams.</li>
             <li><code>crates/rine-channel/src/lib.rs</code> and
             <code>crates/rine-types/src/dev_hooks.rs</code> — the fault record as a dev-socket event
             and as an embedder callback.</li>
-            <li><code>crates/rine-dev/src/main.rs</code> — the dashboard lane that keeps every fault
+            <li><code>crates/rine-dev/src/main.rs</code> — the dashboard that keeps every fault
             record in stream order.</li>
           </ul>
         </section>
@@ -355,7 +353,7 @@ return-zero, and the guest ran on to finish         the guest's own code, say <s
       <aside class="wp-toc" aria-label="Table of contents">
         <h2>Contents</h2>
         <ol>
-          <li><a href="#lane">A crash that never kills the loader</a></li>
+          <li><a href="#caught">A crash that never kills the loader</a></li>
           <li><a href="#intake">Naming the fault the way Windows does</a></li>
           <li><a href="#record">What a fault record is</a></li>
           <li><a href="#filter">What rine dispatches: one filter, one call</a></li>
