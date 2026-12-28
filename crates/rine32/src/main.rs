@@ -335,10 +335,12 @@ enum Run32Error {
 fn main() -> ExitCode {
     // The x86 helper runtime keeps its logs opt-in (issue #9). The default
     // directive is `off`, so a default run puts the guest's output on stderr
-    // only. `RUST_LOG` brings the log lines back, per level or per target.
+    // only. `RINE_LOG` brings the log lines back, per level or per target;
+    // like the x64 launcher, it never reads the tracing-subscriber default
+    // `RUST_LOG`.
     let log_filter = EnvFilter::builder()
         .with_default_directive(LevelFilter::OFF.into())
-        .from_env_lossy();
+        .parse_lossy(std::env::var(rine_types::config::LOG_ENV).unwrap_or_default());
 
     tracing_subscriber::fmt()
         .with_env_filter(log_filter)
@@ -371,7 +373,7 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => {
             // The failed run answers with a user-facing report, not a log
-            // line. It stays on stderr whatever `RUST_LOG` says (issue #9).
+            // line. It stays on stderr whatever `RINE_LOG` says (issue #9).
             eprintln!("{e}");
             ExitCode::FAILURE
         }

@@ -62,10 +62,10 @@ pub fn x86_helper() -> Option<PathBuf> {
 }
 
 /// rine's logging is opt-in (issue #9). The helpers start the launcher with no
-/// `RUST_LOG` at all, so a test that wants rine's log lines sets the directive
+/// `RINE_LOG` at all, so a test that wants rine's log lines sets the directive
 /// on its own run.
 fn without_harness_logging(cmd: &mut Command) {
-    cmd.env_remove("RUST_LOG");
+    cmd.env_remove(rine_types::config::LOG_ENV);
 }
 
 /// A canonical-env knob (issue #54) exported by the harness shell must not

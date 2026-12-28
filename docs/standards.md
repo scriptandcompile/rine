@@ -141,7 +141,7 @@ generates the wrappers.
 - rine's logs are opt-in (issue #9). Both launchers layer an `EnvFilter`
   under the fmt subscriber, and the default directive is `off`. A default run
   puts the guest's output on stderr only.
-- `RUST_LOG` brings the log lines back, per level or per target. The enabled
+- `RINE_LOG` brings the log lines back, per level or per target. The enabled
   channel stays on stderr: the wire contract wants a default that is clean,
   not a relocated sink.
 - A user-facing report is not a log line. The launcher prints one with

@@ -38,7 +38,7 @@ fn delay_dlls_answer_in_the_resolution_summary() {
         default_stderr.is_empty(),
         "a default run keeps rine's delay logs off the wire:\n{default_stderr}"
     );
-    let output = run_rine_with_env(&fixture("delay_imports"), &[], &[("RUST_LOG", "info")]);
+    let output = run_rine_with_env(&fixture("delay_imports"), &[], &[("RINE_LOG", "info")]);
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_eq!(
         output.status.code(),

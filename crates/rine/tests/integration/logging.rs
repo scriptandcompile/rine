@@ -1,5 +1,5 @@
 //! rine's own logs are opt-in (issue #9). A default run puts the guest's
-//! output on stderr only. `RUST_LOG` puts rine's log lines back, per level or
+//! output on stderr only. `RINE_LOG` puts rine's log lines back, per level or
 //! per target, without a rebuild.
 
 use super::common::{fixture, fixture_arch, run_rine, run_rine_with_env};
@@ -63,7 +63,7 @@ fn failed_default_run_holds_rine_log_lines_off_stderr() {
 }
 
 #[test]
-fn rust_log_directives_switch_rine_log_lines_on_and_off() {
+fn rine_log_directives_switch_rine_log_lines_on_and_off() {
     // The mark above is INFO, so only a directive of info or below puts it on
     // stderr. Every row also proves the directive parsed (the guest still
     // runs) and that the logging never touches the guest's stdout.
@@ -77,31 +77,31 @@ fn rust_log_directives_switch_rine_log_lines_on_and_off() {
         ("rine=debug", true),
         ("not_a_target_of_rine=debug", false),
     ] {
-        let output = run_rine_with_env(&fixture(GUEST), &[], &[("RUST_LOG", directive)]);
+        let output = run_rine_with_env(&fixture(GUEST), &[], &[("RINE_LOG", directive)]);
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
         assert_eq!(
             output.status.code(),
             Some(0),
-            "`RUST_LOG={directive}` should still run the guest\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            "`RINE_LOG={directive}` should still run the guest\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
         assert_eq!(
             stdout.trim_end(),
             GUEST_GREETING,
-            "`RUST_LOG={directive}` must not move the guest's output\nstderr:\n{stderr}"
+            "`RINE_LOG={directive}` must not move the guest's output\nstderr:\n{stderr}"
         );
         assert_eq!(
             stderr.contains(RINE_LOG_MARK),
             expect_log_lines,
-            "`RUST_LOG={directive}` put the log lines where they should not be:\n{stderr}"
+            "`RINE_LOG={directive}` put the log lines where they should not be:\n{stderr}"
         );
         // A directive the env-filter parser cannot read is dropped with an
         // "ignoring" line on stderr; a target that matches nothing parses
         // silently, which is what the `not_a_target_of_rine` row asks for.
         assert!(
             !stderr.contains("ignoring `"),
-            "`RUST_LOG={directive}` should parse as an env-filter directive:\n{stderr}"
+            "`RINE_LOG={directive}` should parse as an env-filter directive:\n{stderr}"
         );
 
         if fixture_arch() == "x86" {
@@ -110,7 +110,7 @@ fn rust_log_directives_switch_rine_log_lines_on_and_off() {
             assert_eq!(
                 stderr.contains(HELPER_LOG_MARK),
                 expect_log_lines,
-                "`RUST_LOG={directive}` left the x86 helper runtime's log lines in the wrong place:\n{stderr}"
+                "`RINE_LOG={directive}` left the x86 helper runtime's log lines in the wrong place:\n{stderr}"
             );
         }
     }

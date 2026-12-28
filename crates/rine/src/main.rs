@@ -39,12 +39,14 @@ fn main() -> ExitCode {
     rine_types::fpu_default::set_fpu_default();
 
     // rine's own logs are opt-in (issue #9). The default directive is `off`,
-    // so a default run puts the guest's output on stderr only. `RUST_LOG`
+    // so a default run puts the guest's output on stderr only. `RINE_LOG`
     // brings the log lines back, per level or per target, and they keep
-    // landing on stderr.
+    // landing on stderr. rine reads no `RUST_LOG`: the tracing-subscriber
+    // default would let an export meant for another tool change the run's
+    // stderr channel, which the wire contract reserves for the guest.
     let log_filter = EnvFilter::builder()
         .with_default_directive(LevelFilter::OFF.into())
-        .from_env_lossy();
+        .parse_lossy(std::env::var(rine_types::config::LOG_ENV).unwrap_or_default());
 
     tracing_subscriber::fmt()
         .with_env_filter(log_filter)

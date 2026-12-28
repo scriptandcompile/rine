@@ -82,7 +82,7 @@ pub fn run_command(cli: &Cli) -> ExitCode {
         Ok(infallible) => match infallible {},
         Err(e) => {
             // The failed run answers with a user-facing report, not a log
-            // line. It stays on stderr whatever `RUST_LOG` says (issue #9).
+            // line. It stays on stderr whatever `RINE_LOG` says (issue #9).
             eprintln!("{e}");
             ExitCode::FAILURE
         }

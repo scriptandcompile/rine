@@ -339,6 +339,17 @@ impl Default for FilesystemConfig {
 // Directory helpers
 // ---------------------------------------------------------------------------
 
+/// The environment variable that names rine's own log filter, per level or
+/// per target.
+///
+/// The named variable holds an `EnvFilter` directive. rine never reads
+/// `RUST_LOG`, the tracing-subscriber default: that export belongs to
+/// whatever other Rust tool a session has open, and an environment meant
+/// for something else must not change what a rine run puts on the guest's
+/// stderr channel. The knob is namespaced like `RINE_STATE_DIR` for the
+/// same reason.
+pub const LOG_ENV: &str = "RINE_LOG";
+
 /// The environment variable that relocates rine's whole state tree.
 ///
 /// The variable names a scratch root: the directory rine's state root is for
@@ -512,6 +523,13 @@ mod tests {
         // Reading the variable is the launcher-facing half; the pure
         // resolution above owns the rules.
         assert_eq!(STATE_DIR_ENV, "RINE_STATE_DIR");
+    }
+
+    #[test]
+    fn the_log_env_names_the_log_knob() {
+        // The launcher's filter builder reads this name, not the
+        // tracing-subscriber default (issue #9).
+        assert_eq!(LOG_ENV, "RINE_LOG");
     }
 
     #[test]
