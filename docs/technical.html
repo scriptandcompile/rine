@@ -66,23 +66,41 @@
           </article>
 
           <article class="feature-card hub-card">
-            <p class="eyebrow">Generated from source</p>
-            <h3>DLL support matrix</h3>
+            <p class="eyebrow">Whitepaper · walkthrough</p>
+            <h3>How rine checks itself</h3>
             <p>
-              Every exported DLL function with its x64 and x86 support status, generated from the
-              tagged exports in the DLL crates and validated by the CI build.
+              One small Windows program runs under Wine and under rine, and the two sets of answers
+              are compared line by line: how each capture is produced, why ids, pointers and clocks
+              collapse before the comparison, and which disagreements are accepted on purpose rather
+              than failing the check.
             </p>
-            <a class="button button-secondary" href="dll-support.html">Open the matrix</a>
+            <a class="button button-primary" href="conformance.html">Read the whitepaper</a>
           </article>
 
           <article class="feature-card hub-card">
-            <p class="eyebrow">Walkthrough</p>
-            <h3>Dev app tour</h3>
+            <p class="eyebrow">Whitepaper · walkthrough</p>
+            <h3>When a guest crashes</h3>
             <p>
-              A guided tour of the rine-dev dashboard: the live tabs for imports, memory, handles,
-              threads, windows, GDI, API calls and faults while an application is running.
+              A Windows program under rine writes to a bad address, divides by zero, executes a bad
+              instruction: rine catches the fault before the process dies, names it as a Windows
+              exception code, and streams a fault record before the run ends with an exit code a
+              harness can trust. What a fault record is, what a guest's own exception filter can and
+              cannot decide, and what the exit code and the streams say about the crash.
             </p>
-            <a class="button button-secondary" href="dev-app-tour.html">Take the tour</a>
+            <a class="button button-primary" href="crash-handling.html">Read the whitepaper</a>
+          </article>
+
+          <article class="feature-card hub-card">
+            <p class="eyebrow">Whitepaper · walkthrough</p>
+            <h3>Inside the loader: a Windows PE on Linux</h3>
+            <p>
+              What rine actually does when it starts a Windows executable on a Linux machine: which
+              headers it reads from the file, where each section of the image lands in the
+              launcher's own memory, when the protections stop letting the image write to itself,
+              how the base-relocation table fixes the addresses a compiler baked in, and how the
+              import table is filled before the entry point is called.
+            </p>
+            <a class="button button-primary" href="pe-loader.html">Read the whitepaper</a>
           </article>
         </div>
       </section>

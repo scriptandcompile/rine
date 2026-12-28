@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="A plain-English walkthrough of what happens when a Windows program faults under rine: how the fault is named as a Windows exception code, what a fault record carries, what a guest's exception filter can decide, and what the exit code and the streams say when the run ends.">
+  <title>rine | When a guest crashes — Technical Whitepaper</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/styles.css">
+  <link rel="stylesheet" href="css/whitepaper.css">
+</head>
+<body>
+  <div class="page-shell">
+    <header class="site-header site-header-solid">
+      <a class="brand" href="index.html" aria-label="rine home">
+        <span class="brand-mark">R</span>
+        <span class="brand-name">Rine</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a href="index.html">Home</a>
+        <a href="technical.html" aria-current="page">Technical</a>
+        <div>|</div>
+        <a href="dll-support.html">DLL Support</a>
+        <a href="dev-app-tour.html">Dev App Tour</a>
+      </nav>
+    </header>
+
+    <main class="wp-hero">
+      <p class="eyebrow">Technical whitepaper · walkthrough</p>
+      <h1>When a guest crashes.</h1>
+      <p class="hero-text">
+        A Windows program under rine can fault: it writes to an address it does not own, executes
+        an instruction the processor cannot decode, divides an integer by zero. rine does not let
+        that fault kill the process by surprise. It names the fault as a Windows exception code,
+        asks the guest's own exception filter what should happen, streams a fault record describing
+        the crash, and ends the run with an exit code a harness can read. This page follows those
+        four steps and says plainly what a harness, a dashboard and an embedder can rely on when
+        the guest crashes.
+      </p>
+      <ul class="wp-meta">
+        <li>Written against rine 0.1.4</li>
+        <li>December 2026</li>
+      </ul>
+    </main>
+
+    <div class="wp-layout">
+      <article class="wp-article">
+        <section id="lane">
+          <h2><span class="wp-kicker">§1</span>A crash that never kills the loader</h2>
+          <p>
+            When a guest program runs a bad instruction, the host machine reports the trouble to the
+            process as a signal. Under rine the guest's bad instruction is never allowed to fall
+            through: the loader starts every guest with handlers installed for the fatal signals —
+            the segmentation fault, bus error, illegal instruction, arithmetic exception, trap and
+            abort signals
+            (<code>crates/platform/win-common/rine-common-kernel32/src/process.rs</code>, a list of
+            six). So the bad instruction reaches rine's own code first.
+          </p>
+          <p>
+            A guest crash is therefore not a way the run dies without a word; it is something that
+            gets reported. Three things happen in order: the fault is named with a Windows
+            exception code, the guest's top-level exception filter is asked what should happen, and
+            the run ends through rine's exit-code stage with the crash exit code. Before the run
+            ends, the fault travels as one record down the streams that already carry everything
+            else the run reports.
+          </p>
+          <p>
+            This page follows those three parts: the record that names the crash, what the guest's
+            filter can and cannot decide, and what the exit code and the streams are worth to
+            whoever wrapped the run.
+          </p>
+        </section>
+
+        <section id="intake">
+          <h2><span class="wp-kicker">§2</span>Naming the fault the way Windows does</h2>
+          <p>
+            The host reports a bad instruction as a signal, and each signal arrives with a code of
+            its own — a <code>si_code</code> field that says what kind of trouble it was. rine's
+            dispatcher reads the pair and translates it into a Windows exception code, because that
+            is the language the guest and its tooling understand. One function in the kernel32
+            process code holds the whole mapping; here it is shortened.
+          </p>
+          <div class="wp-code">
+            <pre><code><span class="t">host signal</span>   <span class="t">how the kernel spells it</span>            <span class="t">Windows exception code</span>
+SIGSEGV       an address fault                        EXCEPTION_ACCESS_VIOLATION
+SIGSEGV       <span class="s">SI_KERNEL</span> — the <span class="f">int 1</span> debug probe        STATUS_SINGLE_STEP
+SIGBUS        a misaligned address                    STATUS_DATATYPE_MISALIGNMENT
+SIGBUS        any other bus fault                     EXCEPTION_ACCESS_VIOLATION
+SIGILL        a privileged opcode                     STATUS_PRIVILEGED_INSTRUCTION
+SIGILL        an unknown opcode                       STATUS_ILLEGAL_INSTRUCTION
+SIGFPE        integer divide by zero, and each        STATUS_INTEGER_DIVIDE_BY_ZERO
+              of the arithmetic traps                 (and its siblings)
+SIGTRAP       a single-step trap                      STATUS_SINGLE_STEP
+SIGTRAP       a breakpoint trap, and the              STATUS_BREAKPOINT
+              <span class="f">0xF1</span> debug instruction
+SIGABRT       a host abort()                          names no record at all</code></pre>
+          </div>
+          <p class="wp-figure-caption">
+            The intake mapping from <code>crates/platform/win-common/rine-common-kernel32/src/process.rs</code>
+            and the code list in <code>crates/rine-types/src/fault_record.rs</code>. The odd case: the
+            kernel spells the guest's <code>int 1</code> probe as a segmentation fault because no
+            debug register can point at it, so that spelling becomes the single-step code instead of
+            an access violation.
+          </p>
+          <p>
+            The fault address follows its own rule. A memory fault carries the bad address the
+            kernel reports, and the record keeps it in <code>fault_address</code>; every other kind
+            of fault names no address, and the field stays at 0, the record's marker for "no address
+            belongs to this fault". The test lanes prove the whole translation end to end: a guest
+            that dereferences address <code>0xdead</code> exits 139, and its record carries
+            <code>EXCEPTION_ACCESS_VIOLATION</code> — <code>0xC000_0005</code> — with the address
+            <code>0xdead</code>
+            (<code>crates/rine/tests/integration/fault_record.rs</code>).
+          </p>
+        </section>
+
+        <section id="record">
+          <h2><span class="wp-kicker">§3</span>What a fault record is</h2>
+          <p>
+            A fault record is rine's description of one fault. Its core is what Windows calls the
+            exception record — the exception code and where the fault happened — and rine adds the
+            disposition the filter stage settled on and three fields that name the API call a fault
+            came from, when the fault was one rine itself synthesized.
+          </p>
+          <div class="wp-code">
+            <pre><code><span class="k">pub struct</span> <span class="t">FaultRecord</span> {
+    <span class="k">pub</span> exception_code: <span class="t">u32</span>,      <span class="c">// 0xC000_0005 — EXCEPTION_ACCESS_VIOLATION</span>
+    <span class="k">pub</span> fault_address: <span class="t">u64</span>,       <span class="c">// 0xdead, or 0 when no address fits the fault</span>
+    <span class="k">pub</span> disposition: <span class="t">i32</span>,         <span class="c">// the filter's answer: 0 — EXCEPTION_CONTINUE_SEARCH</span>
+    <span class="k">pub</span> dll: <span class="t">Option&lt;String&gt;</span>,      <span class="c">// Some("kernel32.dll"), or None</span>
+    <span class="k">pub</span> function: <span class="t">Option&lt;String&gt;</span>, <span class="c">// Some("broken_helper"), or None</span>
+    <span class="k">pub</span> maturity: <span class="t">Option&lt;String&gt;</span>, <span class="c">// Some("unimplemented"), or None</span>
+}</code></pre>
+          </div>
+          <p class="wp-figure-caption">
+            The record, from <code>crates/rine-types/src/fault_record.rs</code>, filled with the
+            values the test lane for a synthesized fault sees: a stubbed
+            <code>kernel32!broken_helper</code> call whose filter stage answered
+            "nobody handled it".
+          </p>
+          <p>
+            Every field is always present on the wire; a field the run cannot name is null rather
+            than dropped. For a real hardware fault the naming fields are null: a fault from the
+            processor names the code and the address, not the routine that got there. Faults rine
+            synthesizes — the stub faults covered below — do fill the three names.
+          </p>
+          <p>
+            Two things are deliberately not in the record. First, no thread context: the fault that
+            reaches the guest's filter arrives with an exception record naming the code and the
+            address beside a context record rine leaves null, so a filter can read what happened and
+            where, and is not handed a full register set
+            (<code>crates/platform/win-common/rine-common-kernel32/src/process.rs</code>). Second,
+            the exception code is never carried by the exit code: the host's exit status is 8 bits
+            wide, and <code>0xC000_0005</code> would arrive as <code>0x05</code>, which is why the
+            code travels in the record and nowhere else.
+          </p>
+        </section>
+
+        <section id="filter">
+          <h2><span class="wp-kicker">§4</span>What rine dispatches: one filter, one call</h2>
+          <p>
+            Windows has several ways to catch the same fault: vectored handlers, the try/except
+            handlers inside individual functions, and a process-wide last-chance filter. What rine
+            dispatches is that last one: the top-level exception filter a guest stores with
+            <code>SetUnhandledExceptionFilter</code>
+            (<code>crates/platform/win-common/rine-common-kernel32/src/process.rs</code>). When a
+            fault reaches the dispatcher, it calls the installed filter, passing an exception record
+            that names the fault's code and address.
+          </p>
+          <p>
+            A guest's C runtime often installs that filter itself, at startup, before the guest code
+            ever gets a turn — so the filter that answers the dispatcher can be the runtime's rather
+            than anything the guest wrote. That is normal, and the dispatcher's fault record simply
+            carries whatever the installed filter answered. If no filter is installed at all, the
+            record's disposition comes back as <code>EXCEPTION_CONTINUE_SEARCH</code>: nobody handled
+            it.
+          </p>
+          <p>
+            What rine does not do is chain past that one filter. The ntdll vectored-handler exports
+            answer the call a ported program makes and hand back a plausible handle, but the handler
+            is remembered nowhere — the source is blunt that there is no exception dispatch for it to
+            ride (<code>crates/platform/win-common/rine-common-ntdll/src/thread.rs</code>) — and
+            rine does not unwind guest stack frames hunting for try/except blocks. One fault, one
+            filter call, one record.
+          </p>
+        </section>
+
+        <section id="dispositions">
+          <h2><span class="wp-kicker">§5</span>What a filter can and cannot decide</h2>
+          <p>
+            Windows names the three dispositions with values a filter returns:
+            <code>EXCEPTION_CONTINUE_EXECUTION</code> (-1), <code>EXCEPTION_CONTINUE_SEARCH</code>
+            (0), and <code>EXCEPTION_EXECUTE_HANDLER</code> (1). The dispatcher stores whichever the
+            filter returned in the record — or the search value when there was no filter to answer.
+            For a real hardware fault, though, whatever the filter answers, the run ends through the
+            exit-code stage after the filter returns. The access-violation test lane shows the
+            result plainly: the record carries <code>EXCEPTION_CONTINUE_EXECUTION</code> from the
+            guest C runtime's filter, and the run still exits 128 + the segmentation fault's signal
+            number. The filter sees the crash, records its view of it, and the run ends.
+          </p>
+          <p>
+            There is one escape. A filter that calls <code>TerminateProcess</code> ends the run
+            inside its own call, with the code the guest named: a test filter terminates with 42 and
+            the run exits 42, the run record names 42, and the dispatcher's own exit stage is never
+            reached (<code>crates/rine/tests/integration/fault_record.rs</code>). A guest that wants
+            the last word on its exit code can take it from inside its filter.
+          </p>
+          <p>
+            The one place a disposition actually redirects the run is the synthesized fault covered
+            next: a filter answering <code>EXCEPTION_CONTINUE_EXECUTION</code> there resumes the
+            stubbed call, and the call comes back with a zero.
+          </p>
+        </section>
+
+        <section id="synthesized">
+          <h2><span class="wp-kicker">§6</span>Faults rine makes up: the fallback stub</h2>
+          <p>
+            Not every fault on the crash lane begins as a processor event. A guest call to an export
+            the registry never registered, or a DLL an embedder forced to stub, is answered by a
+            fallback slot that returns an answer shaped like the call. What that slot does is named
+            in the run's config file among three dispositions: <code>terminate</code>, the default;
+            <code>return-zero</code>; and <code>raise</code>
+            (<code>crates/rine-dlls/src/registry.rs</code>).
+          </p>
+          <p>
+            <code>terminate</code> aborts the run, which travels the crash lane: exit 134 — that is
+            128 + the abort signal's number — with no exception code named, because a host abort
+            corresponds to no Windows exception. <code>return-zero</code> hands the guest a zero in
+            the return register and the run carries on, later calls answered as always, and the run
+            ends on the guest's own terms with the guest's own exit code. <code>raise</code> enters
+            the filter stage with a record rine synthesizes on the spot: its exception code is
+            <code>RINE_UNIMPLEMENTED_EXPORT</code>, <code>0x406E_0001</code>, a code kept clear of
+            the real Windows status range so a consumer can tell a stub fault from a real one, and
+            the record fills its naming fields with the DLL, the export and the maturity tag of the
+            slot that answered. Then the filter stage and the exit-code stage run exactly as they do
+            for a processor fault — and the run ends at 134 too. A filter that answers
+            <code>EXCEPTION_CONTINUE_EXECUTION</code> here really does resume: the stubbed call
+            returns zero and the guest keeps running.
+          </p>
+          <p>
+            All three exits are pinned in a test lane
+            (<code>crates/rine/tests/integration/disposition.rs</code>): 134 for
+            <code>terminate</code> and <code>raise</code>, and exit 0 when the guest runs on after
+            <code>return-zero</code>. A fault rine makes up and a fault the processor reports land
+            in the same place, which is the point: the crash lane is one lane, whatever raised it.
+          </p>
+        </section>
+
+        <section id="streams">
+          <h2><span class="wp-kicker">§7</span>What the crash leaves on the streams</h2>
+          <p>
+            Before the exit-code stage ends the run, the completed record streams once on the dev
+            socket as its own event, one record per fault
+            (<code>crates/rine-channel/src/lib.rs</code>). That is the event the fault-record
+            handlers exist for: an embedder hooked into the loader sees it as a callback
+            (<code>on_fault_record</code> on the dev-hook trait in
+            <code>crates/rine-types/src/dev_hooks.rs</code>), and the rine-dev dashboard keeps every
+            record in the order the stream sent them, on the Faults tab
+            (<code>crates/rine-dev/src/main.rs</code>, and the tab is shown in the dev app tour).
+            The dashboard reader can name the exception, the address and the disposition without
+            reading the engine's own log lines.
+          </p>
+          <p>
+            The run record gets its own courtesy, too: the crash path stamps the run record the run
+            staged with the exit code the crash names — a run that staged no record writes none —
+            so whoever reads the run record afterwards reads one document either way.
+          </p>
+          <p>
+            The two text streams stay themselves. The guest's standard output and standard error
+            carry only what the guest wrote; rine's own log lines are off by default and land on
+            standard error only when <code>RINE_LOG</code> turns them on, where they sit beside the
+            guest's output rather than over it. Every crash lane asserts standard error is
+            empty on the default run, so nothing the crash reports sneaks into a stream the guest
+            owns.
+          </p>
+        </section>
+
+        <section id="exits">
+          <h2><span class="wp-kicker">§8</span>The exit code a harness can trust</h2>
+          <p>
+            When the fault stage and filter stage are over, rine ends the run the way a host shell
+            ends a run killed by a signal — 128 plus the signal number — and that arithmetic is the
+            whole crash exit story. The fault stage knows which fatal signal arrived, so the code
+            names the kind of fault: a segmentation fault ends the run at 139, an illegal
+            instruction at 132, a breakpoint or single-step trap at 133, an abort at 134. The stub
+            dispositions that end the run — <code>terminate</code> and <code>raise</code> — both
+            leave at 134, whether the abort raised the signal directly or the synthesized fault's
+            exit stage named it.
+          </p>
+          <div class="wp-code">
+            <pre><code><span class="t">what ended the run</span>                                <span class="t">exit code</span>
+access violation at a guest address                 <span class="n">139</span>  <span class="c">128 + segmentation fault</span>
+an unknown instruction                              <span class="n">132</span>  <span class="c">128 + illegal-instruction signal</span>
+a breakpoint or single-step trap                    <span class="n">133</span>  <span class="c">128 + trap signal</span>
+a fallback stub ended it, terminate or raise        <span class="n">134</span>  <span class="c">128 + abort signal</span>
+the guest's own filter called TerminateProcess      the guest's own code, say <span class="n">42</span>
+return-zero, and the guest ran on to finish         the guest's own code, say <span class="n">0</span></code></pre>
+          </div>
+          <p class="wp-figure-caption">
+            The crash exit codes, pinned in <code>crates/rine/tests/integration/fault_record.rs</code>
+            and <code>crates/rine/tests/integration/disposition.rs</code>. The exception code never
+            rides the exit code; only the fault record and run record name it.
+          </p>
+          <p>
+            One fault streams one record, and the exit code repeats the fault stage's arithmetic on
+            every crash lane. That is what a harness can hold: the code says which kind of trouble
+            ended the run, the record says what the fault was and how the filter answered, and the
+            run record says the same code the harness saw.
+          </p>
+        </section>
+
+        <section id="tying">
+          <h2><span class="wp-kicker">§9</span>Why this is the hosting story again</h2>
+          <p>
+            Point the crash lane at the
+            <a href="windows-host.html">hosting walkthrough</a> and nothing changes for the person
+            hosting an application: the run is a child, its output streams are the guest's own, and
+            the crash adds a fault record row and an exit code in the same places a clean run
+            reported. Nobody has to guess whether the run died of a signal or answered normally —
+            the exit codes and the streams tell them apart.
+          </p>
+          <p>
+            And the faults rine synthesizes are the fallback slot from the
+            <a href="dll-machinery.html">DLL machinery walkthrough</a> seen at the moment it ends a
+            run: the same stub, the same maturity tag, the same disposition knob — this page shows
+            what the knob's three settings are worth when the guest crashes.
+          </p>
+        </section>
+
+        <section id="files">
+          <h2><span class="wp-kicker">§10</span>Where this lives</h2>
+          <ul>
+            <li><code>crates/rine-types/src/fault_record.rs</code> — the record, the exception codes
+            it can name, the disposition values, and the synthesized stub code.</li>
+            <li><code>crates/platform/win-common/rine-common-kernel32/src/process.rs</code> — the
+            fault dispatcher: the fatal signals, the signal-to-exception intake, the filter stage,
+            and the exit-code stage.</li>
+            <li><code>crates/rine-dlls/src/registry.rs</code> — the fallback slot and its
+            <code>terminate</code>, <code>return-zero</code> and <code>raise</code> dispositions,
+            and the record a raised stub synthesizes.</li>
+            <li><code>crates/rine/tests/integration/fault_record.rs</code> and
+            <code>crates/rine/tests/integration/disposition.rs</code> — the lanes that pin the exit
+            codes, the streamed records and the clean streams.</li>
+            <li><code>crates/rine-channel/src/lib.rs</code> and
+            <code>crates/rine-types/src/dev_hooks.rs</code> — the fault record as a dev-socket event
+            and as an embedder callback.</li>
+            <li><code>crates/rine-dev/src/main.rs</code> — the dashboard lane that keeps every fault
+            record in stream order.</li>
+          </ul>
+        </section>
+      </article>
+
+      <aside class="wp-toc" aria-label="Table of contents">
+        <h2>Contents</h2>
+        <ol>
+          <li><a href="#lane">A crash that never kills the loader</a></li>
+          <li><a href="#intake">Naming the fault the way Windows does</a></li>
+          <li><a href="#record">What a fault record is</a></li>
+          <li><a href="#filter">What rine dispatches: one filter, one call</a></li>
+          <li><a href="#dispositions">What a filter can and cannot decide</a></li>
+          <li><a href="#synthesized">Faults rine makes up: the fallback stub</a></li>
+          <li><a href="#streams">What the crash leaves on the streams</a></li>
+          <li><a href="#exits">The exit code a harness can trust</a></li>
+          <li><a href="#tying">Why this is the hosting story again</a></li>
+          <li><a href="#files">Where this lives</a></li>
+        </ol>
+      </aside>
+    </div>
+
+    <footer class="site-footer">
+      <p>rine project site</p>
+      <p><span id="current-year"></span> • when a guest crashes</p>
+    </footer>
+  </div>
+
+  <script src="js/app.js"></script>
+</body>
+</html>

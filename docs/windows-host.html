@@ -250,8 +250,9 @@ session.<span class="f">run</span>(); <span class="c">// never returns; the fixt
           <ul>
             <li>The guest's exit code is the process's exit code. There is no rine code in the
               way.</li>
-            <li>If the guest crashes, the process ends with exit code 133 — the harness's own
-              crash path, taken without a debugger and without a GUI. The crash also leaves a fault
+            <li>If the guest crashes, the process ends with 128 plus the fatal signal's
+              number — a segmentation fault exits 139, an illegal instruction 132, a trap 133 —
+              taken without a debugger and without a GUI. The crash also leaves a fault
               record in the event stream naming the exception and the call that raised it.</li>
             <li>Standard error carries the guest's own output only. rine's logs go to a file when
               you ask for them, never onto a stream the harness is scanning for the guest's

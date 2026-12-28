@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="A plain-English walkthrough of what rine does when it starts a Windows .exe on a Linux machine: which file headers it reads, where each section lands in host memory, when the protections settle, how base relocations are applied, how the import table is filled, and how control reaches the entry point.">
+  <title>rine | Inside the Loader — Technical Whitepaper</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/styles.css">
+  <link rel="stylesheet" href="css/whitepaper.css">
+</head>
+<body>
+  <div class="page-shell">
+    <header class="site-header site-header-solid">
+      <a class="brand" href="index.html" aria-label="rine home">
+        <span class="brand-mark">R</span>
+        <span class="brand-name">Rine</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a href="index.html">Home</a>
+        <a href="technical.html" aria-current="page">Technical</a>
+        <div>|</div>
+        <a href="dll-support.html">DLL Support</a>
+        <a href="dev-app-tour.html">Dev App Tour</a>
+      </nav>
+    </header>
+
+    <main class="wp-hero">
+      <p class="eyebrow">Technical whitepaper · walkthrough</p>
+      <h1>Inside the loader: a Windows PE on Linux.</h1>
+      <p class="hero-text">
+        You hand rine a Windows <code>.exe</code> and the run starts. What happens between the
+        command line and the guest's first instruction? rine reads the file's headers, reserves a
+        region of its own memory for the image, copies the file's parts into it, fills the
+        executable's list of imports with the addresses of Rust functions, settles the memory
+        protections, and jumps to the entry point. This page walks those steps in order and shows
+        the code that carries them out.
+      </p>
+      <ul class="wp-meta">
+        <li>Written against rine 0.1.4</li>
+        <li>December 2026</li>
+      </ul>
+    </main>
+
+    <div class="wp-layout">
+      <article class="wp-article">
+        <section id="onespace">
+          <h2><span class="wp-kicker">§1</span>The guest lives inside rine's own address space</h2>
+          <p>
+            rine does not imitate a processor and does not create a shadow machine. A Windows
+            executable file is read, taken apart, and reassembled in memory by rine's own code, in
+            five steps: read the headers, reserve memory and copy the image's parts into it, write
+            function addresses into the executable's import table, set the final memory
+            protections, and jump to the entry point.
+          </p>
+          <p>
+            The claim worth holding onto from the first step: the guest image lives in the same
+            memory the rine process already works in. Guest code, guest data, and the Rust code
+            rine implements the Windows DLLs with all sit in one set of page tables. An import
+            slot may hold the address of a section of the guest, and the next slot the address of
+            rine's own compiled code; nothing about the running machine tells the two apart.
+            Nothing is translated instruction by instruction and no memory is copied
+            twice.
+          </p>
+          <p>
+            Two obligations follow from sharing one space. A guest fault is a fault in rine's own
+            process, so the run is started with host fault handlers installed — the story the
+            <a href="crash-handling.html">crash-handling walkthrough</a> tells. And because the
+            guest ends up owning real host addresses, the loader is careful about protections:
+            this page shows when they are set and what they hold back.
+          </p>
+        </section>
+
+        <section id="readfile">
+          <h2><span class="wp-kicker">§2</span>From file to a picture of the program</h2>
+          <p>
+            Everything starts with the headers of the file. <code>ParsedPe::load</code> opens the
+            executable, maps the file into memory read-only, and parses it: the COFF header, the
+            optional header, the section records, and the data directories such as the import
+            directory and the base-relocation directory
+            (<code>crates/rine-runtime-core/src/pe/parser.rs</code>). The parse answers whether the
+            image is 64-bit (PE32+) or 32-bit (PE32), and the loader branches on that everywhere
+            from here — slot sizes, relocation types, the trampoline that makes the jump.
+          </p>
+          <p>
+            Two checks run before any memory is touched: a file marked as a DLL is rejected (this
+            launcher wants an executable), and an entry point recorded as zero is rejected
+            (<code>parser.rs</code>). When the run starts, the session runs the five loader steps in
+            a fixed order — and the order matters, because the import table must be writable while
+            it is filled, and it must stop being writable before the guest runs.
+          </p>
+          <div class="wp-code">
+<pre><code><span class="c">// 1. Read and validate the file's headers.</span>
+<span class="k">let</span> parsed = <span class="f">ParsedPe::load</span>(<span class="f">&amp;exe_path</span>)?;
+
+<span class="c">// 2. Map the image into the launcher's own memory.</span>
+<span class="k">let</span> image = <span class="f">LoadedImage::load</span>(<span class="f">&amp;parsed</span>)?;
+
+<span class="c">// 3. Bind imports: write function addresses</span>
+<span class="c">//    into the image's import table.</span>
+<span class="f">resolver::resolve_imports</span>(<span class="f">&amp;image</span>, <span class="f">&amp;parsed.pe</span>, format, <span class="f">&amp;registry</span>)?;
+
+<span class="c">// 4. Nothing writes into the image any more:</span>
+<span class="c">//    give each section its final protections.</span>
+<span class="f">image.protect</span>(<span class="f">&amp;parsed.pe</span>)?;
+
+<span class="c">// 5. Jump.</span>
+<span class="f">entry::execute</span>(<span class="f">&amp;image</span>, <span class="f">&amp;parsed</span>)?;</code></pre>
+          </div>
+          <p class="wp-figure-caption">
+            The loader's order of work, from <code>crates/rine/src/session.rs</code>, with error
+            handling and literal names simplified. Every step returns the run to the launcher's
+            ordinary error path if it fails.
+          </p>
+        </section>
+
+        <section id="mapping">
+          <h2><span class="wp-kicker">§3</span>Where the sections land, and when they get their protections</h2>
+          <p>
+            The image's own header answers how much memory it wants: the size recorded in the
+            optional header. rine reserves that much as a single anonymous region — one
+            <code>mmap</code> call inside the launcher's process. It first tries to land the region
+            exactly where the image says it wants to be (the base address in the optional header),
+            and if some other mapping is already in the way, it falls back to an address the
+            kernel picks, with no hole between the guest and the rest of the process
+            (<code>crates/rine-runtime-core/src/loader/memory.rs</code>).
+          </p>
+          <p>
+            Then the file's parts are copied in: the PE headers to the start of the region, and
+            each section at its recorded address relative to the region's base. A section's copied
+            length is the smaller of its file size and its in-memory size, and the difference
+            between the two arrives already zero. Nothing else is done yet: the whole region starts
+            read-write and not executable, and it stays that way on purpose. The import table lives
+            in the image, and step 3 has to write into it.
+          </p>
+          <p>
+            Once every import slot is filled, <code>protect</code> walks the section records and
+            sets each one's final page protection from the bits the section declares: executable
+            where the image says the code is, writable only where the image says writable data
+            lives, readable everywhere. A section that declares no read permission still gets
+            readable pages, and the ranges are aligned to whole host pages so one section's
+            decision never lands halfway shared with the next (<code>memory.rs</code>). After this
+            step, the pages the image did not mark writable — its code among them — are not
+            writable at all: a guest that patches its own code page now faults on the store rather
+            than quietly rewriting itself.
+          </p>
+        </section>
+
+        <section id="relocs">
+          <h2><span class="wp-kicker">§4</span>Base relocations: fixing the addresses an image bakes in</h2>
+          <p>
+            Compilers like to bake absolute addresses into a Windows image, which is only safe if
+            the image lands where it planned. When the preferred address was taken and the region
+            landed elsewhere, rine computes the difference — <em>actual base minus wanted base</em>
+            — and applies the base-relocation table inside the image, because that table lists
+            every place where an address needs shifting. If the image landed exactly at its
+            preferred base, there is nothing to fix and the table is not read.
+          </p>
+          <p>
+            The table is a list of blocks, each naming a page of the image and a run of 16-bit
+            entries: a type and a position. rine's loader handles the entries each file format can
+            carry, and the two formats differ slightly:
+          </p>
+          <div class="wp-code">
+<pre><code><span class="t">x64 image (PE32+):</span>                      <span class="t">x86 image (PE32):</span>
+<span class="s">ABSOLUTE</span>  padding entry, skipped         <span class="s">ABSOLUTE</span>  padding entry, skipped
+<span class="s">DIR64</span>     whole 64-bit word shifted      <span class="s">HIGHLOW</span>   whole 32-bit word shifted
+<span class="s">HIGHLOW</span>   whole 32-bit word shifted      <span class="s">HIGH</span>      top 16 bits adjusted
+<span class="s">HIGH</span>      top 16 bits adjusted           <span class="s">LOW</span>       low 16 bits adjusted
+<span class="s">LOW</span>       low 16 bits adjusted
+(any other type fails the load)          (any other type fails the load)</code></pre>
+          </div>
+          <p class="wp-figure-caption">
+            The relocation types rine's loader applies, from
+            <code>crates/rine-runtime-core/src/loader/memory.rs</code>. An entry addressed past the
+            end of the image is counted and skipped, never written — most of these cases log a
+            warning first.
+          </p>
+          <p>
+            A detail worth knowing about a broken image: if the region could not land at its
+            preferred base but the image ships no base-relocation table, rine logs a warning and
+            loads anyway. The baked addresses still name the base the image wanted, not the base it
+            got, so the guest is likely to misbehave — a wrong answer or a fault — and the logged
+            warning is the closest thing to the trouble's origin.
+          </p>
+        </section>
+
+        <section id="binding">
+          <h2><span class="wp-kicker">§5</span>The binding seam: filling the import table</h2>
+          <p>
+            The import directory is the image's list of debts: one entry per DLL it wants to call,
+            each pointing at a lookup table naming the functions wanted and at a matching table of
+            empty slots — the import address table — where the answer will be written. The loader
+            walks both. For each named function, by name or by ordinal, it asks rine's registry of
+            implemented DLLs for an address. The address that comes back is the heart of rine: a
+            Rust function compiled into the same process. The loader writes it into the slot — an
+            8-byte word in a 64-bit image, a 4-byte word in a 32-bit one — before the section
+            protections freeze the image in step 4
+            (<code>crates/rine-runtime-core/src/loader/resolver.rs</code>).
+          </p>
+          <p>
+            Every answer carries a maturity marker, and the walk counts them per DLL: implemented,
+            partial, stubbed, unimplemented. For an executable, an unimplemented answer fails the
+            load and names the debts in <code>dll!function</code> form, because an application that
+            cannot find <code>CreateFileA</code> is better stopped than surprised. A second pass fills the
+            delay-import directory too, binding it before the entry point so the guest's first call
+            reads a real address instead of tripping over a helper stub
+            (<code>resolver.rs</code>). What a bound address <em>does</em> when the guest eventually
+            calls it — which registry answers, what a stub is worth, how maturity tags shape the
+            answer — is the story of the
+            <a href="dll-machinery.html">DLL machinery walkthrough</a>.
+          </p>
+        </section>
+
+        <section id="threadstate">
+          <h2><span class="wp-kicker">§6</span>Thread state: a TEB the guest can read</h2>
+          <p>
+            Windows code reads a fixed place: the thread environment block, reached through a
+            segment register — <code>gs</code> on x64, <code>fs</code> on x86. Linux does not set
+            that register up for a Windows thread, so before the jump rine builds the block itself:
+            a zeroed allocation for the TEB and the process environment block beside it, a self-
+            pointer and a PEB pointer filled in, stack bounds written from the running thread's own
+            values, and then the segment base pointed at the block
+            (<code>crates/rine/src/subsys/threading.rs</code>). Without this, a C runtime's first
+            instructions would fault on a <code>gs</code>-relative read.
+          </p>
+          <p>
+            Thread-local storage slots — the Windows <code>TlsAlloc</code> and <code>TlsGetValue</code>
+            pair a guest uses for per-thread values — are answered from a shared index space and a
+            table of per-thread values maintained beside the run's other kernel state
+            (<code>crates/platform/win-common/rine-common-kernel32/src/thread.rs</code> and
+            <code>crates/rine-types/src/session_state.rs</code>). The image's own TLS directory
+            plays no part in rine's load: nothing reads it, and the loader does not run the image's
+            TLS callbacks before entry.
+          </p>
+        </section>
+
+        <section id="entry">
+          <h2><span class="wp-kicker">§7</span>The jump: what the entry point sees</h2>
+          <p>
+            The entry point is an offset into the image, and the loader adds it to the base the
+            region actually got — with a bounds check first, so an entry that points outside the
+            mapped image fails the load instead of jumping into unrelated memory. The same host
+            thread that parsed, mapped and bound everything then calls the guest, and that is all
+            the jump is: a call
+            (<code>crates/rine-runtime-core/src/loader/entry.rs</code>).
+          </p>
+          <p>
+            The small print is the frame the call needs. A Windows startup routine expects the
+            x64 calling convention's rules: the stack on a 16-byte boundary and 32 bytes of shadow
+            space set aside for it. A few instructions of hand-written assembly arrange that, then
+            call:
+          </p>
+          <div class="wp-code">
+<pre><code><span class="f">push rbp</span>        <span class="c">save the frame pointer</span>
+<span class="f">mov rbp, rsp</span>    <span class="c">and keep it</span>
+<span class="f">and rsp, -16</span>    <span class="c">stack on a 16-byte boundary</span>
+<span class="f">sub rsp, 32</span>     <span class="c">shadow space the Windows callee may use</span>
+<span class="f">call rdi</span>        <span class="c">rdi holds the entry-point address</span>
+<span class="f">mov rsp, rbp</span>    <span class="c">undo the frame</span>
+<span class="f">pop rbp</span>
+<span class="f">ret</span>             <span class="c">rax holds whatever the entry returned</span></code></pre>
+          </div>
+          <p class="wp-figure-caption">
+            The x64 trampoline from <code>crates/rine-runtime-core/src/loader/entry.rs</code>, the
+            whole of it. The entry point is the C runtime's startup code and takes no arguments. An
+            x86 image is entered by the same kind of trampoline, which only exists in a 32-bit
+            build of rine — which is what the last section is about.
+          </p>
+          <p>
+            What the guest sees at its start is what a Windows process sees at its own: its code and
+            data mapped and relocated, an import table full of working addresses, a thread
+            environment block on the segment register, and its command line waiting to be asked
+            for. Most Windows programs never return from the jump — they end the run by calling
+            <code>ExitProcess</code>, which leaves through rine's exit stage, the same one the
+            crash-handling walkthrough's exit codes ride. A rare guest whose entry point really
+            does return exits with its return value: rine calls <code>std::process::exit</code> with
+            whatever the entry left in the return register
+            (<code>crates/rine/src/session.rs</code>).
+          </p>
+        </section>
+
+        <section id="stackheap">
+          <h2><span class="wp-kicker">§8</span>Stack, heap, and the command line</h2>
+          <p>
+            There is no separate stack for the guest. The entry point runs on the host thread's own
+            stack — the trampoline merely makes sure it is aligned the way the Windows convention
+            wants. That is also why a hand-written frame is all that was needed: Windows startup
+            code does not look for arguments on the stack the way a Linux program's startup does.
+            A guest asks for its command line: the launcher publishes the guest's image path and
+            trailing arguments as the run's argv before entry, and every seam that hands out
+            arguments — the <code>GetCommandLineA</code> and <code>GetCommandLineW</code> pair, the
+            C runtime's argument arrays, the linker's command-line data cell — reads that one row,
+            so a guest that takes an argument hears the run's, not rine's own command line
+            (<code>crates/rine/src/session.rs</code> and
+            <code>crates/rine-types/src/guest_argv.rs</code>). The run's configured environment
+            variables are likewise in place before entry.
+          </p>
+          <p>
+            The heap is the same story as every other address: a guest's <code>VirtualAlloc</code>
+            reserves and commits memory through host <code>mmap</code> calls inside the one address
+            space, turning the Windows protection constants into the host's page protections and
+            recording the region for the run's memory map
+            (<code>crates/platform/win-common/rine-common-kernel32/src/memory.rs</code>). Guest
+            pointers and rine's own pointers name the same space, so no marshalling is needed
+            anywhere.
+          </p>
+        </section>
+
+        <section id="x86">
+          <h2><span class="wp-kicker">§9</span>32-bit guests: a helper rine spawns</h2>
+          <p>
+            A 32-bit executable cannot be entered by a 64-bit rine process: its entry point wants
+            32-bit registers and 4-byte pointers, and the x86 trampoline is only compiled into
+            32-bit builds of rine's own code
+            (<code>crates/rine-runtime-core/src/loader/entry.rs</code>). So the launcher reads the
+            machine type from the file before mapping anything, and an x86 executable is handed to
+            a small helper: <code>rine32</code>, a 32-bit build of the same runtime shipped beside
+            the launcher, which the launcher starts as its own child process with the guest path,
+            the arguments, the run's whole configuration file and the record destination
+            (<code>crates/rine/src/session.rs</code> and <code>crates/rine32/src/main.rs</code>).
+            The helper repeats this page's five steps inside a 32-bit process, and the launcher
+            forwards the helper's event stream to the dashboard and keeps the helper's exit status
+            for the harness. If the helper cannot be found, the run says so plainly rather than
+            starting the 64-bit loader and failing at the jump. An embedder driving a run from
+            inside its own program gets the same dispatch, as the
+            <a href="windows-host.html">hosting walkthrough</a> shows.
+          </p>
+        </section>
+
+        <section id="files">
+          <h2><span class="wp-kicker">§10</span>Where this lives</h2>
+          <ul>
+            <li><code>crates/rine-runtime-core/src/pe/parser.rs</code> — reading the file: the
+            mmap, the header parse, the PE32/PE32+ branch, the executable checks.</li>
+            <li><code>crates/rine-runtime-core/src/loader/memory.rs</code> — the mapping:
+            <code>mmap</code> at the preferred base or an arbitrary one, section copying,
+            relocations, and the final section protections.</li>
+            <li><code>crates/rine-runtime-core/src/loader/resolver.rs</code> — the binding seam:
+            the import walk, the four maturity counts, the delay-import pass, and the IAT write.</li>
+            <li><code>crates/rine-runtime-core/src/loader/entry.rs</code> — the bounds check, the
+            x64 and x86 trampolines, and the returned exit code.</li>
+            <li><code>crates/rine/src/session.rs</code> — the order of work, the pre-entry state:
+            guest argv, environment, the fake TEB, the x86 dispatch to <code>rine32</code>.</li>
+            <li><code>crates/rine/src/subsys/threading.rs</code> — the fake thread environment
+            block and the segment register that points at it.</li>
+            <li><code>crates/rine-types/src/guest_argv.rs</code> and
+            <code>crates/platform/win-common/rine-common-kernel32/src/memory.rs</code> — the run's
+            one argument row, and the host <code>mmap</code> behind a guest
+            <code>VirtualAlloc</code>.</li>
+            <li><code>crates/rine32/src/main.rs</code> — the 32-bit helper runtime, built only for
+            32-bit targets.</li>
+          </ul>
+        </section>
+      </article>
+
+      <aside class="wp-toc" aria-label="Table of contents">
+        <h2>Contents</h2>
+        <ol>
+          <li><a href="#onespace">The guest lives inside rine's own address space</a></li>
+          <li><a href="#readfile">From file to a picture of the program</a></li>
+          <li><a href="#mapping">Where the sections land, and when they get their protections</a></li>
+          <li><a href="#relocs">Base relocations: fixing the addresses an image bakes in</a></li>
+          <li><a href="#binding">The binding seam: filling the import table</a></li>
+          <li><a href="#threadstate">Thread state: a TEB the guest can read</a></li>
+          <li><a href="#entry">The jump: what the entry point sees</a></li>
+          <li><a href="#stackheap">Stack, heap, and the command line</a></li>
+          <li><a href="#x86">32-bit guests: a helper rine spawns</a></li>
+          <li><a href="#files">Where this lives</a></li>
+        </ol>
+      </aside>
+    </div>
+
+    <footer class="site-footer">
+      <p>rine project site</p>
+      <p><span id="current-year"></span> • inside the loader</p>
+    </footer>
+  </div>
+
+  <script src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="A plain-English walkthrough of the differential check: how a small Windows program runs under Wine and under rine, why the raw answers would never line up, and what the lane does with the lines that still disagree.">
+  <title>rine | How rine checks itself — Technical Whitepaper</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/styles.css">
+  <link rel="stylesheet" href="css/whitepaper.css">
+</head>
+<body>
+  <div class="page-shell">
+    <header class="site-header site-header-solid">
+      <a class="brand" href="index.html" aria-label="rine home">
+        <span class="brand-mark">R</span>
+        <span class="brand-name">Rine</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a href="index.html">Home</a>
+        <a href="technical.html" aria-current="page">Technical</a>
+        <div>|</div>
+        <a href="dll-support.html">DLL Support</a>
+        <a href="dev-app-tour.html">Dev App Tour</a>
+      </nav>
+    </header>
+
+    <main class="wp-hero">
+      <p class="eyebrow">Technical whitepaper · walkthrough</p>
+      <h1>How rine checks itself.</h1>
+      <p class="hero-text">
+        rine answers a Windows program's calls with code it wrote itself, which raises the obvious
+        question: how do we know the answers are right? The project runs one small Windows program
+        twice — once under Wine, an open-source Windows implementation, and once under its own
+        loader — and compares the two sets of answers. This page follows that check from a case
+        source to a green run: how the same program gets built for two engines, how each engine's
+        answer is captured, why the raw text of those answers would never line up, and what happens
+        to the lines that still disagree.
+      </p>
+      <ul class="wp-meta">
+        <li>Written against rine 0.1.4</li>
+        <li>December 2026</li>
+      </ul>
+    </main>
+
+    <div class="wp-layout">
+      <article class="wp-article">
+        <section id="ask">
+          <h2><span class="wp-kicker">§1</span>One question, two answers</h2>
+          <p>
+            A Windows program asks for a handle and expects a number; it asks how many milliseconds
+            have passed and expects a number; it creates a thread and expects a thread that behaves
+            like a Windows thread. Under rine, every one of those answers comes from Rust code the
+            project wrote, and the code can be wrong in a way nobody notices: a handle that never
+            closes, a thread that finishes in the wrong order, a date formatted the wrong way.
+          </p>
+          <p>
+            The check is to ask the same question a second time of somebody else. That somebody is
+            Wine: an independent implementation of the same Windows API, which has had two decades
+            of real applications leaning on it. Wine is not the standard, but it is the engine the
+            project trusts enough to diff against, and its own test suites — the files the Wine
+            developers use to check Wine — are ported into the lane as fixtures. So the lane puts
+            one small Windows program in front of both engines, unmodified, and puts their answers
+            side by side.
+          </p>
+          <p>
+            The lane itself is a Rust test target: <code>cargo test -p rine --test
+            conformance</code>. Every case reports its own answer, and the lane's own verdict is
+            narrow — no disagreement that the project has not already agreed to accept. Everything
+            else on this page is how that verdict stays meaningful.
+          </p>
+        </section>
+
+        <section id="build">
+          <h2><span class="wp-kicker">§2</span>Building the same program twice</h2>
+          <p>
+            A case is a plain C file in <code>conformance/cases/</code>. The build script
+            <code>conformance/build.sh</code> cross-compiles each one with the GNU toolchain into a
+            Windows console executable, and it does it twice: every case source becomes a 64-bit
+            binary under <code>conformance/bin/x64/</code> and a 32-bit binary under
+            <code>conformance/bin/x86/</code>. The same source must run unchanged under both engines,
+            so the cases stay small and stick to calls both engines answer — plain output, no fancy
+            C library printing, nothing the loader would have to invent.
+          </p>
+          <p>
+            Alongside those hand-written cases sit the ported Wine test suites. The lane carries two
+            of them, taken from a pinned tag of Wine's own tree: the thread suite and the power
+            suite. They arrive with Wine's test framework, so their output lines are the
+            framework's own — a tally, failures, a few skips — which means both engines print lines
+            in the same words without the project writing any of them. The lane hands each port its
+            registered test name as an argument, so both engines run the same list of checks.
+          </p>
+          <p>
+            The check knows what it is missing. With no Wine on the path it says so and does nothing;
+            with no built case binaries it says run the build script first. The 32-bit cases skip
+            when the 32-bit cross-compiler was never installed, and when the staged 32-bit helper
+            runtime is missing, since that is how a 32-bit Windows program reaches rine at all. A
+            skipped arch never quietly hides a failing one: the run says which arch it skipped and
+            why.
+          </p>
+          <div class="wp-code">
+            <pre><code><span class="c"># build the guests for both bitnesses</span>
+./<span class="f">conformance/build.sh</span>
+
+<span class="c"># run the lane, with the human summary</span>
+cargo <span class="f">test</span> -p rine --test conformance -- <span class="f">--nocapture</span>
+
+<span class="c"># the same run, writing its machine report</span>
+RINE_CONFORMANCE_REPORT=<span class="s">$PWD/target/conformance/report.json</span> \
+    cargo <span class="f">test</span> -p rine --test conformance</code></pre>
+          </div>
+          <p class="wp-figure-caption">
+            The whole lane, from <code>conformance/README.md</code>. The report variable names the
+            report file's path; with no variable set the human summary still prints, and no report
+            file is written.
+          </p>
+        </section>
+
+        <section id="capture">
+          <h2><span class="wp-kicker">§3</span>Capturing each engine's answer</h2>
+          <p>
+            The reference side runs the case under Wine. The lane gives that run a fresh temporary
+            directory for Wine's own state, turns Wine's logging off, runs the case and
+            throws the directory away afterwards, so one case's reference capture never inherits
+            another's. It keeps the exit code, standard output and standard error of the run.
+          </p>
+          <p>
+            The other side hands the very same file to the command everyone uses to run Windows
+            programs under rine. For a 32-bit case the launcher routes the image to the staged
+            32-bit helper runtime — the lane points it there with one environment variable — so the
+            32-bit answers are rine's own, not somebody else's emulation. The same exit code,
+            standard output and standard error come back.
+          </p>
+          <p>
+            The rine side gives one thing extra. While the guest runs, the loader streams its own
+            record of the Windows calls it answered down a socket the lane listens on: which export,
+            which thread, which answer, with the maturity tag that export carries. Those rows never
+            enter the text comparison — they are what the report files beside a divergence, so the
+            disagreement names the exports it crossed. The comparison itself is only ever what the
+            two programs printed and how they exited.
+          </p>
+        </section>
+
+        <section id="noise">
+          <h2><span class="wp-kicker">§4</span>Why the raw text would never line up</h2>
+          <p>
+            Hand the two captures to a plain diff and it fails, and not because the engines
+            disagree: Windows answers carry things that cannot repeat. A process id is different
+            every run; a thread id is different; a pointer value is different; a millisecond count
+            is a clock that was never the same clock twice. Wine's test framework makes it worse —
+            it prefixes its own chatter lines with the process id of the run that printed them, and
+            its elapsed-time lines print how long the host took.
+          </p>
+          <p>
+            So before the comparison, both captures go through a collapsing pass. Any token shaped
+            like a pointer becomes one placeholder. Numbers that follow a case's own id and clock
+            labels collapse too, and the framework's id-prefixed banner and its elapsed-time counts
+            collapse with them. Stable answers keep their values: the pass only rewrites the shapes
+            that cannot match twice in a row.
+          </p>
+          <div class="wp-code">
+            <pre><code><span class="c"># the same case, printed by both engines</span>
+wine's answer           rine's answer           after the collapse
+pid: <span class="n">332</span>                  pid: <span class="n">2593861</span>            pid: <span class="s">&lt;id&gt;</span>
+tick: <span class="n">-1855056676</span>         tick: <span class="n">0</span>                 tick: <span class="s">&lt;clock&gt;</span>
+region: <span class="n">0x7ffffe8f0000</span>    region: <span class="n">0x715a21b4d000</span>  region: <span class="s">0xptr</span></code></pre>
+          </div>
+          <p class="wp-figure-caption">
+            The collapse the lane pins in its own test in
+            <code>crates/rine/tests/conformance.rs</code>: shaped answers become placeholders, while
+            the words around them — the labels, the fixed markers, the framework's own tally text —
+            keep their spelling.
+          </p>
+          <p>
+            That is also why a case that means to disagree picks its label carefully. The
+            deliberately engine-dependent case prints the millisecond count under the label
+            <code>answer:</code>, a label the collapsing pass does not know, so the two engines'
+            numbers arrive at the diff still wearing their values.
+          </p>
+        </section>
+
+        <section id="sites">
+          <h2><span class="wp-kicker">§5</span>What counts as a divergence</h2>
+          <p>
+            Two things are compared. The exit codes are checked first: any mismatch is one site, the
+            case's <em>exit</em> site. The standard output of both runs is compared line against
+            line, and every line where the collapsed answers differ is its own site — line two of the
+            capture is <code>stdout/line-2</code>, and a line one side printed and the other didn't
+            is a divergence too, saying which side fell short.
+          </p>
+          <p>
+            A case that prints the same collapsed lines and exits the same way reports no sites at
+            all, and reports that as a clean case. A case that differs at line two and on its exit
+            reports two sites. Those site names are the whole currency of the lane: the baseline,
+            the report and the failure message all speak them.
+          </p>
+        </section>
+
+        <section id="baseline">
+          <h2><span class="wp-kicker">§6</span>The list of disagreements already accepted</h2>
+          <p>
+            Some disagreements are simply the world. Two engines counting milliseconds from
+            different starting points cannot agree; one engine answers a call with a placeholder that
+            ends the run, so the shell sees exit 134 where the other's guest finishes cleanly; a Wine
+            test framework line carries the process id of whoever ran it. The lane is not interested
+            in a noise-free run — it is interested in whether the project's own coverage is what
+            changed.
+          </p>
+          <p>
+            So the accepted ones live in a plain text file,
+            <code>conformance/baseline/divergences.txt</code>. One line per disagreement, naming the
+            case, optionally the bitness, and the check site:
+          </p>
+          <div class="wp-code">
+            <pre><code><span class="c"># Engine-dependent answer: GetTickCount counts different clocks on the</span>
+<span class="c"># two engines, so line 2 of the capture answers differently every run.</span>
+engine_answer <span class="t">x64</span> <span class="s">stdout/line-2</span>
+engine_answer <span class="t">x86</span> <span class="s">stdout/line-2</span>
+
+<span class="c"># Fallback-stub answer: the run calls gdi32!GetStockObject through the</span>
+<span class="c"># registry's fallback stub, whose default terminate disposition kills the</span>
+<span class="c"># guest at the import, so rine exits 134 where wine exits clean.</span>
+fallback_stub <span class="t">x64</span> <span class="s">exit</span>
+fallback_stub <span class="t">x86</span> <span class="s">exit</span></code></pre>
+          </div>
+          <p class="wp-figure-caption">
+            Two entries from <code>conformance/baseline/divergences.txt</code>, comments shortened.
+            An entry with a bitness belongs to that bitness's run; an entry without one covers both.
+          </p>
+          <p>
+            The key rule is what an entry never holds: no output text. A baseline entry names a
+            case, a bitness and a site, never the words of a capture. If it held words, a Wine
+            upgrade that reworded a line would silently reclassify an entry — the check would change
+            underneath the coverage work. As written, the entry still matches the same disagreement
+            after Wine rephrases itself.
+          </p>
+          <p>
+            A disagreement the file names is reported and passes: the case says which sites it
+            diverged at, marks them as already known, and the lane stays green. A disagreement the
+            file does not name fails the lane, and the failure message names the case and the site.
+            That is the whole difference between a known disagreement and a new one — the second is
+            a signal something in the coverage just moved.
+          </p>
+        </section>
+
+        <section id="shrinking">
+          <h2><span class="wp-kicker">§7</span>Keeping that list honest</h2>
+          <p>
+            A list of accepted disagreements is only useful if it shrinks as coverage lands, so the
+            lane watches that from both directions. When a run stops diverging at a site an entry
+            names, the entry reports itself ready to retire, and the report shows those rows per
+            bitness — an entry that stopped diverging on 64-bit runs retires there, even while the
+            32-bit run still diverges at the same site, and the other way around. The rule for the
+            next person editing is: cut an entry only when no bitness lists it.
+          </p>
+          <p>
+            The other direction is the safety catch. Delete an entry whose disagreement is still
+            there and the lane fails, naming the case and site — coverage progress has to come from
+            the engine actually answering the question, not from clearing housekeeping. An entry that
+            names a case the lane never ran is reported beside the ready-to-retire rows, because a
+            run that did not happen says nothing about whether a disagreement is gone.
+          </p>
+        </section>
+
+        <section id="green">
+          <h2><span class="wp-kicker">§8</span>What a green run gives you</h2>
+          <p>
+            Green means: every site the lane saw is one the list already names. It is not "every
+            answer agreed" — it is "nothing moved that the project didn't decide". Cases report
+            <code>pass</code> when they printed no sites and <code>baselined</code> when the sites
+            they printed are covered; a case that leaves one uncovered fails the run, and the
+            failure names it.
+          </p>
+          <p>
+            Point the report variable at a path and the lane writes a machine-readable report —
+            format <code>conformance-report-v4</code> — beside each case's raw captures, uncollapsed,
+            in their own directory. Each case entry says which bitness's run it came from, both
+            engines' exit codes, its sites with the tags of the exports an exit-code divergence
+            crossed, and the loader's own call rows that explain them. The 32-bit captures sit in a
+            directory named after the case with the bitness on the end, and only a case's own
+            directory is wiped between runs. So whoever files what a failed lane found can quote the
+            captures, the trace and the site key without asking for a re-run.
+          </p>
+          <p>
+            A dated snapshot of the lane's summary also sits in
+            <code>conformance/RESULTS.md</code>, which says what the lane caught last time someone
+            looked, which disagreements were still standing, and how to run it again.
+          </p>
+        </section>
+
+        <section id="tying">
+          <h2><span class="wp-kicker">§9</span>Why the check looks like hosting</h2>
+          <p>
+            Look closely at the lane and it is the hosting story, pointed at the engine itself: a
+            small Windows program hosted in a child process, its call stream and exit code captured,
+            its answers compared with something you already trust. That is exactly what the
+            <a href="windows-host.html">hosting walkthrough</a> shows you building for someone
+            else's application — and here Wine stands in for the capture you recorded earlier.
+          </p>
+          <p>
+            And the disagreements the baseline accepts are the machinery of the
+            <a href="dll-machinery.html">DLL machinery walkthrough</a>, seen from outside: the
+            fallback stub whose default disposition ends the run at exit 134 when a call crosses it,
+            the maturity tag on an export that says how much of that call was answered at all. Those
+            two pages describe the mechanism; this one shows the mechanism being checked.
+          </p>
+        </section>
+
+        <section id="files">
+          <h2><span class="wp-kicker">§10</span>Where this lives</h2>
+          <ul>
+            <li><code>conformance/build.sh</code> — the cross-build that makes one case source into
+            two guest binaries, plus the ports of Wine's test suites.</li>
+            <li><code>conformance/cases/</code> and <code>conformance/wine/</code> — the hand-written
+            cases and the ported Wine test files, with their provenance notes.</li>
+            <li><code>conformance/baseline/divergences.txt</code> — the accepted disagreements, keyed
+            by case, bitness and check site.</li>
+            <li><code>crates/rine/tests/conformance.rs</code> — the lane: both engines' runs, the
+            collapsing pass, the diff, the verdict and the report.</li>
+            <li><code>crates/rine/tests/integration/common.rs</code> — the process seam that launches
+            a guest and listens on the dev socket, shared with the other suites.</li>
+            <li><code>conformance/README.md</code> and <code>conformance/RESULTS.md</code> — how to
+            run the lane, and the last recorded snapshot of what it said.</li>
+          </ul>
+        </section>
+      </article>
+
+      <aside class="wp-toc" aria-label="Table of contents">
+        <h2>Contents</h2>
+        <ol>
+          <li><a href="#ask">One question, two answers</a></li>
+          <li><a href="#build">Building the same program twice</a></li>
+          <li><a href="#capture">Capturing each engine's answer</a></li>
+          <li><a href="#noise">Why the raw text would never line up</a></li>
+          <li><a href="#sites">What counts as a divergence</a></li>
+          <li><a href="#baseline">The list of disagreements already accepted</a></li>
+          <li><a href="#shrinking">Keeping that list honest</a></li>
+          <li><a href="#green">What a green run gives you</a></li>
+          <li><a href="#tying">Why the check looks like hosting</a></li>
+          <li><a href="#files">Where this lives</a></li>
+        </ol>
+      </aside>
+    </div>
+
+    <footer class="site-footer">
+      <p>rine project site</p>
+      <p><span id="current-year"></span> • how rine checks itself</p>
+    </footer>
+  </div>
+
+  <script src="js/app.js"></script>
+</body>
+</html>
