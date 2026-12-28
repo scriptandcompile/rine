@@ -6,7 +6,7 @@ Project website: https://scriptandcompile.github.io/rine/
 
 rine translates Windows NT syscalls to Linux syscalls in userspace and provides Rust reimplementations of core Windows DLLs, allowing you to run Windows `.exe` files directly on Linux — no virtual machine, no CPU emulator, no Wine.
 
-> **Status:** v0.1.4 — early development. Console applications with basic I/O, threading, and synchronization work. GUI and networking support are planned and initial implementations are in the works. Current Goal: Load and run the Windows 95 version of notepad.exe.
+> **Status:** v0.1.4 — early development. Console applications with basic I/O, threading, and synchronization work. GUI support is landing — windows, messages, window classes, and the `BUTTON`/`EDIT`/`STATIC` controls work, and the GDI drawing surface is landing (issue #117). Networking support is planned; the `ws2_32` crate is a placeholder. Current Goal: Load and run the Windows 95 version of notepad.exe.
 
 ## How It Works
 
@@ -31,7 +31,8 @@ rine loads x86_64 PE binaries directly into memory, resolves their imports again
 ┌──────────────────────────────────────────┐
 │  Reimplemented DLLs                      │
 │  ntdll · kernel32 · msvcrt · advapi32    │
-│  gdi32 · user32 · ws2_32                 │
+│  gdi32 · user32 · comdlg32 · shell32     │
+│  ws2_32                                  │
 └──────────┬───────────────────────────────┘
            ▼
 ┌──────────────────────┐
@@ -42,7 +43,10 @@ rine loads x86_64 PE binaries directly into memory, resolves their imports again
 ## Features
 
 - **PE Loading** — Parses and loads x64/x86 PE executables using `goblin`, maps sections via `mmap`, applies base relocations, handles TLS
-- **DLL Plugin System** — 8 core Windows DLLs reimplemented in Rust as separate crates, each implementing the `DllPlugin` trait
+- **DLL Plugin System** — 9 core Windows DLLs reimplemented in Rust as separate crates, each implementing the `DllPlugin` trait
+- **Tagged Export Maturity** — every DLL export carries an `implemented`/`partial`/`stubbed` attribute, generated into the registry and validated by the CI build (`crates/rine-dll-attrs`, `crates/rine-dll-build`)
+- **Conformance Lane** — vendored Wine test ports run as guests under both Wine and rine, captures diffed, known divergences baselined (`conformance/`)
+- **Per-Run State Bundles** — handles, TLS slots, window/GDI registries, clocks and CRT tables live per run, not process-wide
 - **Per-App Configuration** — TOML configs with Windows version spoofing, drive mapping, DLL overrides, and environment injection
 - **Desktop Integration** — `binfmt_misc` registration, `.desktop` MIME types, and file manager context menus
 - **Desktop Thumbnailer** - Supports Exe/COM/MSI FreeDesktop compliant thumbnail extraction. KDE coming soon!
@@ -56,11 +60,12 @@ rine loads x86_64 PE binaries directly into memory, resolves their imports again
 | `kernel32.dll` | Active | Process, thread, file, console, memory, synchronization APIs |
 | `ntdll.dll` | Active | NtCreateFile, NtReadFile, NtWriteFile, NtClose, NtTerminateProcess |
 | `msvcrt.dll` | Active | printf, puts, malloc, free, exit, string ops, CRT init |
-| `advapi32.dll` | Stub | Registry access, security functions |
+| `advapi32.dll` | Partial | Registry emulation (saved per-app data, config UI), security functions stubbed |
 | `comdlg32.dll` | Partial | GetOpenFileNameA/W, GetSaveFileNameA/W, CommDlgExtendedError |
-| `gdi32.dll` | Partial | Graphics device interface |
-| `user32.dll` | Partial | Window management, message dispatching |
-| `ws2_32.dll` | Stub | Winsock networking |
+| `gdi32.dll` | Partial | Device contexts, GDI objects (pens, brushes, fonts, bitmaps), TextOut, BitBlt — the drawing surface is landing (issue #117) |
+| `user32.dll` | Partial | Window management, message dispatching, class registration, `BUTTON`/`EDIT`/`STATIC` controls, clipboard and cursors |
+| `shell32.dll` | Partial | DragQueryFileA/W, DragAcceptFiles, ShellExecuteA/W |
+| `ws2_32.dll` | Stub | Winsock networking — placeholder crate, sockets planned |
 
 ## Quick Start
 
@@ -213,42 +218,35 @@ crates/
 ├── rine/                      # Main CLI binary
 │   └── src/
 │       ├── commands/          # run, config, binfmt, desktop, context_menu
-│       ├── loader/            # PE memory mapping and entry point
+│       ├── cli.rs             # argument parsing
 │       ├── pe/                # PE file parsing
+│       ├── session.rs         # per-run session and state bundle
 │       ├── subsys/            # OS subsystem emulation
 │       ├── config/            # Per-app configuration
 │       ├── compat/            # Compatibility database
 │       └── integration/       # Desktop integration
+├── rine32/                    # x86 helper runtime (32-bit guests)
+├── rine-runtime-core/         # Shared loader and PE handling for both binaries
+├── rine-build-stamp/          # Build identity behind `--version`
 ├── rine-types/                # Shared types (handles, strings, errors, threading, registry)
-├── rine-dlls/                 # DllPlugin trait and registry
+├── rine-dlls/                 # DllPlugin trait, import registry, fallback stub
+├── rine-dll-attrs/            # implemented/partial/stubbed export attributes
+├── rine-dll-build/            # Codegen: export attributes → registry tables
 ├── rine-channel/              # IPC protocol (Unix domain socket) for dev dashboard
 ├── rine-dev/                  # Developer dashboard (Tauri 2)
+├── rine-dev-bridge/           # Host-side consumer of dev events and state queries
 ├── rine-config/               # Config editor GUI (Tauri 2)
 ├── rine-frontend-common/      # Shared frontend assets
-├── platform/win-common/       # Common DLL implementations
-|   ├── rine-common-kernel32/
-|   ├── rine-common-ntdll/
-|   ├── rine-common-msvcrt/
-|   ├── rine-common-advapi32/
-|   ├── rine-common-gdi32/
-|   ├── rine-common-user32/
-|   └── rine-common-ws2_32/
-├── platform/win32-dll/        # 32bit DLL implementations
-|   ├── rine32-kernel32/
-|   ├── rine32-ntdll/
-|   ├── rine32-msvcrt/
-|   ├── rine32-advapi32/
-|   ├── rine32-gdi32/
-|   ├── rine32-user32/
-|   └── rine32-ws2_32/
-└── platform/win64-dll/        # 64bit DLL implementations
-    ├── rine64-kernel32/
-    ├── rine64-ntdll/
-    ├── rine64-msvcrt/
-    ├── rine64-advapi32/
-    ├── rine64-gdi32/
-    ├── rine64-user32/
-    └── rine64-ws2_32/
+├── rine-thumbnailer-core/     # Exe/COM/MSI thumbnail parsing
+├── rine-thumbnailer-cli/      # Thumbnailer CLI front
+├── platform/win-common/       # Bitness-neutral DLL implementations
+|   ├── rine-common-kernel32/  rine-common-ntdll/   rine-common-msvcrt/
+|   ├── rine-common-advapi32/  rine-common-gdi32/   rine-common-user32/
+|   └── rine-common-comdlg32/  rine-common-shell32/ rine-common-ws2_32/
+├── platform/win32-dll/        # 32bit DLL ABI adapters
+|   └── rine32-<dll>/          # one per DLL above
+└── platform/win64-dll/        # 64bit DLL ABI adapters
+    └── rine64-<dll>/          # one per DLL above
 ```
 
 ## Testing
@@ -272,6 +270,19 @@ cargo test
 
 Test fixtures are C programs under `tests/fixtures/src/` (organized by domain, e.g. `core/`, `system/`, `ui/`) compiled to PE executables in `tests/fixtures/bin/x64/` and `tests/fixtures/bin/x86/`.
 By default, integration tests use `x64` fixtures; set `RINE_FIXTURE_ARCH=x86` to target x86 fixture binaries.
+
+The differential conformance lane builds every case under `conformance/cases/`
+as a guest, runs it under both Wine and rine, and diffs the captures:
+
+```bash
+./conformance/build.sh
+RINE_CONFORMANCE_REPORT=$PWD/target/conformance/report.json \
+    cargo test -p rine --test conformance -- --nocapture
+```
+
+Known-diverging answers are baselined in `conformance/baseline/divergences.txt`;
+the human-readable summary lives in `conformance/RESULTS.md`. A full CI-style
+build, including the export-attribute metadata validator, is `./scripts/full_build.sh`.
 
 ## Debian Packaging
 
@@ -313,8 +324,10 @@ Package install behavior:
 - [x] File I/O subsystem with path translation and drive mapping
 - [x] Full threading and TLS support
 - [x] Registry emulation (With configuration UI support).
-- [ ] GUI subsystem (user32/gdi32 → X11/Wayland)
-- [ ] Networking (ws2_32 → POSIX sockets)
+- [x] Differential conformance lane against Wine (vendored test ports, baselined divergences)
+- [x] Per-run session state bundles (handles, TLS slots, window/GDI registries)
+- [ ] GUI subsystem (user32/gdi32 → X11/Wayland) — windows, messages, classes, and the `BUTTON`/`EDIT`/`STATIC` controls answer today; the GDI drawing surface lands next (issue #117)
+- [ ] Networking (ws2_32 → POSIX sockets) — crate is an empty placeholder today
 - [ ] COM/OLE, DirectX, audio
 
 ## License
