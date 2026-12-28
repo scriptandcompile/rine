@@ -49,7 +49,7 @@ rine loads x86_64 PE binaries directly into memory, resolves their imports again
 - **Per-Run State Bundles** — handles, TLS slots, window/GDI registries, clocks and CRT tables live per run, not process-wide
 - **Per-App Configuration** — TOML configs with Windows version spoofing, drive mapping, DLL overrides, and environment injection
 - **Desktop Integration** — `binfmt_misc` registration, `.desktop` MIME types, and file manager context menus
-- **Desktop Thumbnailer** - Supports Exe/COM/MSI FreeDesktop compliant thumbnail extraction. KDE coming soon!
+- **Desktop Thumbnailer** — Supports Exe/COM/MSI Freedesktop-compliant thumbnail extraction. KDE coming soon!
 - **Developer Dashboard** — Real-time Tauri 2 GUI (`--dev`) showing imports, handles, threads, and events
 - **Config Editor** — Tauri 2 GUI for editing per-app settings
 
@@ -79,7 +79,7 @@ rine loads x86_64 PE binaries directly into memory, resolves their imports again
 
 ```bash
 # Because cargo assumes only a single target platform per workspace per build process
-# we are required to specificy the two target platforms explicitly for the different executables.
+# we are required to specify the two target platforms explicitly for the different executables.
 
 # build the 64bit components of rine without dev features
 cargo build --release --target x86_64-unknown-linux-gnu -p rine --no-default-features -p rine-config
@@ -88,16 +88,14 @@ cargo build --release --target x86_64-unknown-linux-gnu -p rine --no-default-fea
 cargo build --release -p rine32 --target i686-unknown-linux-gnu --no-default-features
 ```
 
-This produces two binaries:
+This produces the runtime binaries:
 
 | Binary | Description |
 |--------|-------------|
-| `target/release/rine` | Main loader |
-| `target/release/rine-config` | Config editor GUI (Tauri 2) |
-
-| Binary | Description |
-|--------|-------------|
-| `target/release/rine-dev` | Developer dashboard (Tauri 2), optionally created if default features are enabled.|
+| `target/x86_64-unknown-linux-gnu/release/rine` | Main loader |
+| `target/x86_64-unknown-linux-gnu/release/rine-config` | Config editor GUI (Tauri 2) |
+| `target/i686-unknown-linux-gnu/release/rine32` | x86 helper runtime (32-bit guests) |
+| `target/release/rine-dev` | Developer dashboard (Tauri 2), built when default features are enabled |
 
 
 ### Run a Windows executable
@@ -118,7 +116,7 @@ rine --dev ./myapp.exe
 
 This opens a Tauri 2 GUI:
 
-(Dev App Tour)[https://scriptandcompile.github.io/rine/dev-app-tour.html]
+[Dev App Tour](https://scriptandcompile.github.io/rine/dev-app-tour.html)
 
 ### Per-app configuration
 
@@ -181,9 +179,9 @@ rine --install-desktop         # .desktop MIME type handler
 rine --install-context-menu    # right-click context menu
 
 # Check status
-rine --binfmt_status
-rine --desktop_status
-rine --context_menu_status
+rine --binfmt-status
+rine --desktop-status
+rine --context-menu-status
 ```
 
 ## Architecture
@@ -323,7 +321,7 @@ Package install behavior:
 - [x] Developer dashboard (rine-dev)
 - [x] File I/O subsystem with path translation and drive mapping
 - [x] Full threading and TLS support
-- [x] Registry emulation (With configuration UI support).
+- [x] Registry emulation (with configuration UI support)
 - [x] Differential conformance lane against Wine (vendored test ports, baselined divergences)
 - [x] Per-run session state bundles (handles, TLS slots, window/GDI registries)
 - [ ] GUI subsystem (user32/gdi32 → X11/Wayland) — windows, messages, classes, and the `BUTTON`/`EDIT`/`STATIC` controls answer today; the GDI drawing surface lands next (issue #117)
