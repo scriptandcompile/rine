@@ -42,6 +42,7 @@ The cutover definition-of-done (§Endgame) replays this contract green.
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
 | R12 | **Golden-standard visual harness** — golden-image regression of control drawing against pinned canonical environments | new `crates/rine-test-utils`, `crates/platform/win-common/rine-common-user32` composition, `tests/goldens/` | — | transfer the branch's self-contained scaffolding; issue #115 carries the design |
+| R13 | **MSI installer scope for configuration** — one config base per installed package, per-executable overrides, direct-run behavior unchanged | `crates/rine-types` config scope keys, runtime config load/merge, registry + WIN.INI paths, `rine-config` | — | land scope primitives and identity resolution; issue #116 carries the design |
 
 Coverage picks come from the differential lane's own reports and from the baseline entries those reports retire — `conformance/RESULTS.md` and `conformance/baseline/divergences.txt`. A track aimed at the objective below gets a row when it is opened.
 
@@ -70,6 +71,24 @@ six commits, 174 behind main, and its two-dot diff would delete the very
 fixture traffic main needs. Goldens are reference captures, so R12 serves
 the objective's reference-app lane after cutover, not the Endgame cutover
 itself; API coverage picks stay differential-lane-driven.
+
+### R13 — MSI installer scope for configuration
+
+Opened as #116. The same archived `golden-harness` branch carries this
+plan whole — `docs/plans/msi-configuration-plan.md`, 648 lines of
+accepted decisions with identity resolution order, scope precedence,
+save semantics, and a phased rollout — and unlike R12 it contributes no
+code at all, only the design. The June facts it assumed stand: main's
+per-app layer (`~/.rine/apps/<app-hash>` with `config.toml`,
+`registry-<version>.json`, `win.ini`) is what the plan's direct-run
+compatibility rule preserves untouched, and every new
+`installers/<installer-hash>/...` path resolves through the state root
+the `RINE_STATE_DIR` scratch root relocates. What main lacks is MSI
+identity reading itself — nothing answers `upgrade_code`, `product_code`,
+or installer markers yet — so the first slice pins the identity model and
+its evidence rules with fixtures before any runtime path moves. The
+migration stays lazy, seeding an installer base from an existing per-app
+config on first access rather by rewriting the `~/.rine/apps` tree.
 
 ## Endgame — definition of done for the oracle objective
 
