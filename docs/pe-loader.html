@@ -163,14 +163,47 @@
             entries: a type and a position. rine's loader handles the entries each file format can
             carry, and the two formats differ slightly:
           </p>
-          <div class="wp-code">
-<pre><code><span class="t">x64 image (PE32+):</span>                      <span class="t">x86 image (PE32):</span>
-<span class="s">ABSOLUTE</span>  padding entry, skipped         <span class="s">ABSOLUTE</span>  padding entry, skipped
-<span class="s">DIR64</span>     whole 64-bit word shifted      <span class="s">HIGHLOW</span>   whole 32-bit word shifted
-<span class="s">HIGHLOW</span>   whole 32-bit word shifted      <span class="s">HIGH</span>      top 16 bits adjusted
-<span class="s">HIGH</span>      top 16 bits adjusted           <span class="s">LOW</span>       low 16 bits adjusted
-<span class="s">LOW</span>       low 16 bits adjusted
-(any other type fails the load)          (any other type fails the load)</code></pre>
+          <div class="wp-table-shell">
+            <table class="wp-table">
+              <thead>
+                <tr>
+                  <th scope="col">Relocation type</th>
+                  <th scope="col">x64 image (PE32+)</th>
+                  <th scope="col">x86 image (PE32)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>ABSOLUTE</code></td>
+                  <td>padding entry, skipped</td>
+                  <td>padding entry, skipped</td>
+                </tr>
+                <tr>
+                  <td><code>DIR64</code></td>
+                  <td>whole 64-bit word shifted</td>
+                  <td>not recognized, so it fails the load</td>
+                </tr>
+                <tr>
+                  <td><code>HIGHLOW</code></td>
+                  <td>whole 32-bit word shifted</td>
+                  <td>whole 32-bit word shifted</td>
+                </tr>
+                <tr>
+                  <td><code>HIGH</code></td>
+                  <td>top 16 bits adjusted</td>
+                  <td>top 16 bits adjusted</td>
+                </tr>
+                <tr>
+                  <td><code>LOW</code></td>
+                  <td>low 16 bits adjusted</td>
+                  <td>low 16 bits adjusted</td>
+                </tr>
+                <tr>
+                  <td>any other type</td>
+                  <td colspan="2">fails the load</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
           <p class="wp-figure-caption">
             The relocation types rine's loader applies, from

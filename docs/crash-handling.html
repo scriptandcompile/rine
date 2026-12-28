@@ -82,20 +82,73 @@
             is the language the guest and its tooling understand. One function in the kernel32
             process code holds the whole mapping; here it is shortened.
           </p>
-          <div class="wp-code">
-            <pre><code><span class="t">host signal</span>   <span class="t">how the kernel names it</span>            <span class="t">Windows exception code</span>
-SIGSEGV       an address fault                        EXCEPTION_ACCESS_VIOLATION
-SIGSEGV       <span class="s">SI_KERNEL</span> — the <span class="f">int 1</span> debug probe        STATUS_SINGLE_STEP
-SIGBUS        a misaligned address                    STATUS_DATATYPE_MISALIGNMENT
-SIGBUS        any other bus fault                     EXCEPTION_ACCESS_VIOLATION
-SIGILL        a privileged opcode                     STATUS_PRIVILEGED_INSTRUCTION
-SIGILL        an unknown opcode                       STATUS_ILLEGAL_INSTRUCTION
-SIGFPE        integer divide by zero, and each        STATUS_INTEGER_DIVIDE_BY_ZERO
-              of the arithmetic traps                 (and its siblings)
-SIGTRAP       a single-step trap                      STATUS_SINGLE_STEP
-SIGTRAP       a breakpoint trap, and the              STATUS_BREAKPOINT
-              <span class="f">0xF1</span> debug instruction
-SIGABRT       a host abort()                          names no record at all</code></pre>
+          <div class="wp-table-shell">
+            <table class="wp-table">
+              <thead>
+                <tr>
+                  <th scope="col">Host signal</th>
+                  <th scope="col">How the kernel names it</th>
+                  <th scope="col">Windows exception code</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>SIGSEGV</code></td>
+                  <td>an address fault</td>
+                  <td><code>EXCEPTION_ACCESS_VIOLATION</code></td>
+                </tr>
+                <tr>
+                  <td><code>SIGSEGV</code></td>
+                  <td><code>SI_KERNEL</code> — the <code>int 1</code> debug probe</td>
+                  <td><code>STATUS_SINGLE_STEP</code></td>
+                </tr>
+                <tr>
+                  <td><code>SIGBUS</code></td>
+                  <td>a misaligned address</td>
+                  <td><code>STATUS_DATATYPE_MISALIGNMENT</code></td>
+                </tr>
+                <tr>
+                  <td><code>SIGBUS</code></td>
+                  <td>any other bus fault</td>
+                  <td><code>EXCEPTION_ACCESS_VIOLATION</code></td>
+                </tr>
+                <tr>
+                  <td><code>SIGILL</code></td>
+                  <td>a privileged opcode</td>
+                  <td><code>STATUS_PRIVILEGED_INSTRUCTION</code></td>
+                </tr>
+                <tr>
+                  <td><code>SIGILL</code></td>
+                  <td>an unknown opcode</td>
+                  <td><code>STATUS_ILLEGAL_INSTRUCTION</code></td>
+                </tr>
+                <tr>
+                  <td><code>SIGFPE</code></td>
+                  <td>an integer divide by zero</td>
+                  <td><code>STATUS_INTEGER_DIVIDE_BY_ZERO</code></td>
+                </tr>
+                <tr>
+                  <td><code>SIGFPE</code></td>
+                  <td>the other arithmetic traps</td>
+                  <td>their <code>STATUS_*</code> siblings</td>
+                </tr>
+                <tr>
+                  <td><code>SIGTRAP</code></td>
+                  <td>a single-step trap</td>
+                  <td><code>STATUS_SINGLE_STEP</code></td>
+                </tr>
+                <tr>
+                  <td><code>SIGTRAP</code></td>
+                  <td>a breakpoint trap, the <code>0xF1</code> probe</td>
+                  <td><code>STATUS_BREAKPOINT</code></td>
+                </tr>
+                <tr>
+                  <td><code>SIGABRT</code></td>
+                  <td>a host <code>abort()</code></td>
+                  <td>names no record at all</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
           <p class="wp-figure-caption">
             The intake mapping from <code>crates/platform/win-common/rine-common-kernel32/src/process.rs</code>
@@ -288,14 +341,41 @@ SIGABRT       a host abort()                          names no record at all</co
             leave at 134, whether the abort raised the signal directly or the synthesized fault's
             exit stage named it.
           </p>
-          <div class="wp-code">
-            <pre><code><span class="t">what ended the run</span>                                <span class="t">exit code</span>
-access violation at a guest address                 <span class="n">139</span>  <span class="c">128 + segmentation fault</span>
-an unknown instruction                              <span class="n">132</span>  <span class="c">128 + illegal-instruction signal</span>
-a breakpoint or single-step trap                    <span class="n">133</span>  <span class="c">128 + trap signal</span>
-a fallback stub ended it, terminate or raise        <span class="n">134</span>  <span class="c">128 + abort signal</span>
-the guest's own filter called TerminateProcess      the guest's own code, say <span class="n">42</span>
-return-zero, and the guest ran on to finish         the guest's own code, say <span class="n">0</span></code></pre>
+          <div class="wp-table-shell">
+            <table class="wp-table">
+              <thead>
+                <tr>
+                  <th scope="col">What ended the run</th>
+                  <th scope="col">Exit code</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>access violation at a guest address</td>
+                  <td><code>139</code> — 128 + segmentation fault</td>
+                </tr>
+                <tr>
+                  <td>an unknown instruction</td>
+                  <td><code>132</code> — 128 + illegal-instruction signal</td>
+                </tr>
+                <tr>
+                  <td>a breakpoint or single-step trap</td>
+                  <td><code>133</code> — 128 + trap signal</td>
+                </tr>
+                <tr>
+                  <td>a fallback stub ended it, terminate or raise</td>
+                  <td><code>134</code> — 128 + abort signal</td>
+                </tr>
+                <tr>
+                  <td>the guest's own filter called TerminateProcess</td>
+                  <td>the guest's own code, say <code>42</code></td>
+                </tr>
+                <tr>
+                  <td>return-zero, and the guest ran on to finish</td>
+                  <td>the guest's own code, say <code>0</code></td>
+                </tr>
+              </tbody>
+            </table>
           </div>
           <p class="wp-figure-caption">
             The crash exit codes, pinned in <code>crates/rine/tests/integration/fault_record.rs</code>

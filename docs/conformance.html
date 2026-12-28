@@ -159,12 +159,34 @@ RINE_CONFORMANCE_REPORT=<span class="s">$PWD/target/conformance/report.json</spa
             collapse with them. Stable answers keep their values: the pass only rewrites the shapes
             that cannot match twice in a row.
           </p>
-          <div class="wp-code">
-            <pre><code><span class="c"># the same case, printed by both engines</span>
-wine's answer           rine's answer           after the collapse
-pid: <span class="n">332</span>                  pid: <span class="n">2593861</span>            pid: <span class="s">&lt;id&gt;</span>
-tick: <span class="n">-1855056676</span>         tick: <span class="n">0</span>                 tick: <span class="s">&lt;clock&gt;</span>
-region: <span class="n">0x7ffffe8f0000</span>    region: <span class="n">0x715a21b4d000</span>  region: <span class="s">0xptr</span></code></pre>
+          <div class="wp-table-shell">
+            <table class="wp-table">
+              <caption>the same case, printed by both engines</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Wine's answer</th>
+                  <th scope="col">rine's answer</th>
+                  <th scope="col">after the collapse</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>pid: <code>332</code></td>
+                  <td>pid: <code>2593861</code></td>
+                  <td>pid: <code>&lt;id&gt;</code></td>
+                </tr>
+                <tr>
+                  <td>tick: <code>-1855056676</code></td>
+                  <td>tick: <code>0</code></td>
+                  <td>tick: <code>&lt;clock&gt;</code></td>
+                </tr>
+                <tr>
+                  <td>region: <code>0x7ffffe8f0000</code></td>
+                  <td>region: <code>0x715a21b4d000</code></td>
+                  <td>region: <code>0xptr</code></td>
+                </tr>
+              </tbody>
+            </table>
           </div>
           <p class="wp-figure-caption">
             The collapse the check proves in its own test in
