@@ -3,15 +3,16 @@
 > **Purpose:** index of open tracks toward one objective: **make rine a
 > testing oracle good enough to replace Wine in calxgloss's capture lanes**
 > (baseline, reference-app, scenario). API conformance work continues
-> underneath, and since R9 landed its differential lane steers coverage
-> picks by its own reports — see `conformance/RESULTS.md`.
+> underneath, and the differential lane steers coverage picks by its own
+> reports — see `conformance/RESULTS.md`.
 >
 > **Where this comes from:** the calxgloss research corpus
 > `docs/research/rine-oracle/` (reviewed at this repo's `da46c32`). Its
 > finding: rine's strategic advantage over Wine as a harness is that one
 > codegen seam — `rine-dll-build::generate_metadata_code` + `DllRegistry` —
-> can serve tracing, hooking, mocking, and provenance at once. The tracks
-> below widen that seam before the API list grows past it.
+> can serve tracing, hooking, mocking, and provenance at once. Every track
+> this file has carried widened that seam; the API list now grows wherever
+> the differential lane says rine diverges.
 >
 > **Rule of this file:** table order = dependency order. A picked-up track
 > gets a GitHub issue (`scriptandcompile/rine`) with the design; a done
@@ -38,21 +39,10 @@ The cutover definition-of-done (§Endgame) replays this contract green.
 
 ## Status matrix
 
-No open track rows remain: the differential conformance runner (R9)
-landed with the lane's final coverage pick. Coverage picks come from the
-lane's own reports and from the baseline entries those reports retire —
-see `conformance/RESULTS.md` and `conformance/baseline/divergences.txt`.
-
-R1–R8, R10–R11 and R9 landed with their designs in their closed issues
-and sub-issues; what they decided lives in the code and `GLOSSARY.md`.
-
-## How coverage picks get ordered now
-
-The differential lane keeps conformance work self-steering: divergence
-diffs pick the next API targets, each divergence carries its exact call +
-maturity tag, and coverage picks stay ordered by the lane's own reports,
-not by this file — see `conformance/RESULTS.md`. A new track aimed at the
-oracle objective below gets a row when it is opened.
+No open track rows. Coverage picks come from the differential lane's own
+reports and from the baseline entries those reports retire —
+`conformance/RESULTS.md` and `conformance/baseline/divergences.txt`. A
+track aimed at the objective below gets a row when it is opened.
 
 ## Endgame — definition of done for the oracle objective
 
