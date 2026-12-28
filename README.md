@@ -146,7 +146,7 @@ builtin = ["kernel32.dll", "ntdll.dll", "msvcrt.dll"]
 force_stub = []
 
 [environment]
-RINE_LOG = "debug"
+LANG = "C"
 ```
 
 To run an app with settings from one file, pass the file and rine uses it
