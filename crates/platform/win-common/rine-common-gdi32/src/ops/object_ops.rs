@@ -9,6 +9,9 @@ pub struct LogicalFontInfo {
     pub weight: i32,
     pub italic: bool,
     pub face_name: Option<String>,
+    /// The record's `lfPitchAndFamily`, so font linking resolves the
+    /// pitch bits onto a host face alongside the face name and weight.
+    pub pitch_and_family: u32,
 }
 
 pub fn get_logical_font_info(state: &GdiState, font_handle: usize) -> Option<LogicalFontInfo> {
@@ -19,6 +22,7 @@ pub fn get_logical_font_info(state: &GdiState, font_handle: usize) -> Option<Log
             weight: font.weight,
             italic: font.italic != 0,
             face_name: font.face_name.clone(),
+            pitch_and_family: font.pitch_and_family,
         }),
         _ => None,
     }

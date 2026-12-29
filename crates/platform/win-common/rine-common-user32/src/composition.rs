@@ -7,10 +7,11 @@
 //! interface of `rine_common_gdi32` (fill, frame, text) rather than
 //! rasterizing anything privately. The present path composites the result.
 
-use rine_common_gdi32::fonts::TextRender;
+use rine_common_gdi32::fonts::{self, TextRender};
 use rine_common_gdi32::{
     blit_window_surface, ensure_window_surface, fill_window_surface, frame_window_surface,
-    get_logical_font_info, text_on_window_surface, window_surface_pixels,
+    get_logical_font_info, get_stock_object, ops::DEFAULT_GUI_FONT, text_on_window_surface,
+    window_surface_pixels,
 };
 use rine_types::windows::window_message;
 use rine_types::windows::{HWND, Rect, WindowManager, WindowState, window_manager};
@@ -108,49 +109,89 @@ fn draw_control(top_level_hwnd: usize, child: &WindowState) {
     }
 
     if !child.title.is_empty() {
-        let text_x = left.saturating_add(6);
-        let text_y = top.saturating_add(4);
-        text_on_window_surface(
-            top_level_hwnd,
-            text_x,
-            text_y,
-            &child.title,
-            &control_text_render(child.hwnd),
-        );
+        let render = control_text_render(child.hwnd);
+        let (text_x, text_y) = control_text_position(&child.class_name, child.style, &area, &render, &child.title);
+        text_on_window_surface(top_level_hwnd, text_x, text_y, &child.title, &render);
     }
 }
 
+/// The `ltyp` half of a `STATIC` style (SS_TYPE), and `SS_CENTER` — the
+/// styles that center the control's text rows inside its rectangle.
+const SS_TYPE_MASK: u32 = 0x001F;
+const SS_CENTER: u32 = 0x0001;
+/// The `ES_CENTER` style of an `EDIT`: centered text, not left.
+const ES_CENTER: u32 = 0x0001;
+
+/// Where the control draws one text row: a position read from the matched
+/// host face's metrics and the extent of the row itself — the control
+/// centers text it fits with the shared measurement seam, never one it
+/// guesses. `EDIT` text sits at the client margin and centers vertically
+/// on the line height the face answers; `SS_CENTER` rows center in both
+/// axes; everything else keeps the top-left margin.
+fn control_text_position(
+    class_name: &str,
+    style: u32,
+    area: &Rect,
+    render: &TextRender,
+    text: &str,
+) -> (i32, i32) {
+    let width = area.right - area.left;
+    let height = area.bottom - area.top;
+    let metrics = fonts::text_metrics(render);
+    let vertical_center = area.top + (height - metrics.height) / 2;
+
+    if class_name.eq_ignore_ascii_case("EDIT") {
+        let x = if style & ES_CENTER != 0 {
+            area.left + (width - fonts::measure_text(render, text).cx) / 2
+        } else {
+            area.left + 3
+        };
+        return (x, vertical_center);
+    }
+
+    if class_name.eq_ignore_ascii_case("STATIC") {
+        if style & SS_TYPE_MASK == SS_CENTER {
+            return (
+                area.left + (width - fonts::measure_text(render, text).cx) / 2,
+                vertical_center,
+            );
+        }
+        return (area.left + 3, area.top + 2);
+    }
+
+    if class_name.eq_ignore_ascii_case("BUTTON") {
+        return (
+            area.left + (width - fonts::measure_text(render, text).cx) / 2,
+            vertical_center,
+        );
+    }
+
+    (area.left + 6, area.top + 4)
+}
+
 /// The renderer for a control's text: the logical font it answers
-/// `WM_GETFONT` with, or the default UI renderer.
+/// `WM_GETFONT` with rides font linking onto a host face, and no
+/// `WM_SETFONT` answer at all means the stock `DEFAULT_GUI_FONT` record
+/// (issue #118's stock font answers) feeds the control's default text
+/// render, as Windows draws control text with the default GUI font.
 fn control_text_render(hwnd: HWND) -> TextRender {
     let font_handle = crate::message_queue::def_window_proc(hwnd, window_message::WM_GETFONT, 0, 0);
     let Ok(font_handle) = usize::try_from(font_handle) else {
         return TextRender::default_ui();
     };
-    if font_handle == 0 {
-        return TextRender::default_ui();
-    }
+    let font_handle = if font_handle == 0 {
+        // SAFETY: the stock table lookup reads no guest memory; the
+        // DEFAULT_GUI_FONT index is one of the stock table's own entries.
+        unsafe { get_stock_object(DEFAULT_GUI_FONT) }
+    } else {
+        font_handle
+    };
 
     let Some(info) = get_logical_font_info(font_handle) else {
         return TextRender::default_ui();
     };
 
-    // Preserve explicit face names from CreateFont* while ignoring empty strings.
-    let face_name = info.face_name.and_then(|name| {
-        let trimmed = name.trim().to_owned();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        }
-    });
-
-    TextRender {
-        face_name,
-        height: info.height.abs(),
-        weight: info.weight,
-        italic: info.italic,
-    }
+    TextRender::from_logical_font(&info)
 }
 
 #[cfg(test)]
@@ -312,5 +353,99 @@ mod tests {
                 "the memory DC deletes"
             );
         }
+    }
+
+    fn static_child_state(parent: HWND, style: u32, title: &str) -> WindowState {
+        let mut state = child_state(parent);
+        state.class_name = "STATIC".to_owned();
+        state.title = title.to_owned();
+        state.style = window_style::WS_CHILD | style;
+        state.rect = Rect {
+            left: 10,
+            top: 5,
+            right: 26,
+            bottom: 25,
+        };
+        state
+    }
+
+    fn ink_bounds(
+        frame: &ComposedFrame,
+        area: (i32, i32, i32, i32),
+    ) -> (i32, i32, i32, i32) {
+        let (left, top, right, bottom) = area;
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for y in top.max(0)..bottom {
+            for x in left.max(0)..right {
+                if frame.pixels_argb
+                    [(frame.width as usize * y as usize + x as usize)]
+                    != 0xFFFF_FFFF
+                {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(min_x <= max_x, "no text inked inside the child rect");
+        (min_x, min_y, max_x, max_y)
+    }
+
+    #[test]
+    fn stock_default_gui_font_feeds_the_control_default_text_render() {
+        // A control that never answers WM_SETFONT: the stock font answers
+        // from issue #118 feed its default text render, face name, height,
+        // weight, and pitch riding font linking.
+        let render = control_text_render(HWND::from_raw(0xDEAD));
+        assert_eq!(render.face_name.as_deref(), Some("MS Shell Dlg"));
+        assert_eq!(render.height, 11);
+        assert_eq!(render.weight, 400);
+        assert_eq!(render.pitch, 0x22, "FF_SWISS | VARIABLE_PITCH from the stock record");
+    }
+
+    #[test]
+    fn ss_center_static_text_centers_on_the_metrics_of_the_matched_face() {
+        let run = test_bundle();
+        let mut top = top_level_state();
+        top.rect = Rect {
+            left: 0,
+            top: 0,
+            right: 60,
+            bottom: 40,
+        };
+        top.client_rect = Rect {
+            left: 0,
+            top: 0,
+            right: 60,
+            bottom: 40,
+        };
+        let top_level = run.create_window(top);
+        run.create_window(static_child_state(top_level, SS_CENTER, "Hi"));
+
+        let frame = compose_top_level_frame_on(&run, top_level).expect("top-level composes");
+        let (min_x, min_y, max_x, max_y) = ink_bounds(&frame, (10, 5, 26, 25));
+
+        // The row centers on the child center (18, 15): the horizontal
+        // center comes from the extent the seam measures, the vertical
+        // center from the matched face's line metrics — never a guess.
+        // One em of slack covers the advance-vs-ink side bearings.
+        let ink_center_x = (min_x + max_x) / 2;
+        let ink_center_y = (min_y + max_y) / 2;
+        assert!(
+            (ink_center_x - 18).abs() <= 4,
+            "ink x centered at {ink_center_x}, ink x span {min_x}..{max_x}"
+        );
+        assert!(
+            (ink_center_y - 15).abs() <= 4,
+            "ink y centered at {ink_center_y}, ink y span {min_y}..{max_y}"
+        );
+        assert!(
+            min_x >= 10 && max_x <= 26 && min_y >= 5 && max_y <= 25,
+            "text row left the child rect: {min_x},{min_y} .. {max_x},{max_y}"
+        );
     }
 }

@@ -221,6 +221,13 @@ pub fn text_out(hdc: usize, x: i32, y: i32, text: &str) -> BOOL {
     with_gdi_state(|state| ops::text_out(state, hdc, x, y, text))
 }
 
+/// The line metrics of the font selected into `hdc`, answered from the
+/// host face that font's logical record links onto — what a control reads
+/// to lay its text rows out without guessing.
+pub fn get_text_metrics(hdc: usize) -> Option<crate::fonts::FaceMetrics> {
+    with_gdi_state(|state| ops::get_text_metrics(state, hdc))
+}
+
 /// # Safety
 /// See [`ops::write_text_extent_point32`]: `size` must be null or writable.
 pub unsafe fn get_text_extent_point32(hdc: usize, text: &str, size: *mut Size) -> BOOL {

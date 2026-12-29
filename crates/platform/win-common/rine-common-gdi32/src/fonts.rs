@@ -1,13 +1,17 @@
 //! The one text renderer of the Device Context module: the font object
 //! `CreateFont*` creates resolves to a real face on the host (via `fontdb` +
-//! `fontdue`), and that one face answers both halves of every text call the
-//! device context makes — the extents `GetTextExtentPoint32` reports and the
-//! glyph coverage `TextOut` inks into a device context's surface.
+//! `fontdue`), and that one face answers all three halves of every text call
+//! the device context makes — the extents `GetTextExtentPoint32` reports,
+//! the glyph coverage `TextOut` inks into a device context's surface, and
+//! the line metrics ([`text_metrics`]) a control lays its text rows by.
+//! [`TextRender::from_logical_font`] spells that face resolution — font
+//! linking — for the stock font records and the control's `WM_GETFONT`
+//! answer.
 //!
-//! Because measurement ([`measure_text`]) and rasterization
-//! ([`rasterize_text`]) share one face resolution and one advance layout,
-//! the inked pixels of a string land inside the extent the DC reports for
-//! it. There is no second renderer to disagree with.
+//! Because measurement ([`measure_text`]), rasterization ([`rasterize_text`]),
+//! and metrics ([`text_metrics`]) share one face resolution and one advance
+//! layout, the inked pixels of a string land inside the extent the DC
+//! reports for it. There is no second renderer to disagree with.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -16,6 +20,7 @@ use fontdb::{Database, Family, Query, Stretch, Style, Weight};
 use fontdue::{Font, FontSettings};
 
 use crate::objects::Font as GdiFont;
+use crate::ops::LogicalFontInfo;
 use rine_types::windows::Size;
 
 /// The logical font a string renders with: the parameters this module
@@ -35,9 +40,16 @@ pub struct TextRender {
     pub weight: i32,
     /// Whether an italic face is requested.
     pub italic: bool,
+    /// The logical font's `lfPitchAndFamily` low byte (0 = default pitch);
+    /// the fixed bit sends font linking to a monospace host face.
+    pub pitch: u32,
 }
 
 impl TextRender {
+    /// The fixed-pitch bit of `lfPitchAndFamily`, as the stock font records
+    /// spell it (`FIXED_PITCH`, alongside `FF_MODERN`).
+    pub const PITCH_FIXED: u32 = 0x0001;
+
     /// The renderer used when a DC has no font selected: the default UI face
     /// at this module's deterministic default height.
     pub fn default_ui() -> Self {
@@ -46,6 +58,7 @@ impl TextRender {
             height: 0,
             weight: 0,
             italic: false,
+            pitch: 0,
         }
     }
 
@@ -59,6 +72,23 @@ impl TextRender {
             height: font.height.abs(),
             weight: font.weight,
             italic: font.italic != 0,
+            pitch: font.pitch_and_family & 0x00FF,
+        }
+    }
+
+    /// The font-linking answer for a logical font record: a face name,
+    /// pitch, and weight ride the same resolution the text calls make,
+    /// whether the record comes from `CreateFont*` or the stock font table.
+    pub fn from_logical_font(info: &LogicalFontInfo) -> Self {
+        Self {
+            face_name: info
+                .face_name
+                .clone()
+                .filter(|name| !name.trim().is_empty()),
+            height: info.height.abs(),
+            weight: info.weight,
+            italic: info.italic,
+            pitch: info.pitch_and_family & 0x00FF,
         }
     }
 
@@ -75,6 +105,70 @@ impl TextRender {
     }
 }
 
+/// The line metrics of the host face a logical font resolved onto: the
+/// row a control measures its text with, answered from the same face the
+/// extents and the glyphs come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FaceMetrics {
+    /// The height of the line the face puts text on.
+    pub height: i32,
+    /// The ascent above the line's baseline.
+    pub ascent: i32,
+    /// The descent below the line's baseline.
+    pub descent: i32,
+    /// The leading between lines beyond ascent and descent.
+    pub leading: i32,
+    /// A representative glyph advance, for a control sizing a box of text.
+    pub average_char_width: i32,
+}
+
+/// The metrics of the face `render` resolves to, at the requested height:
+/// `height` is the line [`measure_text`]'s `cy` reports for an empty
+/// string, and the matched face answers ascent, descent, and leading. A
+/// host with no usable font file gets the deterministic height-based
+/// stand-in, so the control's layout still tracks the `CreateFont*`
+/// parameters.
+pub fn text_metrics(render: &TextRender) -> FaceMetrics {
+    let px = render.pixel_height();
+    let face =
+        match face_for(render.face_name.clone(), render.weight, render.italic, render.pitch) {
+            Some(face) => face,
+            None => {
+                let height = px as i32;
+                return FaceMetrics {
+                    average_char_width: (height / 2).max(1),
+                    height,
+                    ascent: height,
+                    descent: 0,
+                    leading: 0,
+                };
+            }
+        };
+
+    match face.horizontal_line_metrics(px) {
+        Some(metrics) => FaceMetrics {
+            height: metrics.new_line_size.round().max(1.0) as i32,
+            ascent: metrics.ascent.round().max(0.0) as i32,
+            descent: metrics.descent.round().max(0.0) as i32,
+            leading: (metrics.new_line_size - metrics.ascent - metrics.descent)
+                .max(0.0)
+                .round() as i32,
+            average_char_width: face
+                .metrics('n', px)
+                .advance_width
+                .round()
+                .max(1.0) as i32,
+        },
+        None => FaceMetrics {
+            height: px as i32,
+            ascent: px as i32,
+            descent: 0,
+            leading: 0,
+            average_char_width: (px as i32 / 2).max(1),
+        },
+    }
+}
+
 /// Measures `text` as it would be laid out with `render`, returning the
 /// `SIZE` `GetTextExtentPoint32` reports: the summed advance widths of the
 /// glyphs (with kerning) for `cx`, and the font's line height for `cy`.
@@ -82,12 +176,13 @@ impl TextRender {
 /// When the host has no usable font file, deterministic height-based
 /// metrics are returned instead, so extents still track the requested
 /// font height.
-pub(crate) fn measure_text(render: &TextRender, text: &str) -> Size {
+pub fn measure_text(render: &TextRender, text: &str) -> Size {
     let px = render.pixel_height();
-    let face = match face_for(render.face_name.clone(), render.weight, render.italic) {
-        Some(face) => face,
-        None => return fallback_metrics(px as i32, text),
-    };
+    let face =
+        match face_for(render.face_name.clone(), render.weight, render.italic, render.pitch) {
+            Some(face) => face,
+            None => return fallback_metrics(px as i32, text),
+        };
 
     let advance = layout_advances(&face, px, text);
 
@@ -138,7 +233,7 @@ pub(crate) fn rasterize_text(
     text: &str,
 ) -> Option<Vec<RasterizedGlyph>> {
     let px = render.pixel_height();
-    let face = face_for(render.face_name.clone(), render.weight, render.italic)?;
+    let face = face_for(render.face_name.clone(), render.weight, render.italic, render.pitch)?;
 
     // First pass: the same advance walk `measure_text` sums, recording each
     // glyph's pen position.
@@ -217,16 +312,16 @@ fn layout_advances(face: &Font, px: f32, text: &str) -> f32 {
     advance
 }
 
-type FaceCacheKey = (Option<String>, i32, bool);
+type FaceCacheKey = (Option<String>, i32, bool, u32);
 
-fn face_for(face_name: Option<String>, weight: i32, italic: bool) -> Option<Font> {
+fn face_for(face_name: Option<String>, weight: i32, italic: bool, pitch: u32) -> Option<Font> {
     // Process-wide face cache owned by the Device Context module's text
     // renderer. It holds host font faces only — nothing from the GDI handle
     // space lives here.
     static CACHE: OnceLock<Mutex<HashMap<FaceCacheKey, Option<Font>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 
-    let key = (face_name.clone(), weight, italic);
+    let key = (face_name.clone(), weight, italic, pitch);
     {
         let cache_guard = cache.lock().unwrap();
         if let Some(face) = cache_guard.get(&key) {
@@ -234,25 +329,39 @@ fn face_for(face_name: Option<String>, weight: i32, italic: bool) -> Option<Font
         }
     }
 
-    let loaded = load_face(face_name.as_deref(), weight, italic);
+    let loaded = load_face(face_name.as_deref(), weight, italic, pitch);
 
     let mut cache_guard = cache.lock().unwrap();
     cache_guard.insert(key, loaded.clone());
     loaded
 }
 
-fn load_face(face_name: Option<&str>, weight: i32, italic: bool) -> Option<Font> {
-    let mut db = Database::new();
-    db.load_system_fonts();
-
+/// The family chain font linking walks for a logical face request: the
+/// requested name first, then a monospace stand-in for the fixed pitch bit
+/// (Windows maps a `PITCH_FIXED` request and the stock fixed fonts onto a
+/// monospace face), then the default UI chain.
+fn linked_families<'a>(face_name: Option<&'a str>, pitch: u32) -> Vec<Family<'a>> {
     let mut families = Vec::new();
     if let Some(face_name) = face_name {
         families.push(Family::Name(face_name));
     }
+    if pitch & TextRender::PITCH_FIXED != 0 {
+        families.push(Family::Name("Consolas"));
+        families.push(Family::Name("Courier New"));
+        families.push(Family::Name("DejaVu Sans Mono"));
+        families.push(Family::Monospace);
+    }
     families.push(Family::Name("Segoe UI"));
     families.push(Family::Name("Noto Sans"));
     families.push(Family::SansSerif);
+    families
+}
 
+fn load_face(face_name: Option<&str>, weight: i32, italic: bool, pitch: u32) -> Option<Font> {
+    let mut db = Database::new();
+    db.load_system_fonts();
+
+    let families = linked_families(face_name, pitch);
     let query = Query {
         families: &families,
         weight: db_weight(weight),
@@ -275,6 +384,35 @@ fn load_face(face_name: Option<&str>, weight: i32, italic: bool) -> Option<Font>
     })?
 }
 
+/// The name font linking answered with, for a logical face request: the
+/// host face the request landed on, `None` when the host carries no face
+/// at all.
+pub fn host_face_name(
+    face_name: Option<&str>,
+    weight: i32,
+    italic: bool,
+    pitch: u32,
+) -> Option<String> {
+    let mut db = Database::new();
+    db.load_system_fonts();
+
+    let families = linked_families(face_name, pitch);
+    let query = Query {
+        families: &families,
+        weight: db_weight(weight),
+        stretch: Stretch::Normal,
+        style: if italic { Style::Italic } else { Style::Normal },
+    };
+
+    let id = db.query(&query)?;
+    let face = db.face(id)?;
+    if face.post_script_name.is_empty() {
+        face.families.first().map(|(family, _)| family.clone())
+    } else {
+        Some(face.post_script_name.clone())
+    }
+}
+
 /// Maps the Win32 `FW_*` weight from `CreateFont*` onto a `fontdb` weight;
 /// `FW_DONTNEED` (0) means "don't care".
 fn db_weight(weight: i32) -> Weight {
@@ -295,7 +433,82 @@ mod tests {
             height,
             weight: 400,
             italic: false,
+            pitch: 0,
         }
+    }
+
+    #[test]
+    fn text_metrics_answer_from_the_matched_face_at_the_requested_height() {
+        // The same line measure_text lays its rows on: height and empty-string
+        // cy agree by construction on the one face.
+        for height in [12, 20, 36] {
+            let render = render(height);
+            let metrics = text_metrics(&render);
+            assert!(metrics.height > 0, "line height at {height}");
+            assert!(metrics.ascent > 0);
+            assert!(metrics.descent >= 0);
+            assert!(metrics.leading >= 0);
+            assert!(metrics.average_char_width > 0);
+            let measured = measure_text(&render, "");
+            assert_eq!(
+                metrics.height, measured.cy,
+                "metrics height and extent cy disagree at {height}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_metrics_track_the_requested_height_with_the_host_face() {
+        // Bounds are proportional stand-ins: the exact face depends on the
+        // host's installed fonts, the way every text answer here works.
+        let small = text_metrics(&render(12));
+        let large = text_metrics(&render(36));
+        assert!(large.height >= small.height * 2);
+        assert!(large.height <= small.height * 4);
+        assert!(large.ascent >= small.ascent * 2 / 3);
+    }
+
+    #[test]
+    fn logical_font_records_link_onto_a_host_face_by_name_pitch_and_weight() {
+        // The DEFAULT_GUI_FONT record issue #118's stock answers carry:
+        // face name, pitch, and weight ride the resolution the text calls
+        // make, and the stock face name lands on some host face.
+        let stock_default_gui = LogicalFontInfo {
+            height: -11,
+            width: 0,
+            weight: 400,
+            italic: false,
+            face_name: Some("MS Shell Dlg".to_owned()),
+            pitch_and_family: 0x0004_0030,
+        };
+        let render = TextRender::from_logical_font(&stock_default_gui);
+        assert_eq!(render.face_name.as_deref(), Some("MS Shell Dlg"));
+        assert_eq!(render.height, 11);
+        assert_eq!(render.weight, 400);
+
+        let metrics = text_metrics(&render);
+        assert!(metrics.height > 0, "MS Shell Dlg links onto a host face");
+
+        // The ANSI_FIXED_FONT stock record: FF_MODERN | FIXED_PITCH, and
+        // the fixed bit sends the request down the monospace chain.
+        let fixed = LogicalFontInfo {
+            height: 12,
+            width: 0,
+            weight: 400,
+            italic: false,
+            face_name: Some("Courier".to_owned()),
+            pitch_and_family: 0x0031, // FF_MODERN | FIXED_PITCH
+        };
+        let render = TextRender::from_logical_font(&fixed);
+        assert_eq!(render.pitch & TextRender::PITCH_FIXED, TextRender::PITCH_FIXED);
+        let metrics = text_metrics(&render);
+        assert!(metrics.average_char_width > 0);
+        assert!(host_face_name(Some("Courier"), 400, false, render.pitch).is_some());
+
+        // The name font linking answered, and a name it never carries still
+        // resolves through the fallback chain to a host face.
+        assert!(host_face_name(Some("MS Shell Dlg"), 400, false, 0).is_some());
+        assert!(host_face_name(Some("No Such Face"), 400, false, 0).is_some());
     }
 
     #[test]

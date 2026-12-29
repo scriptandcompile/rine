@@ -8,7 +8,9 @@
 //! - [`state`]: the received state — the DC table, the object table, and the
 //!   one handle allocator.
 //! - [`fonts`]: the one text renderer — the face behind both
-//!   `GetTextExtentPoint32`'s extents and `TextOut`'s glyph coverage.
+//!   `GetTextExtentPoint32`'s extents and `TextOut`'s glyph coverage, the
+//!   font linking that resolves a logical font's name, pitch, and weight
+//!   onto it, and the line metrics a control measures its rows with.
 //! - [`ops`]: the module's operations, each taking the state as a received
 //!   dependency. This is the seam hermetic unit tests build against.
 //! - [`global`]: the process-global adapter keeping existing call sites
@@ -32,8 +34,9 @@ pub use global::{
     create_compatible_dc, create_font_a, create_font_w, create_pen, create_solid_brush, delete_dc,
     delete_object, ensure_window_surface, fill_window_surface, frame_window_surface,
     get_logical_font_info, get_stock_object, get_text_extent_point_a, get_text_extent_point32,
-    release_window_dc, release_window_device_contexts, release_window_surface, select_object,
-    set_bk_mode, set_map_mode, text_on_window_surface, text_out, window_surface_pixels,
+    get_text_metrics, release_window_dc, release_window_device_contexts, release_window_surface,
+    select_object, set_bk_mode, set_map_mode, text_on_window_surface, text_out,
+    window_surface_pixels,
 };
 pub use ops::{
     BLACK_BRUSH, BLACK_PEN, DC_BRUSH, DC_PEN, DKGRAY_BRUSH, GRAY_BRUSH, HOLLOW_BRUSH, LTGRAY_BRUSH,
