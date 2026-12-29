@@ -11,13 +11,14 @@ RINE_CONFORMANCE_REPORT=$PWD/target/conformance/report.json \
     cargo test -p rine --test conformance -- --nocapture
 ```
 
-Snapshot taken at issue #119's blit/pen/brush answers — the lane's latest
-coverage pick, `BitBlt` answering the raster path with the selected pen and
-brush semantics through rine's shared gdi32 implementation — on top of
-issue #118's stock-object answers and issue #113's `GetDateFormatA`
-answer, wine-11.0, both arches built (the x64 guests ride the CLI process
-seam, the x86 guests the helper runtime). Report format
-`conformance-report-v4`.
+Snapshot taken at issue #120's text-metrics and font-linking answers —
+the lane's latest coverage pick, the `GetTextExtentPoint` family measuring
+through the shared text renderer a logical font links onto, beside the
+`TextOut` rows it inks and the stock font records the controls draw
+with — on top of issue #119's blit/pen/brush answers, issue #118's
+stock-object answers and issue #113's `GetDateFormatA` answer, wine-11.0,
+both arches built (the x64 guests ride the CLI process seam, the x86
+guests the helper runtime). Report format `conformance-report-v4`.
 
 The lane's own verdict was **green**: every divergence the run caught is
 baselined in `baseline/divergences.txt`, so no case failed the lane
@@ -33,11 +34,18 @@ outright. Everything below is a case where wine and rine *still disagree*
   and prints, per index, that the object answered and that a second call
   named the same object; see the section below.
 - `blit_pen_brush` — identical on both arches (wine exit 0, rine exit 0).
-  The new case drives the raster path — `BitBlt` across its raster-op
+  The case drives the raster path — `BitBlt` across its raster-op
   spellings, `CreatePen` across its styles and widths, a
   `CreateSolidBrush` selected into a blit destination, a fresh
   `CreateCompatibleDC`'s previous objects — and prints, per call, whether
   the answer came back; see the section below.
+- `text_extents` — identical on both arches (wine exit 0, rine exit 0).
+  The new case measures a text row through the extent family, and prints
+  per call whether it answered, that `GetTextExtentPoint32A`,
+  `GetTextExtentPoint32W` and plain `GetTextExtentPointA` agree for one
+  string, that a taller `CreateFontA` record grows the extent, that the
+  stock `DEFAULT_GUI_FONT` font measures, and that `TextOutA` inks; see
+  the section below.
 - `engine_answer` exit codes, `wine_power` exit codes — as clean as the
   entries make them look.
 - `wine_thread` — the port runs clean through rine on both arches since
@@ -134,6 +142,36 @@ unanswered by rine, and the case leaves them out of the capture for that
 reason: wine answers a palette at 15, so pinning that index today would
 trade this track's answer for a baseline entry of its own.
 
+## What the new text-extent case pins, and what it crosses
+
+`text_extents` measures `"Hello"` through the extent family —
+`GetTextExtentPoint32A`, `GetTextExtentPoint32W`, and plain
+`GetTextExtentPointA` — under a `CreateFontA` record the case selects,
+and prints whether each call answered, whether the three spellings agree
+on one extent, whether the extent is positive, and whether a repeat call
+names the same extent. A taller `CreateFontA` record grows the extent's
+width and height; the stock `DEFAULT_GUI_FONT` font issue #118 answers
+selects and measures positive, and `TextOutA` inks its row into a
+`CreateCompatibleBitmap` selected into the memory DC. No raw extent
+reaches the capture — each engine measures with the host faces its own
+font matching picks, so the case pins facts about the answers the way the
+stock-object and blit cases pin handle presence and BOOLs, and the two
+engines agree on all 14 fact lines on both arches.
+
+The run's trace rows carry the crossings this track retired: the extent
+rows the retag touched now read maturity `implemented` —
+`GetTextExtentPoint32A` on its four measuring calls per arch,
+`GetTextExtentPoint32W` and `GetTextExtentPointA` on one each, beside
+`TextOutA` and `GetStockObject` which already carried the tag. Only
+`CreateFontA` keeps its `partial` tag on both lanes' import-binding rows:
+the `CreateFont*` record itself stays a roadmap R14 pick, and the case's
+extent answers ride the record rine already answers. The face those rows
+measure against is the one the shared text renderer links a logical
+font's name, pitch, and weight onto — the unit tests pin that the matched
+host face also answers the line metrics the controls lay their rows by,
+and that a control with no `WM_SETFONT` answer draws through the stock
+`DEFAULT_GUI_FONT` record.
+
 ## Where the rine runs part wine's captures, and what it costs
 
 - `fallback_stub` — the run calls `gdi32!GetStockObject` through the
@@ -190,12 +228,14 @@ trade this track's answer for a baseline entry of its own.
 
 Issue #112 retired the whole `wine_thread` cluster — every entry naming a
 `wine_thread` check site left `baseline/divergences.txt` once the two
-engines' captures agreed line-for-line — and the refresh at issue #119's
-blit/pen/brush answers changed no entry either: the `crosses` tags beside
+engines' captures agreed line-for-line — and the refresh at issue #120's
+text-metrics answers changed no entry either: the `crosses` tags beside
 `fallback_stub` lost nothing, because that case still crosses the export
 through the config-forced fallback stub, and the case still diverges only
-at the `terminate` disposition. Its `exit` entry stands at 134. No other
-entry answers no divergence today.
+at the `terminate` disposition. Its `exit` entry stands at 134. The
+extent-family retag crossed no baseline entry at all — no entry names an
+extent export — and the `text_extents` case agreed clean on both arches.
+No other entry answers no divergence today.
 
 No baseline entry was unobserved (no case that never ran), and no
 divergence went unbaselined.
