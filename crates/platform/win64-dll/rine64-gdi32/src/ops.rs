@@ -584,12 +584,11 @@ pub unsafe extern "win64" fn TextOutW(
 /// `hdc` must refer to a valid device context handle created by this runtime.
 ///
 /// # Notes
-/// Missing implementation features:
-/// - Metrics come from the host face matched to the logical font request;
-///   Windows GDI's exact font mapper and `ENUMLOGFONT` rounding are not reproduced.
-/// - Map-mode scaling, escapement rotation, and overline strikethrough
-///   adjustments are not applied.
-#[rine_dlls::partial]
+/// Metrics come from the host face matched to the logical font request,
+/// by the same renderer `TextOut` inks with — the inked glyphs sit inside
+/// the reported extent. Windows GDI's exact font-mapper rounding, map-mode
+/// scaling, and escapement rotation stay out (roadmap R14).
+#[rine_dlls::implemented]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetTextExtentPointA(
@@ -625,12 +624,11 @@ pub unsafe extern "win64" fn GetTextExtentPointA(
 /// `hdc` must refer to a valid device context handle created by this runtime.
 ///
 /// # Notes
-/// Missing implementation features:
-/// - Metrics come from the host face matched to the logical font request;
-///   Windows GDI's exact font mapper and `ENUMLOGFONT` rounding are not reproduced.
-/// - Map-mode scaling, escapement rotation, and overline strikethrough
-///   adjustments are not applied.
-#[rine_dlls::partial]
+/// Metrics come from the host face matched to the logical font request,
+/// by the same renderer `TextOut` inks with — the inked glyphs sit inside
+/// the reported extent. Windows GDI's exact font-mapper rounding, map-mode
+/// scaling, and escapement rotation stay out (roadmap R14).
+#[rine_dlls::implemented]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetTextExtentPoint32A(
@@ -666,12 +664,11 @@ pub unsafe extern "win64" fn GetTextExtentPoint32A(
 /// `hdc` must refer to a valid device context handle created by this runtime.
 ///
 /// # Notes
-/// Missing implementation features:
-/// - Metrics come from the host face matched to the logical font request;
-///   Windows GDI's exact font mapper and `ENUMLOGFONT` rounding are not reproduced.
-/// - Map-mode scaling, escapement rotation, and overline strikethrough
-///   adjustments are not applied.
-#[rine_dlls::partial]
+/// Metrics come from the host face matched to the logical font request,
+/// by the same renderer `TextOut` inks with — the inked glyphs sit inside
+/// the reported extent. Windows GDI's exact font-mapper rounding, map-mode
+/// scaling, and escapement rotation stay out (roadmap R14).
+#[rine_dlls::implemented]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetTextExtentPoint32W(
