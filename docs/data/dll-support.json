@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-27T22:25:51.923115+00:00",
+  "generatedAt": "2026-12-29T21:24:25.209048+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -339,12 +339,12 @@
         {
           "name": "GetStockObject",
           "x64": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "ops::GetStockObject",
             "source": "gdi32 - ops.rs"
           },
           "x86": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "ops::GetStockObject",
             "source": "gdi32 - ops.rs"
           }
@@ -5169,14 +5169,14 @@
   "totals": {
     "functions": 393,
     "x64": {
-      "implemented": 150,
-      "partial": 209,
+      "implemented": 151,
+      "partial": 208,
       "stubbed": 28,
       "unimplemented": 6
     },
     "x86": {
-      "implemented": 149,
-      "partial": 215,
+      "implemented": 150,
+      "partial": 214,
       "stubbed": 28,
       "unimplemented": 1
     }

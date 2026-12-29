@@ -46,6 +46,13 @@ pub const HOLLOW_BRUSH: i32 = NULL_BRUSH;
 pub const WHITE_PEN: i32 = 6;
 pub const BLACK_PEN: i32 = 7;
 pub const NULL_PEN: i32 = 8;
+pub const OEM_FIXED_FONT: i32 = 10;
+pub const ANSI_FIXED_FONT: i32 = 11;
+pub const ANSI_VAR_FONT: i32 = 12;
+pub const SYSTEM_FONT: i32 = 13;
+pub const DEVICE_DEFAULT_FONT: i32 = 14;
+pub const SYSTEM_FIXED_FONT: i32 = 16;
+pub const DEFAULT_GUI_FONT: i32 = 17;
 pub const DC_BRUSH: i32 = 18;
 pub const DC_PEN: i32 = 19;
 
@@ -71,7 +78,133 @@ pub(super) fn is_valid_map_mode(mode: i32) -> bool {
     )
 }
 
+// The font parameters a stock font record carries, spelled as `CreateFont*`
+// names them.
+const FW_NORMAL: i32 = 400;
+const FW_BOLD: i32 = 700;
+const ANSI_CHARSET: u32 = 0;
+const OEM_CHARSET: u32 = 255;
+const VARIABLE_PITCH: u32 = 0x02;
+const FIXED_PITCH: u32 = 0x01;
+const FF_SWISS: u32 = 0x20;
+const FF_MODERN: u32 = 0x30;
+
+/// One entry of the stock font table: the `CreateFont*` parameters
+/// `GetStockObject` stores for the index, before the object lands in the
+/// Device Context module's one object table.
+struct StockFont {
+    height: i32,
+    width: i32,
+    weight: i32,
+    char_set: u32,
+    pitch_and_family: u32,
+    face_name: Option<&'static str>,
+}
+
+impl StockFont {
+    /// The logical-font record the stock object carries: the same
+    /// parameters, with the fields `GetStockObject` never answers left at
+    /// the plain defaults.
+    fn record(&self) -> Font {
+        Font {
+            height: self.height,
+            width: self.width,
+            escapement: 0,
+            orientation: 0,
+            weight: self.weight,
+            italic: 0,
+            underline: 0,
+            strike_out: 0,
+            char_set: self.char_set,
+            out_precision: 0,
+            clip_precision: 0,
+            quality: 0,
+            pitch_and_family: self.pitch_and_family,
+            face_name: self.face_name.map(str::to_owned),
+        }
+    }
+}
+
+/// The stock font an index answers, as its `LOGFONT` record.
+///
+/// The records below are the ones the differential lane's reference engine
+/// reports for these indexes (issue #118, roadmap R14): the face name,
+/// character height, weight, character set, and pitch flags a guest reads
+/// back out of the object with `GetObject`. The default palette (index 15)
+/// and the bitmap faces are not this module's to answer — palettes and the
+/// metafile and printing categories stay differential-lane picks.
+fn stock_font_for_index(object: i32) -> Option<GdiObject> {
+    let stock_font = match object {
+        OEM_FIXED_FONT => StockFont {
+            height: 12,
+            width: 0,
+            weight: FW_NORMAL,
+            char_set: OEM_CHARSET,
+            pitch_and_family: FF_MODERN | FIXED_PITCH,
+            face_name: None,
+        },
+        ANSI_FIXED_FONT => StockFont {
+            height: 12,
+            width: 0,
+            weight: FW_NORMAL,
+            char_set: ANSI_CHARSET,
+            pitch_and_family: FF_MODERN | FIXED_PITCH,
+            face_name: Some("Courier"),
+        },
+        ANSI_VAR_FONT => StockFont {
+            height: 12,
+            width: 0,
+            weight: FW_NORMAL,
+            char_set: ANSI_CHARSET,
+            pitch_and_family: FF_SWISS | VARIABLE_PITCH,
+            face_name: Some("MS Sans Serif"),
+        },
+        SYSTEM_FONT => StockFont {
+            height: 16,
+            width: 7,
+            weight: FW_BOLD,
+            char_set: ANSI_CHARSET,
+            pitch_and_family: FF_SWISS | VARIABLE_PITCH,
+            face_name: Some("System"),
+        },
+        DEVICE_DEFAULT_FONT => StockFont {
+            height: 16,
+            width: 0,
+            weight: FW_BOLD,
+            char_set: ANSI_CHARSET,
+            pitch_and_family: FF_SWISS | VARIABLE_PITCH,
+            face_name: Some("System"),
+        },
+        SYSTEM_FIXED_FONT => StockFont {
+            height: 16,
+            width: 0,
+            weight: FW_NORMAL,
+            char_set: ANSI_CHARSET,
+            pitch_and_family: FF_MODERN | FIXED_PITCH,
+            face_name: Some("Courier"),
+        },
+        DEFAULT_GUI_FONT => StockFont {
+            height: -11,
+            width: 0,
+            weight: FW_NORMAL,
+            char_set: ANSI_CHARSET,
+            pitch_and_family: FF_SWISS | VARIABLE_PITCH,
+            face_name: Some("MS Shell Dlg"),
+        },
+        _ => return None,
+    };
+
+    Some(GdiObject::Font(stock_font.record()))
+}
+
+/// The stock pen, brush, or font an index answers: the pens and brushes
+/// with the colors a guest drawing with them sees, and the stock fonts with
+/// their logical-font records.
 pub(super) fn stock_object_for_index(object: i32) -> Option<GdiObject> {
+    if let Some(stock_font) = stock_font_for_index(object) {
+        return Some(stock_font);
+    }
+
     match object {
         WHITE_BRUSH => Some(GdiObject::Brush(Brush { color: 0x00FF_FFFF })),
         LTGRAY_BRUSH => Some(GdiObject::Brush(Brush { color: 0x00C0_C0C0 })),

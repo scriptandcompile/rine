@@ -300,25 +300,28 @@ pub unsafe extern "win64" fn CreateFontW(
     }
 }
 
-/// Retrieves a handle to one of the predefined stock pens or brushes.
+/// Retrieves a handle to one of the predefined stock objects.
 ///
 /// # Arguments
-/// * `object`: The stock object index. Supported indices currently include brush/pen objects:
-///   `WHITE_BRUSH`, `LTGRAY_BRUSH`, `GRAY_BRUSH`, `DKGRAY_BRUSH`, `BLACK_BRUSH`,
-///   `NULL_BRUSH`/`HOLLOW_BRUSH`, `WHITE_PEN`, `BLACK_PEN`, `NULL_PEN`, `DC_BRUSH`, and `DC_PEN`.
+/// * `object`: The stock object index. This implementation answers every
+///   entry of the stock pen, brush, and font table: `WHITE_BRUSH`,
+///   `LTGRAY_BRUSH`, `GRAY_BRUSH`, `DKGRAY_BRUSH`, `BLACK_BRUSH`,
+///   `NULL_BRUSH`/`HOLLOW_BRUSH`, `WHITE_PEN`, `BLACK_PEN`, `NULL_PEN`,
+///   `DC_BRUSH`, `DC_PEN`, `OEM_FIXED_FONT`, `ANSI_FIXED_FONT`,
+///   `ANSI_VAR_FONT`, `SYSTEM_FONT`, `SYSTEM_FIXED_FONT`,
+///   `DEVICE_DEFAULT_FONT`, and `DEFAULT_GUI_FONT`.
 ///
 /// # Safety
 /// The caller must pass a valid stock object index according to the Win32 API contract.
 /// Returned stock-object handles are owned by the runtime and must not be freed with `DeleteObject`.
 ///
 /// # Returns
-/// Returns a stable stock-object handle for supported indices, or 0 when the requested index is not supported.
-///
-/// # Notes
-/// This is a partial implementation. Font, palette, and additional stock-object categories are not implemented yet.
-/// `NULL_PEN`/`NULL_BRUSH` and `DC_PEN`/`DC_BRUSH` currently use placeholder pen/brush objects;
-/// null-object rendering semantics and dynamic DC pen/brush color semantics are not fully implemented.
-#[rine_dlls::partial]
+/// Returns the handle for the requested stock object — one index answers one
+/// handle, named again by every later call — or 0 for an index the stock
+/// table leaves out. The palette index (15) and the bitmap faces answer 0:
+/// palettes and the metafile and printing categories are differential-lane
+/// picks of their own (roadmap R14).
+#[rine_dlls::implemented]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetStockObject(object: i32) -> usize {

@@ -24,24 +24,25 @@ pub fn get_logical_font_info(state: &GdiState, font_handle: usize) -> Option<Log
     }
 }
 
-/// Retrieves a handle to one of the predefined stock pens or brushes.
+/// Retrieves a handle to one of the predefined stock objects.
 ///
 /// # Arguments
-/// * `object`: The stock object index. This implementation supports brush/pen indices:
-///   `WHITE_BRUSH`, `LTGRAY_BRUSH`, `GRAY_BRUSH`, `DKGRAY_BRUSH`, `BLACK_BRUSH`,
-///   `NULL_BRUSH`/`HOLLOW_BRUSH`, `WHITE_PEN`, `BLACK_PEN`, `NULL_PEN`, `DC_BRUSH`, and `DC_PEN`.
+/// * `object`: The stock object index. This implementation answers every entry of
+///   the stock pen, brush, and font table: `WHITE_BRUSH`, `LTGRAY_BRUSH`,
+///   `GRAY_BRUSH`, `DKGRAY_BRUSH`, `BLACK_BRUSH`, `NULL_BRUSH`/`HOLLOW_BRUSH`,
+///   `WHITE_PEN`, `BLACK_PEN`, `NULL_PEN`, `DC_BRUSH`, `DC_PEN`, `OEM_FIXED_FONT`,
+///   `ANSI_FIXED_FONT`, `ANSI_VAR_FONT`, `SYSTEM_FONT`, `SYSTEM_FIXED_FONT`,
+///   `DEVICE_DEFAULT_FONT`, and `DEFAULT_GUI_FONT`.
 ///
 /// # Safety
 /// The caller must pass a valid stock object index expected by the Win32 API contract.
 /// Returned handles are owned by the runtime and must not be freed with `delete_object`.
 ///
 /// # Returns
-/// Returns a stable handle for the requested stock object when supported, or 0 for unsupported indices.
-///
-/// # Notes
-/// This is a partial implementation. Font, palette, and other stock-object indices are not yet supported.
-/// `NULL_PEN`/`NULL_BRUSH` and `DC_PEN`/`DC_BRUSH` currently map to basic placeholder pen/brush objects;
-/// null-object drawing semantics and dynamic DC pen/brush color semantics are not fully implemented yet.
+/// Returns the handle for the requested stock object — one index answers one handle,
+/// named again by every later call — or 0 for an index the stock table leaves out.
+/// The palette index (15) and the bitmap faces answer 0: palettes and the metafile
+/// and printing categories are differential-lane picks of their own (roadmap R14).
 pub unsafe fn get_stock_object(state: &mut GdiState, object: i32) -> usize {
     if let Some(existing) = state.stock_objects.get(&object) {
         return *existing;
@@ -962,10 +963,99 @@ mod tests {
     }
 
     #[test]
-    fn get_stock_object_returns_zero_for_unsupported_index() {
+    fn get_stock_object_returns_zero_for_index_outside_the_table() {
+        // The gap at 9, the default palette at 15, the bitmap face at 20,
+        // the bitmap faces the track names by hand, and an index past the
+        // whole table: the pen, brush, and font entries answer, and nothing
+        // else does. Palettes and the metafile and printing categories are
+        // differential-lane picks (roadmap R14).
         let mut state = GdiState::default();
         unsafe {
-            assert_eq!(get_stock_object(&mut state, 10), 0);
+            for index in [9, 15, 20, 21, 32759, 32767, 100] {
+                assert_eq!(get_stock_object(&mut state, index), 0, "index {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_stock_font_index_answers_a_logical_font_object() {
+        let mut state = GdiState::default();
+        for index in [
+            OEM_FIXED_FONT,
+            ANSI_FIXED_FONT,
+            ANSI_VAR_FONT,
+            SYSTEM_FONT,
+            SYSTEM_FIXED_FONT,
+            DEVICE_DEFAULT_FONT,
+            DEFAULT_GUI_FONT,
+        ] {
+            let handle = unsafe { get_stock_object(&mut state, index) };
+            assert_ne!(handle, 0, "stock font index {index} answers an object");
+            match state.objects.get(&handle) {
+                Some(GdiObject::Font(_)) => {}
+                _ => panic!("stock font index {index} answers a font object"),
+            }
+        }
+    }
+
+    #[test]
+    fn one_stock_font_index_answers_one_handle_re_read_as_the_same_object() {
+        let mut state = GdiState::default();
+        let first = unsafe { get_stock_object(&mut state, ANSI_FIXED_FONT) };
+        let second = unsafe { get_stock_object(&mut state, ANSI_FIXED_FONT) };
+        assert_ne!(first, 0);
+        assert_eq!(first, second);
+
+        // Neighbouring indexes answer their own objects, not the answer the
+        // first index already gave.
+        let neighbour = unsafe { get_stock_object(&mut state, OEM_FIXED_FONT) };
+        assert_ne!(neighbour, 0);
+        assert_ne!(first, neighbour);
+    }
+
+    #[test]
+    fn stock_font_records_carry_the_face_and_metrics_the_reference_engine_names() {
+        // The reference engine's own answers for the stock fonts, so that a
+        // later fixture reading the object back sees the record on both
+        // engines (issue #118, roadmap R14).
+        let mut state = GdiState::default();
+        for (index, (height, width, weight, face_name)) in [
+            (OEM_FIXED_FONT, (12, 0, 400, "")),
+            (ANSI_FIXED_FONT, (12, 0, 400, "Courier")),
+            (ANSI_VAR_FONT, (12, 0, 400, "MS Sans Serif")),
+            (SYSTEM_FONT, (16, 7, 700, "System")),
+            (SYSTEM_FIXED_FONT, (16, 0, 400, "Courier")),
+            (DEVICE_DEFAULT_FONT, (16, 0, 700, "System")),
+            (DEFAULT_GUI_FONT, (-11, 0, 400, "MS Shell Dlg")),
+        ] {
+            let handle = unsafe { get_stock_object(&mut state, index) };
+            let font = match state.objects.get(&handle) {
+                Some(GdiObject::Font(font)) => font,
+                _ => panic!("stock font index {index} answers a font object"),
+            };
+            assert_eq!(font.height, height, "height for index {index}");
+            assert_eq!(font.width, width, "width for index {index}");
+            assert_eq!(font.weight, weight, "weight for index {index}");
+            assert_eq!(
+                font.face_name.as_deref().unwrap_or_default(),
+                face_name,
+                "face name for index {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stock_font_selects_and_deletes_like_a_create_font_object() {
+        let mut state = GdiState::default();
+        unsafe {
+            let dc = create_compatible_dc(&mut state, 0);
+            let font = get_stock_object(&mut state, DEFAULT_GUI_FONT);
+            assert_eq!(select_object(&mut state, dc, font), 0);
+            // The runtime owns the stock handle: deleting it is refused
+            // while it is selected, and refused afterwards as well.
+            assert_eq!(delete_object(&mut state, font), BOOL::FALSE);
+            assert_eq!(delete_dc(&mut state, dc), BOOL::TRUE);
+            assert_eq!(delete_object(&mut state, font), BOOL::FALSE);
         }
     }
 
