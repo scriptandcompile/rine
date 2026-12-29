@@ -69,30 +69,98 @@ pub(crate) fn fill_rect<S: PixelSurface + ?Sized>(
     }
 }
 
-/// Draws the one-pixel border of the rectangle with `color`.
+/// The pen a drawing path draws with when the runtime holds no pen record:
+/// solid ink, one pixel wide, the shape Windows' stock black pen carries.
+fn solid_pen(color: u32) -> Pen {
+    Pen {
+        style: PS_SOLID,
+        width: 1,
+        color,
+    }
+}
+
+/// The ARGB a pen record's 24-bit color paints with: the runtime keeps a pen
+/// or brush color in the low 24 bits, and a surface holds no transparent
+/// pixel, so the ink is always opaque.
+fn pen_argb(pen: &Pen) -> u32 {
+    (pen.color & 0x00FF_FFFF) | 0xFF00_0000
+}
+
+/// Strokes the line from (`x0`, `y0`) to (`x1`, `y1`) with `pen`. A `PS_NULL`
+/// pen inks no pixel at all; `CreatePen`'s width sizes the band the line
+/// paints, which Windows always centers on the theoretical line. The cosmetic
+/// dash styles repeat their patterns from a device-fixed pattern; this
+/// runtime answers every non-null style with solid ink.
+pub(crate) fn draw_line<S: PixelSurface + ?Sized>(
+    target: &mut S,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    pen: &Pen,
+) {
+    if pen.style == PS_NULL {
+        return;
+    }
+
+    let width = pen.width.max(1);
+    let ink = pen_argb(pen);
+    // The band reaches `width / 2` one way and the remainder the other, so an
+    // even width keeps a constant edge on either side of the theoretical line.
+    let back = width / 2;
+    let forward = width - back;
+
+    // Bresenham's line: the four frame sides below are axis-aligned, and a
+    // guest's later `LineTo` sends the diagonal ones.
+    let dx = (x1 - x0).abs();
+    let dy = -(y1 - y0).abs();
+    let step_x = if x0 < x1 { 1 } else { -1 };
+    let step_y = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let (mut x, mut y) = (x0, y0);
+    loop {
+        for py in y - back..y + forward {
+            for px in x - back..x + forward {
+                let Some(index) = target.surface_index(px, py) else {
+                    continue;
+                };
+                target.surface_pixels()[index] = ink;
+            }
+        }
+
+        if x == x1 && y == y1 {
+            break;
+        }
+        let twice_err = 2 * err;
+        if twice_err >= dy {
+            err += dy;
+            x += step_x;
+        }
+        if twice_err <= dx {
+            err += dx;
+            y += step_y;
+        }
+    }
+}
+
+/// Draws the border of the rectangle through the line path, with `pen`
+/// stroking its four sides. `CreatePen`'s style decides whether the border
+/// inks at all, and its width sizes the band the sides paint.
 pub(crate) fn frame_rect<S: PixelSurface + ?Sized>(
     target: &mut S,
     left: i32,
     top: i32,
     right: i32,
     bottom: i32,
-    color: u32,
+    pen: &Pen,
 ) {
     if right - left <= 0 || bottom - top <= 0 {
         return;
     }
-    for x in left..right {
-        for y in top..bottom {
-            let edge = x == left || x == right - 1 || y == top || y == bottom - 1;
-            if !edge {
-                continue;
-            }
-            let Some(index) = target.surface_index(x, y) else {
-                continue;
-            };
-            target.surface_pixels()[index] = color;
-        }
-    }
+    draw_line(target, left, top, right - 1, top, pen);
+    draw_line(target, left, bottom - 1, right - 1, bottom - 1, pen);
+    draw_line(target, left, top, left, bottom - 1, pen);
+    draw_line(target, right - 1, top, right - 1, bottom - 1, pen);
 }
 
 // ---------------------------------------------------------------------------
@@ -136,13 +204,56 @@ pub fn fill_window_surface(state: &mut GdiState, hwnd: usize, rect: &Rect, color
     true
 }
 
-/// Draws the one-pixel border of `rect` on the window's surface.
+/// Frames the border of `rect` on the window's surface with a solid,
+/// one-pixel-wide pen — the pen the composition path's chrome draws with.
 pub fn frame_window_surface(state: &mut GdiState, hwnd: usize, rect: &Rect, color: u32) -> bool {
     let Some(surface) = state.window_surfaces.get_mut(&hwnd) else {
         return false;
     };
-    frame_rect(surface, rect.left, rect.top, rect.right, rect.bottom, color);
+    let pen = solid_pen(color);
+    frame_rect(surface, rect.left, rect.top, rect.right, rect.bottom, &pen);
     true
+}
+
+/// Frames `rect` on the surface or bitmap the DC draws into, with the pen
+/// selected into the DC. `CreatePen` style and width reach the drawing path
+/// here: the selected pen's width sizes the band and its style decides whether
+/// the border inks at all. A DC with no pen selected draws with the stock
+/// black one-pixel pen, the pen Windows selects into every device context.
+///
+/// This is the seam the drawing exports for a framed rectangle
+/// (`Rectangle`/`FrameRect`) land on when a later differential-lane pick
+/// names them.
+pub fn frame_dc(state: &mut GdiState, hdc: usize, rect: &Rect) -> bool {
+    let Some(target) = resolve_blit_target(state, hdc) else {
+        return false;
+    };
+    let pen = state
+        .dcs
+        .get(&hdc)
+        .and_then(|dc| dc.selected_pen)
+        .and_then(|handle| match state.objects.get(&handle) {
+            Some(GdiObject::Pen(pen)) => Some(*pen),
+            _ => None,
+        })
+        .unwrap_or_else(|| solid_pen(0x0000_0000));
+
+    match &target {
+        BlitTarget::Surface(hwnd) => {
+            let Some(surface) = state.window_surfaces.get_mut(hwnd) else {
+                return false;
+            };
+            frame_rect(surface, rect.left, rect.top, rect.right, rect.bottom, &pen);
+            true
+        }
+        BlitTarget::Bitmap(handle) => {
+            let Some(GdiObject::Bitmap(bitmap)) = state.objects.get_mut(handle) else {
+                return false;
+            };
+            frame_rect(bitmap, rect.left, rect.top, rect.right, rect.bottom, &pen);
+            true
+        }
+    }
 }
 
 /// Inks `text` at (`x`, `y`) on the window's surface with the renderer the
@@ -233,6 +344,22 @@ fn blit_pixel_index(width: usize, height: usize, x: i32, y: i32) -> Option<usize
     Some(y * width + x)
 }
 
+/// The ARGB color of the brush selected into `hdc`, which the pattern
+/// operations (`MERGECOPY`, `PATCOPY`, `PATPAINT`, `PATINVERT`) paint with.
+/// A DC with no brush selected answers the color of the stock white brush,
+/// the brush Windows selects into every device context.
+fn selected_brush_pattern(state: &GdiState, hdc: usize) -> u32 {
+    state
+        .dcs
+        .get(&hdc)
+        .and_then(|dc| dc.selected_brush)
+        .and_then(|handle| match state.objects.get(&handle) {
+            Some(GdiObject::Brush(brush)) => Some((brush.color & 0x00FF_FFFF) | 0xFF00_0000),
+            _ => None,
+        })
+        .unwrap_or(0xFFFF_FFFF)
+}
+
 /// Applies one stock raster operation to one ARGB pixel. `SRCCOPY` copies the
 /// source pixel verbatim; every other operation combines whole ARGB words and
 /// forces the result opaque, since a Windows surface holds no alpha.
@@ -263,6 +390,26 @@ fn apply_raster_op(rop: u32, src: u32, dst: u32, pattern: u32) -> Option<u32> {
 /// operations with different values. A guest built with either toolchain has
 /// to see one behavior (issue #4).
 fn canonical_raster_op(rop: u32) -> Option<u32> {
+    // The spelling a guest sends wins first: several stock operations carry
+    // the dither flag inside their ternary-logic byte already (`SRCCOPY`'s
+    // `0x00CC00CC` does), so their bare spellings are not the flag-free ones.
+    match stock_raster_op(rop) {
+        Some(rop) => Some(rop),
+        // The `DitherBlend` spellings put the dither and ditherextend flag
+        // bits on top of a stock operation. Dithering is the color reduction
+        // the ternary combination runs through, so a runtime that draws 32-bit
+        // ARGB answers the operation the flags sit on (issue #119). The dither
+        // flag shares its bit with the ternary-logic field, so the spelling
+        // that loses only ditherextend is read before the spelling that loses
+        // both flags.
+        None => match stock_raster_op(rop & !DITHER_EXTEND) {
+            Some(rop) => Some(rop),
+            None => stock_raster_op(rop & !(DITHER | DITHER_EXTEND)),
+        },
+    }
+}
+
+fn stock_raster_op(rop: u32) -> Option<u32> {
     Some(match rop {
         SRCCOPY | SRCCOPY_W32API => SRCCOPY,
         SRCPAINT => SRCPAINT,
@@ -330,14 +477,18 @@ fn canonical_raster_op(rop: u32) -> Option<u32> {
 /// The function returns `BOOL::TRUE` if the operation succeeded, or `BOOL::FALSE` if it failed.
 ///
 /// # Notes
-/// Missing implementation features:
-/// - The brush operations (`MERGECOPY`, `PATCOPY`, `PATPAINT`, `PATINVERT`)
-///   use the brush selected into the destination DC as their pattern. They
-///   ignore the brush's halftone pattern. With no brush selected, the
-///   pattern is the stock white brush.
-/// - Only the stock operations listed above are honored. Every other `rop`
-///   code fails the call, as GDI does for an unsupported code. GDI's
-///   DitherBlend `SRC_*` variants are missing from the table.
+/// The brush operations (`MERGECOPY`, `PATCOPY`, `PATPAINT`, `PATINVERT`)
+/// paint with the color of the brush selected into the destination DC; a DC
+/// with no brush selected paints with the stock white brush Windows selects
+/// into it. The pattern is the brush's color: no export this runtime answers
+/// creates a hatch or pattern brush, so every brush a guest can select paints
+/// one color. Every spelling of the operation above answers: the Windows SDK
+/// value, the MinGW w32api spelling of the same operation, and the
+/// `DitherBlend` spelling that carries the dither and ditherextend flag bits
+/// on top of a stock operation. A runtime drawing 32-bit ARGB does not
+/// dither, so the flagged spelling answers the operation the flags sit on.
+/// Every other `rop` code fails the call, as GDI does for an unsupported
+/// code (issue #119).
 pub unsafe fn bit_blt(
     state: &mut GdiState,
     hdc_dest: usize,
@@ -396,17 +547,10 @@ pub unsafe fn bit_blt(
         return BOOL::FALSE;
     };
 
-    // The pattern for the brush operations is the brush color selected into
-    // the destination DC — opaque white, the stock brush, when none is.
-    let pattern = state
-        .dcs
-        .get(&hdc_dest)
-        .and_then(|dc| dc.selected_brush)
-        .and_then(|brush| match state.objects.get(&brush) {
-            Some(GdiObject::Brush(brush)) => Some((brush.color & 0x00FF_FFFF) | 0xFF00_0000),
-            _ => None,
-        })
-        .unwrap_or(0xFFFF_FFFF);
+    // The pattern the brush operations paint with is the brush selected into
+    // the destination DC. A memory DC answers the stock white brush Windows
+    // selects into it, so the pattern is never "no brush" for a memory DC.
+    let pattern = selected_brush_pattern(state, hdc_dest);
 
     let (dest_width, dest_height, dest_pixels) = match &dest_target {
         BlitTarget::Surface(hwnd) => {
@@ -458,8 +602,10 @@ mod tests {
     use super::*;
     use crate::objects::GdiObject;
     use crate::ops::constants::{
-        BLACKNESS, BLACKNESS_W32API, DSTINVERT, MERGEPAINT_W32API, NOTSRCCOPY, PATCOPY, SRCAND,
-        SRCCOPY_W32API, SRCERASE, SRCERASE_W32API, SRCINVERT, SRCPAINT, WHITENESS,
+        BLACKNESS, BLACKNESS_W32API, DITHER, DITHER_EXTEND, DSTINVERT, MERGECOPY,
+        MERGEPAINT_W32API, NOTSRCCOPY, PATCOPY, PATINVERT, PATPAINT, PS_DASH, PS_DASHDOT,
+        PS_DASHDOTDOT, PS_DOT, PS_NULL, PS_SOLID, SRCAND, SRCCOPY_W32API, SRCERASE,
+        SRCERASE_W32API, SRCINVERT, SRCPAINT, WHITENESS,
     };
     use crate::ops::text_out;
     use crate::state::COLOR_WINDOW;
@@ -949,6 +1095,284 @@ mod tests {
                 rine_types::last_error::get_last_error(),
                 rine_types::errors::ERROR_INVALID_HANDLE
             );
+        }
+    }
+
+    fn bitmap_pixel(state: &GdiState, handle: usize, x: usize, y: usize) -> u32 {
+        match state.objects.get(&handle) {
+            Some(GdiObject::Bitmap(bitmap)) => bitmap.pixels[y * bitmap.width + x],
+            _ => panic!("the selected bitmap is gone"),
+        }
+    }
+
+    /// A memory DC of `width` x `height` with a bitmap selected, its pixels
+    /// all `color`, and the handle of that bitmap.
+    unsafe fn mem_bitmap_dc(
+        state: &mut GdiState,
+        width: i32,
+        height: i32,
+        color: u32,
+    ) -> (usize, usize) {
+        let dc = create_compatible_dc(state, 0);
+        let bitmap = create_compatible_bitmap(state, dc, width, height);
+        select_object(state, dc, bitmap);
+        with_selected_bitmap_mut(state, dc, |bm| bm.pixels.fill(color));
+        (dc, bitmap)
+    }
+
+    #[test]
+    fn blackness_and_whiteness_fill_the_selected_bitmap() {
+        // Issue #119: the fills reach a selected bitmap, not only the surface
+        // of a window DC — the destination half of the operation is whichever
+        // target the DC draws into.
+        let mut state = GdiState::default();
+        unsafe {
+            let (src, _) = mem_bitmap_dc(&mut state, 16, 16, 0xFF00_00CC);
+            let (dst, dst_bitmap) = mem_bitmap_dc(&mut state, 16, 16, 0xFFFF_FFFF);
+            let rect = Rect {
+                left: 0,
+                top: 0,
+                right: 8,
+                bottom: 8,
+            };
+
+            assert_eq!(
+                bit_blt(&mut state, dst, rect, src, rect, BLACKNESS),
+                BOOL::TRUE
+            );
+            for y in 0..16 {
+                for x in 0..16 {
+                    let expected = if x < 8 && y < 8 {
+                        0xFF00_0000
+                    } else {
+                        0xFFFF_FFFF
+                    };
+                    assert_eq!(bitmap_pixel(&state, dst_bitmap, x, y), expected);
+                }
+            }
+
+            assert_eq!(
+                bit_blt(&mut state, dst, rect, src, rect, WHITENESS),
+                BOOL::TRUE
+            );
+            for y in 0..8 {
+                for x in 0..8 {
+                    assert_eq!(
+                        bitmap_pixel(&state, dst_bitmap, x, y),
+                        0xFFFF_FFFF,
+                        "pixel ({x},{y}) missed the whiteness fill"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_pattern_ops_paint_the_selected_brush_onto_a_bitmap() {
+        // The destination DC's brush is the pattern, whether the destination
+        // is a window surface or the bitmap selected into a memory DC
+        // (issue #119).
+        let cases = [
+            (PATCOPY, 0xFF00_BB00),     // the brush lands as the pattern
+            (MERGECOPY, 0xFF00_0000),   // green & blue source = black
+            (PATPAINT, 0xFF00_BB00),  // green | !white = green
+            (PATINVERT, 0xFFFF_44FF), // white ^ green = the channels inverted
+        ];
+
+        for (rop, expected) in cases {
+            let mut state = GdiState::default();
+            unsafe {
+                let (src, _) = mem_bitmap_dc(&mut state, 16, 16, 0xFF00_00CC);
+                let (dst, dst_bitmap) = mem_bitmap_dc(&mut state, 16, 16, 0xFFFF_FFFF);
+                let brush = create_solid_brush(&mut state, 0x0000_BB00); // COLORREF green
+                assert_ne!(select_object(&mut state, dst, brush), 0);
+
+                let rect = Rect {
+                    left: 0,
+                    top: 0,
+                    right: 16,
+                    bottom: 16,
+                };
+                assert_eq!(
+                    bit_blt(&mut state, dst, rect, src, rect, rop),
+                    BOOL::TRUE,
+                    "BitBlt(rop {rop:#010X}) should answer on a bitmap target"
+                );
+                assert_eq!(
+                    bitmap_pixel(&state, dst_bitmap, 0, 0),
+                    expected,
+                    "rop {rop:#010X}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_dither_blend_spellings_answer_the_stock_operation_underneath() {
+        // GDI's DitherBlend spells a stock ternary operation with the dither
+        // flag (0x80) or the ditherextend flag (0x01000000) on top. Dithering
+        // is the color reduction the ternary combination runs through, so a
+        // runtime drawing 32-bit ARGB answers the operation the flags sit on
+        // (issue #119).
+        let cases = [
+            (SRCCOPY | DITHER_EXTEND, 0xFFCC_0000),
+            (SRCAND | DITHER_EXTEND, 0xFFCC_0000),
+            (SRCINVERT | DITHER, 0xFF33_FFFF),
+            (SRCPAINT | DITHER, 0xFFFF_FFFF),
+            (NOTSRCCOPY | DITHER, 0xFF33_FFFF),
+            (MERGECOPY | DITHER, 0xFFCC_0000),
+            (PATCOPY | DITHER, 0xFFFF_FFFF),
+            (PATCOPY | DITHER_EXTEND, 0xFFFF_FFFF),
+            (PATPAINT | DITHER, 0xFFFF_FFFF),
+            (DSTINVERT | DITHER, 0xFF00_0000),
+            (WHITENESS | DITHER | DITHER_EXTEND, 0xFFFF_FFFF),
+        ];
+
+        for (index, (rop, expected)) in cases.into_iter().enumerate() {
+            let mut state = GdiState::default();
+            unsafe {
+                let mem = mem_dc_with_bitmap(&mut state, 0xFFCC_0000);
+                let win = acquire_window_dc(&mut state, 0x5600 + index, 16, 16);
+
+                assert_eq!(
+                    bit_blt(
+                        &mut state,
+                        win,
+                        Rect {
+                            left: 0,
+                            top: 0,
+                            right: 16,
+                            bottom: 16,
+                        },
+                        mem,
+                        Rect {
+                            left: 0,
+                            top: 0,
+                            right: 16,
+                            bottom: 16,
+                        },
+                        rop,
+                    ),
+                    BOOL::TRUE,
+                    "BitBlt(rop {rop:#010X}) should answer the operation it flags"
+                );
+                assert_eq!(
+                    window_pixel(&state, 0x5600 + index, 3, 3),
+                    expected,
+                    "rop {rop:#010X}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn create_pen_keeps_the_style_and_width_the_drawing_paths_read() {
+        // The width Windows names is the band a drawing path paints: zero and
+        // negative widths ask for the one-pixel line.
+        let mut state = GdiState::default();
+        for (style, width, kept_width) in [
+            (PS_SOLID, 0, 1),
+            (PS_SOLID, 1, 1),
+            (PS_SOLID, 7, 7),
+            (PS_NULL, 1, 1),
+            (PS_DOT, -3, 3),
+            (PS_DASH, 2, 2),
+            (PS_DASHDOT, 1, 1),
+            (PS_DASHDOTDOT, 1, 1),
+        ] {
+            let pen = unsafe { create_pen(&mut state, style, width, 0x0000_00FF) };
+            assert_ne!(pen, 0);
+            match state.objects.get(&pen) {
+                Some(GdiObject::Pen(pen)) => {
+                    assert_eq!(pen.style, style, "style {style}");
+                    assert_eq!(pen.width, kept_width, "style {style} width {width}");
+                }
+                _ => panic!("the pen record is gone"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_selected_pen_sizes_the_frame_band_and_a_null_pen_inks_nothing() {
+        // The band a selected pen paints reaches `width / 2` to either side of
+        // the theoretical rectangle edge, and a `PS_NULL` pen draws no
+        // pixels at all (issue #119).
+        let mut state = GdiState::default();
+        unsafe {
+            let background = 0xFFDC_DCDC;
+
+            let (dc, bitmap) = mem_bitmap_dc(&mut state, 16, 16, background);
+            let pen = create_pen(&mut state, PS_SOLID, 3, 0x0000_00FF); // COLORREF blue
+            assert_ne!(select_object(&mut state, dc, pen), 0);
+            assert!(frame_dc(
+                &mut state,
+                dc,
+                &Rect {
+                    left: 4,
+                    top: 4,
+                    right: 12,
+                    bottom: 12,
+                }
+            ));
+
+            // The pen's ink, on the edge and one row into the band it paints.
+            for x in [4, 5, 6, 11] {
+                assert_eq!(bitmap_pixel(&state, bitmap, x, 3), 0xFF00_00FF);
+                assert_eq!(bitmap_pixel(&state, bitmap, x, 4), 0xFF00_00FF);
+                assert_eq!(bitmap_pixel(&state, bitmap, x, 5), 0xFF00_00FF);
+            }
+            // The corner and the left edge band.
+            assert_eq!(bitmap_pixel(&state, bitmap, 3, 4), 0xFF00_00FF);
+            assert_eq!(bitmap_pixel(&state, bitmap, 4, 8), 0xFF00_00FF);
+            // Two pixels inside the frame the band never reaches.
+            assert_eq!(bitmap_pixel(&state, bitmap, 7, 7), background);
+            // …and outside it, the background the bitmap started with.
+            assert_eq!(bitmap_pixel(&state, bitmap, 0, 0), background);
+            assert_eq!(bitmap_pixel(&state, bitmap, 15, 15), background);
+
+            let (dc, bitmap) = mem_bitmap_dc(&mut state, 16, 16, background);
+            let null_pen = create_pen(&mut state, PS_NULL, 1, 0x0000_00FF);
+            assert_ne!(select_object(&mut state, dc, null_pen), 0);
+            assert!(frame_dc(
+                &mut state,
+                dc,
+                &Rect {
+                    left: 4,
+                    top: 4,
+                    right: 12,
+                    bottom: 12,
+                }
+            ));
+            for y in 0..16 {
+                for x in 0..16 {
+                    assert_eq!(
+                        bitmap_pixel(&state, bitmap, x, y),
+                        background,
+                        "a null pen inked ({x},{y})"
+                    );
+                }
+            }
+
+            // The cosmetic dash styles paint the band like a solid pen at this
+            // width: Windows fixes their dash patterns to the device, and the
+            // surface has no device to fix them to.
+            let (dc, bitmap) = mem_bitmap_dc(&mut state, 16, 16, background);
+            let dotted = create_pen(&mut state, PS_DOT, 1, 0x0000_00FF);
+            assert_ne!(select_object(&mut state, dc, dotted), 0);
+            assert!(frame_dc(
+                &mut state,
+                dc,
+                &Rect {
+                    left: 4,
+                    top: 4,
+                    right: 12,
+                    bottom: 12,
+                }
+            ));
+            assert_eq!(bitmap_pixel(&state, bitmap, 4, 4), 0xFF00_00FF);
+            assert_eq!(bitmap_pixel(&state, bitmap, 8, 4), 0xFF00_00FF);
+            assert_eq!(bitmap_pixel(&state, bitmap, 11, 8), 0xFF00_00FF);
+            assert_eq!(bitmap_pixel(&state, bitmap, 7, 7), background);
         }
     }
 }

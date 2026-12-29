@@ -15,18 +15,19 @@ mod text;
 pub(crate) use constants::bitmap_bytes;
 pub use constants::{
     ANSI_FIXED_FONT, ANSI_VAR_FONT, BLACK_BRUSH, BLACK_PEN, BLACKNESS, BLACKNESS_W32API, DC_BRUSH,
-    DC_PEN, DEFAULT_GUI_FONT, DEVICE_DEFAULT_FONT, DKGRAY_BRUSH, DSTINVERT, GRAY_BRUSH,
-    HOLLOW_BRUSH, LTGRAY_BRUSH, MERGECOPY, MERGEPAINT, MERGEPAINT_W32API, MM_ANISOTROPIC,
-    MM_HIENGLISH, MM_HIMETRIC, MM_ISOTROPIC, MM_LOENGLISH, MM_LOMETRIC, MM_TEXT, MM_TWIPS,
-    NOTSRCCOPY, NOTSRCERASE, NULL_BRUSH, NULL_PEN, OEM_FIXED_FONT, OPAQUE, PATCOPY, PATINVERT,
-    PATPAINT, SRCAND, SRCCOPY, SRCCOPY_W32API, SRCERASE, SRCERASE_W32API, SRCINVERT, SRCPAINT,
-    SYSTEM_FIXED_FONT, SYSTEM_FONT, TRANSPARENT, WHITE_BRUSH, WHITE_PEN, WHITENESS,
+    DC_PEN, DEFAULT_GUI_FONT, DEVICE_DEFAULT_FONT, DITHER, DITHER_EXTEND, DKGRAY_BRUSH, DSTINVERT,
+    GRAY_BRUSH, HOLLOW_BRUSH, LTGRAY_BRUSH, MERGECOPY, MERGEPAINT, MERGEPAINT_W32API,
+    MM_ANISOTROPIC, MM_HIENGLISH, MM_HIMETRIC, MM_ISOTROPIC, MM_LOENGLISH, MM_LOMETRIC, MM_TEXT,
+    MM_TWIPS, NOTSRCCOPY, NOTSRCERASE, NULL_BRUSH, NULL_PEN, OEM_FIXED_FONT, OPAQUE, PATCOPY,
+    PATINVERT, PATPAINT, PS_DASH, PS_DASHDOT, PS_DASHDOTDOT, PS_DOT, PS_NULL, PS_SOLID, SRCAND,
+    SRCCOPY, SRCCOPY_W32API, SRCERASE, SRCERASE_W32API, SRCINVERT, SRCPAINT, SYSTEM_FIXED_FONT,
+    SYSTEM_FONT, TRANSPARENT, WHITE_BRUSH, WHITE_PEN, WHITENESS,
 };
 use constants::{is_valid_bk_mode, is_valid_map_mode, stock_object_for_index};
 
 pub use drawing::{
-    bit_blt, blit_window_surface, ensure_window_surface, fill_window_surface, frame_window_surface,
-    release_window_surface, text_on_window_surface, window_surface_pixels,
+    bit_blt, blit_window_surface, ensure_window_surface, fill_window_surface, frame_dc,
+    frame_window_surface, release_window_surface, text_on_window_surface, window_surface_pixels,
 };
 pub use object_ops::{
     LogicalFontInfo, acquire_window_dc, create_compatible_bitmap, create_compatible_dc,

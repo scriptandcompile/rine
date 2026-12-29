@@ -43,8 +43,13 @@ pub(crate) struct Brush {
 }
 
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
 pub(crate) struct Pen {
+    /// The style `CreatePen` was asked for: one of the `PS_*` styles, which
+    /// decides whether the pen inks at all and how a line repeats its dashes.
+    pub(crate) style: i32,
+    /// The width `CreatePen` was asked for, in logical units. A zero or
+    /// negative width asks for the one-pixel cosmetic line.
+    pub(crate) width: i32,
     pub(crate) color: u32,
 }
 

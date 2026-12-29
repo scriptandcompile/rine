@@ -8,7 +8,8 @@ use rine_types::windows::{Rect, Size};
 /// # Arguments
 /// * `_hdc`: A handle to an existing DC.
 ///   If this handle is NULL, the function creates a memory DC compatible with the application's current screen.
-///   Currently, this parameter is ignored and the created DC is always compatible with the application's current screen.
+///   The runtime draws one screen, so the new DC is that screen's, whichever
+///   handle the caller passes.
 ///
 /// # Safety
 /// The caller must ensure that `_hdc` is a valid device context handle or NULL.
@@ -16,7 +17,13 @@ use rine_types::windows::{Rect, Size};
 ///
 /// # Returns
 /// A handle to the compatible memory DC, or 0 if the function fails.
-#[rine_dlls::partial]
+///
+/// The new memory DC already has a 1x1 bitmap, a stock pen, and a stock brush
+/// selected, the way Windows selects them: the first `SelectObject` of a
+/// bitmap, pen, or brush therefore answers the object it replaced.
+/// `delete_dc` frees the bitmap the DC created and leaves the stock objects to
+/// the runtime (issue #119).
+#[rine_dlls::implemented]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn CreateCompatibleDC(_hdc: usize) -> usize {
@@ -92,7 +99,8 @@ pub unsafe extern "win64" fn SetMapMode(hdc: usize, mode: i32) -> i32 {
 /// # Arguments
 /// * `_hdc`: A handle to a DC. The bitmap created will be compatible with the device associated with this DC.
 ///   If this handle is NULL, the bitmap will be compatible with the application's current screen.
-///   Currently, this parameter is ignored and the created bitmap is always compatible with the application's current screen.
+///   The runtime draws one screen of 32-bit ARGB surfaces, so the bitmap is
+///   that screen's, whichever handle the caller passes.
 /// * `width`: The width of the bitmap, in pixels. Must be greater than 0.
 /// * `height`: The height of the bitmap, in pixels. Must be greater than 0.
 ///
@@ -104,7 +112,7 @@ pub unsafe extern "win64" fn SetMapMode(hdc: usize, mode: i32) -> i32 {
 /// # Returns
 /// A handle to the compatible bitmap, or 0 if the function fails
 /// (e.g., if the dimensions are invalid or if there are insufficient resources to create the bitmap).
-#[rine_dlls::partial]
+#[rine_dlls::implemented]
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
 pub unsafe extern "win64" fn CreateCompatibleBitmap(_hdc: usize, width: i32, height: i32) -> usize {
@@ -133,20 +141,25 @@ pub unsafe extern "win64" fn CreateSolidBrush(color: u32) -> usize {
 /// Creates a logical pen that has the specified style, width, and color.
 ///
 /// # Arguments
-/// * `_style`: The pen style. This parameter can be one of the following values:
+/// * `style`: The pen style. This parameter can be one of the following values:
 ///   - `PS_SOLID`: The pen is solid.
 ///   - `PS_DASH`: The pen is dashed.
 ///   - `PS_DOT`: The pen is dotted.
 ///   - `PS_DASHDOT`: The pen is dashed and dotted.
 ///   - `PS_DASHDOTDOT`: The pen is dashed and double-dotted.
-///     Currently, the style parameter is ignored and the created pen is always solid.
-/// * `_width`: The width of the pen, in logical units. The pen is always drawn centered on the perimeter of a shape.
+///   - `PS_NULL`: The pen draws no pixels.
+///
+///   The style decides whether a drawing path inks at all: a `PS_NULL` pen
+///   draws no pixels. Windows draws the four cosmetic dash styles from a
+///   device-fixed pattern, and this runtime answers them with solid
+///   ink like `PS_SOLID`.
+/// * `width`: The width of the pen, in logical units. The pen is always drawn centered on the perimeter of a shape.
 ///   Therefore, when you draw a line with a pen that has a width of 1, the line is always one pixel wide.
 ///   When you draw a line with a pen that has a width of 5, the line is 5 pixels wide, with 2 pixels on either side of the theoretical center line.
 ///   If `width` is zero, the pen is 1 pixel wide.
 ///   If `width` is greater than 0, the pen is the specified width.
 ///   If `width` is less than 0, the pen is the absolute value of `width`, but the pen width is always at least 1 pixel.
-///   Currently, the width parameter is ignored and the created pen always has a width of 1 pixel.
+///   The width sizes the band a drawing path paints.
 ///
 /// * `color`: The color of the pen, specified as an RGB value in the lower 24 bits (0x00BBGGRR).
 ///
@@ -159,11 +172,11 @@ pub unsafe extern "win64" fn CreateSolidBrush(color: u32) -> usize {
 ///
 /// # Returns
 /// A handle to the logical pen, or 0 if the function fails.
-#[rine_dlls::partial]
+#[rine_dlls::implemented]
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
-pub unsafe extern "win64" fn CreatePen(_style: i32, _width: i32, color: u32) -> usize {
-    unsafe { common::create_pen(_style, _width, color) }
+pub unsafe extern "win64" fn CreatePen(style: i32, width: i32, color: u32) -> usize {
+    unsafe { common::create_pen(style, width, color) }
 }
 
 /// Creates a logical font with the specified characteristics (ANSI face-name variant).
@@ -430,15 +443,19 @@ pub unsafe extern "win64" fn DeleteObject(object: usize) -> BOOL {
 /// The function returns `BOOL::TRUE` if the operation succeeded, or `BOOL::FALSE` if it failed.
 ///
 /// # Notes
-/// Missing implementation features:
-/// - The brush operations (`MERGECOPY`, `PATCOPY`, `PATPAINT`, `PATINVERT`)
-///   use the brush selected into the destination DC as their pattern. They
-///   ignore the brush's halftone pattern. With no brush selected, the
-///   pattern is the stock white brush.
-/// - Only the stock operations listed above are honored. Every other `rop`
-///   code fails the call, as GDI does for an unsupported code. GDI's
-///   DitherBlend `SRC_*` variants are missing from the table.
-#[rine_dlls::partial]
+/// The brush operations (`MERGECOPY`, `PATCOPY`, `PATPAINT`, `PATINVERT`)
+/// paint with the color of the brush selected into the destination DC; a DC
+/// with no brush selected paints with the stock white brush Windows selects
+/// into it. The pattern is the brush's color: no export this runtime answers
+/// creates a hatch or pattern brush, so every brush a guest can select paints
+/// one color. Every spelling of the operation above answers: the Windows SDK
+/// value, the MinGW w32api spelling of the same operation, and the
+/// `DitherBlend` spelling that carries the dither and ditherextend flag bits
+/// on top of a stock operation. A runtime drawing 32-bit ARGB does not
+/// dither, so the flagged spelling answers the operation the flags sit on.
+/// Every other `rop` code fails the call, as GDI does for an unsupported
+/// code (issue #119).
+#[rine_dlls::implemented]
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
 pub unsafe extern "win64" fn BitBlt(

@@ -11,11 +11,12 @@ RINE_CONFORMANCE_REPORT=$PWD/target/conformance/report.json \
     cargo test -p rine --test conformance -- --nocapture
 ```
 
-Snapshot taken at issue #118's stock-object answers — the lane's latest
-coverage pick, `GetStockObject` answering the stock pens, brushes, and
-fonts through rine's shared gdi32 implementation — on top of issue #113's
-`GetDateFormatA` answer, wine-11.0, both arches built (the x64 guests ride
-the CLI process seam, the x86 guests the helper runtime). Report format
+Snapshot taken at issue #119's blit/pen/brush answers — the lane's latest
+coverage pick, `BitBlt` answering the raster path with the selected pen and
+brush semantics through rine's shared gdi32 implementation — on top of
+issue #118's stock-object answers and issue #113's `GetDateFormatA`
+answer, wine-11.0, both arches built (the x64 guests ride the CLI process
+seam, the x86 guests the helper runtime). Report format
 `conformance-report-v4`.
 
 The lane's own verdict was **green**: every divergence the run caught is
@@ -28,9 +29,15 @@ outright. Everything below is a case where wine and rine *still disagree*
 
 - `probe` — identical on both arches (wine exit 0, rine exit 0).
 - `stock_objects` — identical on both arches (wine exit 0, rine exit 0).
-  The new case calls `GetStockObject` for the pen, brush, and font indexes
+  The case calls `GetStockObject` for the pen, brush, and font indexes
   and prints, per index, that the object answered and that a second call
   named the same object; see the section below.
+- `blit_pen_brush` — identical on both arches (wine exit 0, rine exit 0).
+  The new case drives the raster path — `BitBlt` across its raster-op
+  spellings, `CreatePen` across its styles and widths, a
+  `CreateSolidBrush` selected into a blit destination, a fresh
+  `CreateCompatibleDC`'s previous objects — and prints, per call, whether
+  the answer came back; see the section below.
 - `engine_answer` exit codes, `wine_power` exit codes — as clean as the
   entries make them look.
 - `wine_thread` — the port runs clean through rine on both arches since
@@ -62,7 +69,43 @@ runs carry the port's `thread.c:1436` todo cluster and its
 failure line, and the framework tallies land the same on both engines: 802
 tests executed / 3 failures on x64, 856 executed / 4 failures on x86.
 
-## What the new stock-object case pins, and what it crosses
+## What the new blit/pen/brush case pins, and what it crosses
+
+`blit_pen_brush` calls `BitBlt` for every raster-op spelling the lane can
+name — the Windows SDK value, the MinGW w32api spelling of the same
+operation, and the DitherBlend spellings that carry the dither and
+ditherextend flag bits on top of a stock op — plus `CreatePen` at every
+pen style, solid through null, at widths 0, 1, 2, 3, 7 and a negative
+width, a `CreateSolidBrush`
+selected into the destination DC of a blit, and the previous-object answers
+of two fresh memory DCs. No pixel reaches the capture: the gdi32 set both
+engines answer carries no way to read a surface back (`GetObject` and
+`GetDIBits` are not this lane's to answer), so each of the 59 lines answers
+`yes` or `no` for a BOOL or a handle presence, and all 59 agree on both
+arches.
+
+Every one of the 31 `BitBlt` calls answers TRUE on both engines, including
+the flagged spellings: rine reads the dither bits off the operation
+underneath, where it used to fail the call wine answers. The fresh memory
+DCs hand back the stock pen, stock brush and 1x1 bitmap they already select
+on both engines — the first `SelectObject` of a pen or brush answers the
+object it replaced — and `DeleteObject` of an unselected pen or brush
+answers TRUE on both.
+
+The run's trace rows carry the crossings this track retired: every
+`gdi32.dll` row the case crosses now reads maturity `implemented` —
+`BitBlt` on its 31 calls per arch, `CreatePen` on its 10,
+`CreateCompatibleDC` and `CreateCompatibleBitmap` on 2 each, beside
+`SelectObject`, `CreateSolidBrush` and `DeleteObject` which already carried
+the tag. The pen styles and widths and the selected brush's pattern land in
+rine's shared drawing implementation, where the unit tests pin them: a
+selected pen's width sizes the band a drawing path paints, a `PS_NULL` pen
+inks no pixel, the cosmetic dash styles answer solid ink until a
+device-fixed pattern exists, and the pattern operations (`MERGECOPY`,
+`PATCOPY`, `PATPAINT`, `PATINVERT`) paint the brush selected into the
+destination DC onto window surfaces and selected bitmaps alike.
+
+## What the stock-object case pins, and what it crosses
 
 `stock_objects` calls `GetStockObject` twice for every entry of the stock
 pen, brush, and font table, plus the gap at index 9, an index past the
@@ -147,8 +190,8 @@ trade this track's answer for a baseline entry of its own.
 
 Issue #112 retired the whole `wine_thread` cluster — every entry naming a
 `wine_thread` check site left `baseline/divergences.txt` once the two
-engines' captures agreed line-for-line — and the refresh at issue #118's
-stock-object answers changed no entry either: the `crosses` tags beside
+engines' captures agreed line-for-line — and the refresh at issue #119's
+blit/pen/brush answers changed no entry either: the `crosses` tags beside
 `fallback_stub` lost nothing, because that case still crosses the export
 through the config-forced fallback stub, and the case still diverges only
 at the `terminate` disposition. Its `exit` entry stands at 134. No other

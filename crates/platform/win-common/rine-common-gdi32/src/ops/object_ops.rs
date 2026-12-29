@@ -67,7 +67,8 @@ pub unsafe fn get_stock_object(state: &mut GdiState, object: i32) -> usize {
 /// # Arguments
 /// * `_hdc`: A handle to an existing DC.
 ///   If this handle is NULL, the function creates a memory DC compatible with the application's current screen.
-///   Currently, this parameter is ignored and the created DC is always compatible with the application's current screen.
+///   The runtime draws one screen, so the new DC is that screen's, whichever
+///   handle the caller passes.
 ///
 /// # Safety
 /// The caller must ensure that `_hdc` is a valid device context handle or NULL.
@@ -75,6 +76,12 @@ pub unsafe fn get_stock_object(state: &mut GdiState, object: i32) -> usize {
 ///
 /// # Returns
 /// A handle to the compatible memory DC, or 0 if the function fails.
+///
+/// The new memory DC already has a 1x1 bitmap, a stock pen, and a stock brush
+/// selected, the way Windows selects them: the first `SelectObject` of a
+/// bitmap, pen, or brush therefore answers the object it replaced.
+/// `delete_dc` frees the bitmap the DC created and leaves the stock objects to
+/// the runtime (issue #119).
 pub unsafe fn create_compatible_dc(state: &mut GdiState, _hdc: usize) -> usize {
     let dc_handle = state.alloc_handle();
 
@@ -95,6 +102,15 @@ pub unsafe fn create_compatible_dc(state: &mut GdiState, _hdc: usize) -> usize {
         dc_handle as i64,
         default_bitmap_handle as i64
     ));
+
+    // Windows selects a stock pen and a stock brush into a new memory DC, so
+    // a guest's first `SelectObject` of either answers the object it replaced.
+    // The stock handles stay out of `owned_objects`: the runtime owns them, and
+    // `delete_dc` must not free them (issue #119).
+    let stock_pen = get_stock_object(state, BLACK_PEN);
+    let stock_brush = get_stock_object(state, WHITE_BRUSH);
+    dc.selected_pen = Some(stock_pen);
+    dc.selected_brush = Some(stock_brush);
 
     state.dcs.insert(dc_handle, dc);
 
@@ -353,20 +369,25 @@ pub unsafe fn create_solid_brush(state: &mut GdiState, color: u32) -> usize {
 /// Creates a logical pen that has the specified style, width, and color.
 ///
 /// # Arguments
-/// * `_style`: The pen style. This parameter can be one of the following values:
+/// * `style`: The pen style. This parameter can be one of the following values:
 ///   - `PS_SOLID`: The pen is solid.
 ///   - `PS_DASH`: The pen is dashed.
 ///   - `PS_DOT`: The pen is dotted.
 ///   - `PS_DASHDOT`: The pen is dashed and dotted.
 ///   - `PS_DASHDOTDOT`: The pen is dashed and double-dotted.
-///     Currently, the style parameter is ignored and the created pen is always solid.
-/// * `_width`: The width of the pen, in logical units. The pen is always drawn centered on the perimeter of a shape.
+///   - `PS_NULL`: The pen draws no pixels.
+///
+///   The style decides whether a drawing path inks at all: a `PS_NULL` pen
+///   draws no pixels. Windows draws the four cosmetic dash styles from a
+///   device-fixed pattern, and this runtime answers them with solid
+///   ink like `PS_SOLID`.
+/// * `width`: The width of the pen, in logical units. The pen is always drawn centered on the perimeter of a shape.
 ///   Therefore, when you draw a line with a pen that has a width of 1, the line is always one pixel wide.
 ///   When you draw a line with a pen that has a width of 5, the line is 5 pixels wide, with 2 pixels on either side of the theoretical center line.
 ///   If `width` is zero, the pen is 1 pixel wide.
 ///   If `width` is greater than 0, the pen is the specified width.
 ///   If `width` is less than 0, the pen is the absolute value of `width`, but the pen width is always at least 1 pixel.
-///   Currently, the width parameter is ignored and the created pen always has a width of 1 pixel.
+///   The width sizes the band a drawing path paints.
 ///
 /// * `color`: The color of the pen, specified as an RGB value in the lower 24 bits (0x00BBGGRR).
 ///
@@ -379,17 +400,27 @@ pub unsafe fn create_solid_brush(state: &mut GdiState, color: u32) -> usize {
 ///
 /// # Returns
 /// A handle to the logical pen, or 0 if the function fails.
-pub unsafe fn create_pen(state: &mut GdiState, _style: i32, _width: i32, color: u32) -> usize {
+pub unsafe fn create_pen(state: &mut GdiState, style: i32, width: i32, color: u32) -> usize {
     let handle = state.alloc_handle();
     let detail = format!(
         r##"{{"handle":{},"style":{},"width":{},"color":"#{:06X}"}}"##,
         handle,
-        _style,
-        _width,
+        style,
+        width,
         color & 0x00FF_FFFF
     );
     rine_types::dev_notify!(on_handle_created(handle as i64, "GdiPen", &detail));
-    state.objects.insert(handle, GdiObject::Pen(Pen { color }));
+    // The style and width travel with the record, not as metadata: the width
+    // Windows names (zero, negative, or positive) sizes the band a drawing
+    // path paints, and `PS_NULL` draws no pixels.
+    state.objects.insert(
+        handle,
+        GdiObject::Pen(Pen {
+            style,
+            width: width.saturating_abs().max(1),
+            color,
+        }),
+    );
     handle
 }
 
@@ -855,7 +886,8 @@ mod tests {
         // Other windows' and memory DCs stay usable.
         assert!(get_text_extent_point(&state, other, "x").is_some());
         let brush = unsafe { create_solid_brush(&mut state, 0x002040) };
-        assert_eq!(unsafe { select_object(&mut state, memory, brush) }, 0);
+        // The memory DC answers the stock white brush Windows selects into it.
+        assert_ne!(unsafe { select_object(&mut state, memory, brush) }, 0);
     }
 
     #[test]
@@ -1066,6 +1098,35 @@ mod tests {
             let stock = get_stock_object(&mut state, BLACK_PEN);
             assert_ne!(stock, 0);
             assert_eq!(delete_object(&mut state, stock), BOOL::FALSE);
+        }
+    }
+
+    #[test]
+    fn a_new_memory_dc_comes_with_a_stock_pen_and_brush_selected() {
+        // Windows selects a stock pen and a stock brush into a new memory DC,
+        // so the first `SelectObject` of either answers the object it replaced
+        // (issue #119, roadmap R14).
+        let mut state = GdiState::default();
+        unsafe {
+            let dc = create_compatible_dc(&mut state, 0);
+
+            let brush = create_solid_brush(&mut state, 0x002040);
+            let previous_brush = select_object(&mut state, dc, brush);
+            assert_ne!(previous_brush, 0, "the DC names its stock brush");
+            // The runtime owns the stock handle it handed back.
+            assert_eq!(delete_object(&mut state, previous_brush), BOOL::FALSE);
+
+            let pen = create_pen(&mut state, PS_SOLID, 1, 0x0000_00FF);
+            let previous_pen = select_object(&mut state, dc, pen);
+            assert_ne!(previous_pen, 0, "the DC names its stock pen");
+            assert_eq!(delete_object(&mut state, previous_pen), BOOL::FALSE);
+
+            // A later select answers the object the guest created itself.
+            let other_pen = create_pen(&mut state, PS_SOLID, 2, 0x0000_00FF);
+            assert_eq!(select_object(&mut state, dc, other_pen), pen);
+
+            // The DC still frees its own bitmap and leaves the stock objects.
+            assert_eq!(delete_dc(&mut state, dc), BOOL::TRUE);
         }
     }
 

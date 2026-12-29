@@ -24,6 +24,24 @@ pub const SRCCOPY_W32API: u32 = 0x00CC0020;
 pub const SRCERASE_W32API: u32 = 0x00440328;
 pub const MERGEPAINT_W32API: u32 = 0x00BB0226;
 pub const BLACKNESS_W32API: u32 = 0x00000042;
+// The pen styles `CreatePen` names, and the drawing rule each one carries.
+// A cosmetic style strokes the line with its dash pattern; `PS_NULL` inks no
+// pixel at all.
+pub const PS_SOLID: i32 = 0x0000_0000;
+pub const PS_DASH: i32 = 0x0000_0001;
+pub const PS_DOT: i32 = 0x0000_0002;
+pub const PS_DASHDOT: i32 = 0x0000_0003;
+pub const PS_DASHDOTDOT: i32 = 0x0000_0004;
+pub const PS_NULL: i32 = 0x0000_0005;
+
+// The flag bits GDI's `DitherBlend` spells on top of a stock ternary
+// operation. A guest sends these in `BitBlt`'s `rop` as well, and GDI answers
+// the operation underneath the flags: dithering is a color-reduction stage
+// the ternary combination happens before, so a renderer that does not dither
+// reads the same operation the bare spelling names.
+pub const DITHER: u32 = 0x0000_0080;
+pub const DITHER_EXTEND: u32 = 0x0100_0000;
+
 pub const TRANSPARENT: i32 = 1;
 pub const OPAQUE: i32 = 2;
 
@@ -212,12 +230,29 @@ pub(super) fn stock_object_for_index(object: i32) -> Option<GdiObject> {
         DKGRAY_BRUSH => Some(GdiObject::Brush(Brush { color: 0x0040_4040 })),
         BLACK_BRUSH => Some(GdiObject::Brush(Brush { color: 0x0000_0000 })),
         NULL_BRUSH => Some(GdiObject::Brush(Brush { color: 0x0000_0000 })),
-        WHITE_PEN => Some(GdiObject::Pen(Pen { color: 0x00FF_FFFF })),
-        BLACK_PEN => Some(GdiObject::Pen(Pen { color: 0x0000_0000 })),
-        NULL_PEN => Some(GdiObject::Pen(Pen { color: 0x0000_0000 })),
+        WHITE_PEN => Some(GdiObject::Pen(Pen {
+            style: PS_SOLID,
+            width: 1,
+            color: 0x00FF_FFFF,
+        })),
+        BLACK_PEN => Some(GdiObject::Pen(Pen {
+            style: PS_SOLID,
+            width: 1,
+            color: 0x0000_0000,
+        })),
+        // The stock null pen inks no pixel at all.
+        NULL_PEN => Some(GdiObject::Pen(Pen {
+            style: PS_NULL,
+            width: 1,
+            color: 0x0000_0000,
+        })),
         // Current renderer does not support dynamic DC pen/brush colors yet.
         DC_BRUSH => Some(GdiObject::Brush(Brush { color: 0x0000_0000 })),
-        DC_PEN => Some(GdiObject::Pen(Pen { color: 0x0000_0000 })),
+        DC_PEN => Some(GdiObject::Pen(Pen {
+            style: PS_SOLID,
+            width: 1,
+            color: 0x0000_0000,
+        })),
         _ => None,
     }
 }

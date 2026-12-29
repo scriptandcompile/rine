@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-29T21:24:25.209048+00:00",
+  "generatedAt": "2026-12-29T22:56:01.560747+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -222,12 +222,12 @@
         {
           "name": "BitBlt",
           "x64": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "ops::BitBlt",
             "source": "gdi32 - ops.rs"
           },
           "x86": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "ops::BitBlt",
             "source": "gdi32 - ops.rs"
           }
@@ -235,12 +235,12 @@
         {
           "name": "CreateCompatibleBitmap",
           "x64": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "ops::CreateCompatibleBitmap",
             "source": "gdi32 - ops.rs"
           },
           "x86": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "ops::CreateCompatibleBitmap",
             "source": "gdi32 - ops.rs"
           }
@@ -248,12 +248,12 @@
         {
           "name": "CreateCompatibleDC",
           "x64": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "ops::CreateCompatibleDC",
             "source": "gdi32 - ops.rs"
           },
           "x86": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "ops::CreateCompatibleDC",
             "source": "gdi32 - ops.rs"
           }
@@ -287,12 +287,12 @@
         {
           "name": "CreatePen",
           "x64": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "ops::CreatePen",
             "source": "gdi32 - ops.rs"
           },
           "x86": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "ops::CreatePen",
             "source": "gdi32 - ops.rs"
           }
@@ -5169,14 +5169,14 @@
   "totals": {
     "functions": 393,
     "x64": {
-      "implemented": 151,
-      "partial": 208,
+      "implemented": 155,
+      "partial": 204,
       "stubbed": 28,
       "unimplemented": 6
     },
     "x86": {
-      "implemented": 150,
-      "partial": 214,
+      "implemented": 154,
+      "partial": 210,
       "stubbed": 28,
       "unimplemented": 1
     }
