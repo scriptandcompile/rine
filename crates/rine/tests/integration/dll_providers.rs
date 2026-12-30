@@ -897,8 +897,8 @@ fn a_call_through_a_spy_records_exactly_one_api_call_event_per_lane() {
     // The `GetVersion` spy entry rides the wrapper over its spy: the wrapper
     // records one event and the tail-called v1 provider stays bare. The
     // `Sleep` spy stays bare under its tail call: the built-in's own
-    // wrapper under the spy records the one event, tagged `implemented`
-    // like every other built-in call.
+    // wrapper under the spy records the one event, carrying the built-in's
+    // own maturity tag for the arch the run rides.
     require_x86_helper();
     let config_dir = unique_temp_dir("spy-socket-config");
     let config = stage_spy_provider_config(&config_dir);
@@ -955,10 +955,19 @@ fn a_call_through_a_spy_records_exactly_one_api_call_event_per_lane() {
         "exactly one event, the bare spy recording nothing and the built-in's \
          wrapper under the tail call recording once"
     );
+    // The built-in's own tag, not a fixture tag: the x64 `Sleep` answers
+    // `implemented` and the 32-bit `Sleep` stays at `partial` until the
+    // thread-seam work of issue #112 promotes it, so the expected tag
+    // follows the arch whose fixtures the suite rides.
+    let expected_tag = if fixture_arch() == "x86" {
+        "partial"
+    } else {
+        "implemented"
+    };
     for &event in &sleeps {
         let (maturity, args, retval) = event_shape(event);
         assert_eq!(
-            maturity, "implemented",
+            maturity, expected_tag,
             "the wrapper under the tail call keeps the DLL's own tag"
         );
         assert_eq!(
