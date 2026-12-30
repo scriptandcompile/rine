@@ -115,9 +115,10 @@ fn draw_control(top_level_hwnd: usize, child: &WindowState) {
     }
 }
 
-/// The `ltyp` half of a `STATIC` style (SS_TYPE), and `SS_CENTER` — the
-/// styles that center the control's text rows inside its rectangle.
+/// The static-type bits of a `STATIC` style: which of the static types
+/// the control carries.
 const SS_TYPE_MASK: u32 = 0x001F;
+/// The static type whose text rows center inside the rectangle.
 const SS_CENTER: u32 = 0x0001;
 /// The `ES_CENTER` style of an `EDIT`: centered text, not left.
 const ES_CENTER: u32 = 0x0001;
@@ -136,13 +137,15 @@ fn control_text_position(
     text: &str,
 ) -> (i32, i32) {
     let width = area.right - area.left;
-    let height = area.bottom - area.top;
     let metrics = fonts::text_metrics(render);
-    let vertical_center = area.top + (height - metrics.height) / 2;
+    let vertical_center = area.top + (area.bottom - area.top - metrics.height) / 2;
+    // The left where a row of the measured extent centers in the area.
+    let center_x = |row_cx: i32| area.left + (width - row_cx) / 2;
+    let row_cx = || fonts::measure_text(render, text).cx;
 
     if class_name.eq_ignore_ascii_case("EDIT") {
         let x = if style & ES_CENTER != 0 {
-            area.left + (width - fonts::measure_text(render, text).cx) / 2
+            center_x(row_cx())
         } else {
             area.left + 3
         };
@@ -151,29 +154,23 @@ fn control_text_position(
 
     if class_name.eq_ignore_ascii_case("STATIC") {
         if style & SS_TYPE_MASK == SS_CENTER {
-            return (
-                area.left + (width - fonts::measure_text(render, text).cx) / 2,
-                vertical_center,
-            );
+            return (center_x(row_cx()), vertical_center);
         }
         return (area.left + 3, area.top + 2);
     }
 
     if class_name.eq_ignore_ascii_case("BUTTON") {
-        return (
-            area.left + (width - fonts::measure_text(render, text).cx) / 2,
-            vertical_center,
-        );
+        return (center_x(row_cx()), vertical_center);
     }
 
     (area.left + 6, area.top + 4)
 }
 
-/// The renderer for a control's text: the logical font it answers
-/// `WM_GETFONT` with rides font linking onto a host face, and no
-/// `WM_SETFONT` answer at all means the stock `DEFAULT_GUI_FONT` record
-/// (issue #118's stock font answers) feeds the control's default text
-/// render, as Windows draws control text with the default GUI font.
+/// The renderer for a control's text. A control answers `WM_GETFONT`
+/// with the logical font it holds, and font linking rides that record
+/// onto a host face. With no `WM_SETFONT` answer behind it, the stock
+/// `DEFAULT_GUI_FONT` record of issue #118 feeds the draw instead, the
+/// way Windows draws control text with the default GUI font.
 fn control_text_render(hwnd: HWND) -> TextRender {
     let font_handle = crate::message_queue::def_window_proc(hwnd, window_message::WM_GETFONT, 0, 0);
     let Ok(font_handle) = usize::try_from(font_handle) else {
@@ -380,10 +377,9 @@ mod tests {
         let mut max_y = i32::MIN;
         for y in top.max(0)..bottom {
             for x in left.max(0)..right {
-                if frame.pixels_argb
-                    [(frame.width as usize * y as usize + x as usize)]
-                    != 0xFFFF_FFFF
-                {
+                let row = y as usize;
+                let col = x as usize;
+                if frame.pixels_argb[frame.width as usize * row + col] != 0xFFFF_FFFF {
                     min_x = min_x.min(x);
                     max_x = max_x.max(x);
                     min_y = min_y.min(y);

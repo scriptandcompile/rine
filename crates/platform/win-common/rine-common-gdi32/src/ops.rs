@@ -36,6 +36,6 @@ pub use object_ops::{
     release_window_device_contexts, select_object, set_bk_mode, set_map_mode,
 };
 pub use text::{
-    get_text_extent_point, get_text_extent_point_a, get_text_extent_point32, get_text_metrics,
-    text_out, write_text_extent_point32,
+    get_text_extent_point, get_text_extent_point_a, get_text_extent_point32, text_out,
+    write_text_extent_point32,
 };

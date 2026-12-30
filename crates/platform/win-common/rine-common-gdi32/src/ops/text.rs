@@ -148,25 +148,6 @@ pub fn get_text_extent_point32(state: &GdiState, hdc: usize, text: &str) -> Opti
     ))
 }
 
-/// Answers the line metrics of the font selected into `hdc`, from the host
-/// face that font's logical record links onto — the metrics a control
-/// measures its text rows with, spelled by the same renderer [`text_out`]
-/// inks with and [`get_text_extent_point32`] measures with.
-///
-/// # Arguments
-/// * `hdc`: A handle to a device context in the one DC table.
-///
-/// # Returns
-/// The metrics when `hdc` names a device context, or `None` when the
-/// handle is unknown.
-pub fn get_text_metrics(state: &GdiState, hdc: usize) -> Option<crate::fonts::FaceMetrics> {
-    if !state.dcs.contains_key(&hdc) {
-        return None;
-    }
-
-    Some(crate::fonts::text_metrics(&selected_text_render(state, hdc)))
-}
-
 /// Writes the selected-font extent of `text` into a `Size` in guest memory.
 ///
 /// # Safety

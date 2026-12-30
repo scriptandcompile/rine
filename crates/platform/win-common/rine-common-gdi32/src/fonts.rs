@@ -470,9 +470,9 @@ mod tests {
 
     #[test]
     fn logical_font_records_link_onto_a_host_face_by_name_pitch_and_weight() {
-        // The DEFAULT_GUI_FONT record issue #118's stock answers carry:
-        // face name, pitch, and weight ride the resolution the text calls
-        // make, and the stock face name lands on some host face.
+        // The stock `DEFAULT_GUI_FONT` record from issue #118: its face
+        // name, pitch, and weight ride the resolution the text calls
+        // make, and its face name lands on some host face.
         let stock_default_gui = LogicalFontInfo {
             height: -11,
             width: 0,
