@@ -31,6 +31,7 @@
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
+| R15 | **Windows 95 notepad runs** — the run objective's frontier: the guest opens a window and draws | `crates/platform/win-common/rine-common-gdi32` text metrics, `rine-common-user32` window and message seams, `rine-common-comdlg32` dialogs | — | answer `GetTextMetricsA` through the font seam; issue #122 carries the design |
 | R12 | **Golden-standard visual harness** — golden-image regression of control drawing against pinned canonical environments | new `crates/rine-test-utils`, `crates/platform/win-common/rine-common-user32` composition, `tests/goldens/` | — | transfer the branch's self-contained scaffolding; issue #115 carries the design |
 | R13 | **MSI installer scope for configuration** — one config base per installed package, per-executable overrides, direct-run behavior unchanged | `crates/rine-types` config scope keys, runtime config load/merge, registry + WIN.INI paths, `rine-config` | — | land scope primitives and identity resolution; issue #116 carries the design |
 
@@ -88,6 +89,24 @@ or installer markers yet — so the first slice pins the identity model and
 its evidence rules with fixtures before any runtime path moves. The
 migration stays lazy, seeding an installer base from an existing per-app
 config on first access rather by rewriting the `~/.rine/apps` tree.
+
+### R15 — Windows 95 notepad runs
+
+Opened as #122, which is the first slice. The loader half is behind us: an
+`objdump -p` read of the guest's import table against
+`docs/data/dll-support.json` says all 127 imports resolve on the x86 lane —
+28 `implemented`, 58 `partial`, 41 `stubbed` — and the run hands control to
+the entry point, the guest segfaulting inside the run rather than the load
+failing. What the guest needs first is `GetTextMetricsA`:
+notepad creates a font, selects it, and sizes its character grid and caret
+from that block, which today answers as a stub and drops the caller's
+buffer. #122 carries the design — the Win95-era struct layout, which
+fields come from the host face the logical font resolved onto, and which
+are echoed back from the guest's own `LOGFONT` record, plus the seam to
+move through. The track still owes the `partial` window and message-loop
+set the guest runs on (`GetMessageA`, `DispatchMessageA`,
+`CreateWindowExA`, `DefWindowProcA`, and the dialog-text pair), and the
+dialog entries File Open, File Save, and Page Setup ride on.
 
 ## The wire contract the oracle objective must honor
 
