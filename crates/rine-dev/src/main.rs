@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::ffi::{CString, c_char};
 use std::io::{BufRead, Read, Seek};
-use std::os::unix::process::CommandExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -280,7 +282,6 @@ fn main() {
                     };
 
                 let mut memory_lane = MemoryQueryLane::default();
-                let mut run_reported_exited = false;
                 loop {
                     match receiver.recv_frame() {
                         Ok(DevFrame::Event(event)) => {
@@ -291,9 +292,6 @@ fn main() {
                             if is_region_traffic(&event) {
                                 memory_lane.note_traffic();
                                 memory_lane.write_next_query(&mut receiver);
-                            }
-                            if matches!(&event, DevEvent::ProcessExited { .. }) {
-                                run_reported_exited = true;
                             }
                             if let Some(state) = handle.try_state::<AppState>() {
                                 let mut snap = state.0.lock().unwrap();
@@ -338,14 +336,13 @@ fn main() {
                             }
                         }
                         Err(e) => {
-                            // A run that streamed its ProcessExited closed
-                            // the connection itself: this EOF is how the
-                            // lane ends cleanly, not a fault. A run that
-                            // died without naming its exit still answers
-                            // with the recv error.
-                            if !(run_reported_exited
-                                && e.kind() == std::io::ErrorKind::UnexpectedEof)
-                            {
+                            // The connection closing ends the lane, whether the
+                            // run streamed its ProcessExited or died in its entry
+                            // point: the socket belongs to the run, so an EOF
+                            // beside a dead run is not a fault. Only a broken
+                            // channel answers for a fault, and the run's exit
+                            // code rides its process wait, not this socket.
+                            if e.kind() != std::io::ErrorKind::UnexpectedEof {
                                 eprintln!("rine-dev: recv error: {e}");
                             }
                             break;
@@ -353,13 +350,10 @@ fn main() {
                     }
                 }
 
-                // Connection closed — rine process exited.
-                if let Some(state) = handle.try_state::<AppState>() {
-                    let mut snap = state.0.lock().unwrap();
-                    if snap.exited.is_none() {
-                        snap.exited = Some(-1);
-                    }
-                }
+                // Connection closed — the run's process is on its way out, and
+                // its exit code lands on the snapshot from the dashboard's wait
+                // over it (spawn_rine_child), which is what ends the run row for
+                // a run that never named its exit on the socket.
                 let _ = handle.emit("rine-disconnected", ());
             });
 
@@ -485,15 +479,41 @@ fn load_executable_from_file_menu(handle: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Start the executable this dashboard was handed, in this very process: a
+/// dashboard launched from a terminal keeps its place in that terminal — the
+/// shell's job, its stdio, its process group — so the window closing ends the
+/// process the user started, instead of leaving a second rine-dev holding the
+/// terminal after the window the user sees is gone.
 fn relaunch_rine_dev_with_exe(exe_path: &std::path::Path) -> Result<(), String> {
     let dev_bin = std::env::current_exe()
         .map_err(|e| format!("failed to resolve current executable: {e}"))?;
-    Command::new(&dev_bin)
-        .arg("--exe")
-        .arg(exe_path)
-        .spawn()
-        .map_err(|e| format!("failed to spawn {}: {e}", dev_bin.display()))?;
-    Ok(())
+    let program = named_path(dev_bin.as_os_str())?;
+    let exe = named_path(exe_path.as_os_str())?;
+    let argv: [*const c_char; 4] = [
+        program.as_ptr(),
+        c"--exe".as_ptr(),
+        exe.as_ptr(),
+        std::ptr::null(),
+    ];
+
+    // SAFETY: every entry of argv names a C string this call keeps alive, and
+    // argv ends in the null pointer execv asks for. execv never returns when
+    // it succeeds: this process becomes the new rine-dev.
+    let failure = unsafe { libc::execv(program.as_ptr(), argv.as_ptr()) };
+    if failure == 0 {
+        return Ok(());
+    }
+    Err(format!(
+        "failed to exec {}: {}",
+        dev_bin.display(),
+        std::io::Error::last_os_error()
+    ))
+}
+
+/// One path as a C string, its bytes taken straight from the OS spelling.
+fn named_path(path: &std::ffi::OsStr) -> Result<CString, String> {
+    CString::new(path.as_bytes())
+        .map_err(|e| format!("failed to name {}: {e}", path.to_string_lossy()))
 }
 
 /// How many executables the File menu keeps under Recent.
@@ -651,7 +671,38 @@ fn spawn_rine_child(
 
     let _ = stdout_thread.join();
     let _ = stderr_thread.join();
-    let _ = child.wait();
+
+    // The run's own exit is what closes it for the dashboard: a run that
+    // streamed its ProcessExited named its code on the socket, and one that
+    // died in its entry point — a fault, or an import the launcher refused —
+    // leaves the run row open otherwise.
+    match child.wait() {
+        Ok(status) => name_run_exit(handle, run_exit_code(status)),
+        Err(e) => eprintln!("rine-dev: failed to wait for the run: {e}"),
+    }
+}
+
+/// The run's exit code, spelled the way a shell spells a signal: 128 + the
+/// signal for a run the OS killed.
+fn run_exit_code(status: std::process::ExitStatus) -> i32 {
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+}
+
+/// Name on the snapshot, and on the dashboard, how the run ended, unless the
+/// run already said so itself over the dev socket.
+fn name_run_exit(handle: &tauri::AppHandle, exit_code: i32) {
+    let Some(state) = handle.try_state::<AppState>() else {
+        return;
+    };
+    let mut snap = state.0.lock().unwrap();
+    if snap.exited.is_some() {
+        return;
+    }
+    apply_event(&mut snap, &DevEvent::ProcessExited { exit_code });
+    drop(snap);
+    let _ = handle.emit("dev-event", &DevEvent::ProcessExited { exit_code });
 }
 
 fn apply_event(snap: &mut StateSnapshot, event: &DevEvent) {
