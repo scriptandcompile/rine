@@ -73,7 +73,7 @@ static DLL_NAMES: [NamePtr; 1] = [NamePtr(c"kernel32.dll".as_ptr())];
 /// wrapper. The `$abi` spelling follows the arch: `win64` beside the x64
 /// launcher, `stdcall` beside the i686 helper.
 macro_rules! wrapped_override_entries {
-    ($abi:literal) => {
+    ($abi:tt) => {
         vec![
             DynamicProviderExportV2 {
                 dll_name: c"kernel32.dll".as_ptr(),

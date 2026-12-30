@@ -181,6 +181,144 @@ pub fn struct_slot<T: Copy>(value: &T) -> u64 {
     u64::from_le_bytes(buf)
 }
 
+/// Guest-frame alignment preamble for the 32-bit end's export wrappers.
+///
+/// Windows x86-32 guests keep ESP only 4-byte aligned at a call site (the
+/// MSVC way: pushes and cleanups move ESP in multiples of 4), while the host
+/// wrapper body compiles under the SysV i386 promise that the call landed
+/// ESP at a 16-byte boundary. Host code reached under the wrapper (the
+/// session state map, SSE spills inside `hashbrown`) faults on its aligned
+/// spill when that promise breaks: the Windows 95 notepad run died exactly
+/// that way inside `LocalAlloc`.
+///
+/// The preamble the macro emits carves a new frame rounded to the SysV
+/// boundary, copies the guest's pushed argument cells into it, stores the
+/// guest's original ESP in a scratch slot at the frame's top, and `call`s
+/// the body — the body reads its arguments from the copy at the offsets
+/// its own entry ESP promises. Where the body's return lands ESP, the
+/// tail thunk reads the scratch slot: the `stdcall` body's `ret n` leaves
+/// ESP at the copy's top, so the slot sits at `[esp + frame - 4 - n]`; a
+/// `C` body's plain `ret` leaves ESP at the frame's base, one cell below
+/// that, so the slot sits at `[esp + frame - 4]`. The thunk restores ESP
+/// to the guest's entry value and returns through the guest's own return
+/// address — `ret n` for `stdcall`, completing the callee cleanup, plain
+/// `ret` for `C`, where the call site adds its arguments back. The
+/// guest's ESP accounting never drifts across the boundary. x86-32 calls
+/// clobber EAX/ECX/EDX and leave the flags undefined, so the scratch
+/// registers and the flags here are free; EAX survives for the return
+/// value.
+///
+/// The `call` reaches the body with a PC-relative relocation and no label
+/// address is ever materialized: an absolute address relocation, which a
+/// `lea` of a label would emit, cannot be placed in a plugin's shared
+/// object.
+#[macro_export]
+macro_rules! guest_frame_align {
+    // A wrapper that spells real parameters types wider than one cell (a
+    // typed `f64` spans two) hands its argument block's byte size through
+    // `arg_bytes`; one pointer-sized slot per parameter counts as four.
+    ( wrapper = $wrapper:ident, abi = "stdcall", args = [ $($arg:ident),* ] ) => {
+        $crate::guest_frame_align!(
+            wrapper = $wrapper,
+            abi = "stdcall",
+            arg_bytes = ( 4usize * $crate::guest_frame_align! { @count [$($arg),*] } ),
+            args = [ $($arg),* ]
+        )
+    };
+    ( wrapper = $wrapper:ident, abi = "C", args = [ $($arg:ident),* ] ) => {
+        $crate::guest_frame_align!(
+            wrapper = $wrapper,
+            abi = "C",
+            arg_bytes = ( 4usize * $crate::guest_frame_align! { @count [$($arg),*] } ),
+            args = [ $($arg),* ]
+        )
+    };
+    ( wrapper = $wrapper:ident, abi = "system", args = [ $($arg:ident),* ] ) => {
+        $crate::guest_frame_align!(
+            wrapper = $wrapper,
+            abi = "C",
+            args = [ $($arg),* ]
+        )
+    };
+    // The `stdcall` convention: the callee cleans the argument cells, and
+    // the body's `ret n` pops the preamble's copy of them.
+    ( wrapper = $wrapper:ident, abi = "stdcall", arg_bytes = ( $($bytes:tt)* ), args = [ $($arg:ident),* ] ) => {{
+        #[unsafe(naked)]
+        unsafe extern "C" fn guest_frame_preamble() {
+            core::arch::naked_asm!(
+                "mov ecx, esp",
+                "and esp, -16",
+                "sub esp, {frame}",
+                "mov [esp + {frame_m4}], ecx",
+                "mov edx, {bytes}",
+                "1:",
+                "sub edx, 4",
+                "js 3f",
+                "mov eax, [ecx + edx + 4]",
+                "mov [esp + edx], eax",
+                "jmp 1b",
+                "3:",
+                "call {wrapper}",
+                "mov edx, {tail_off}",
+                "mov ecx, [esp + edx]",
+                "mov esp, ecx",
+                "ret {bytes}",
+                bytes = const { $($bytes)* },
+                // The frame stays a multiple of 16 so the body's call lands
+                // on the SysV boundary (ESP at entry: 12 mod 16).
+                frame = const { 16 * ((($($bytes)*) + 19) / 16) },
+                frame_m4 = const { 16 * ((($($bytes)*) + 19) / 16) - 4 },
+                tail_off = const { 16 * ((($($bytes)*) + 19) / 16) - 4 - (($($bytes)*)) },
+                wrapper = sym $wrapper,
+            )
+        }
+        guest_frame_preamble
+    }};
+    // The `C` convention: the caller cleans its arguments, so the tail thunk
+    // lands ESP back where the call left it and lets the call site's own
+    // `add esp, n` do the accounting.
+    ( wrapper = $wrapper:ident, abi = "C", arg_bytes = ( $($bytes:tt)* ), args = [ $($arg:ident),* ] ) => {{
+        #[unsafe(naked)]
+        unsafe extern "C" fn guest_frame_preamble() {
+            core::arch::naked_asm!(
+                "mov ecx, esp",
+                "and esp, -16",
+                "sub esp, {frame}",
+                "mov [esp + {frame_m4}], ecx",
+                "mov edx, {bytes}",
+                "1:",
+                "sub edx, 4",
+                "js 3f",
+                "mov eax, [ecx + edx + 4]",
+                "mov [esp + edx], eax",
+                "jmp 1b",
+                "3:",
+                "call {wrapper}",
+                "mov edx, {frame_m4}",
+                "mov ecx, [esp + edx]",
+                "mov esp, ecx",
+                "ret",
+                bytes = const { $($bytes)* },
+                // The frame stays a multiple of 16 so the body's call lands
+                // on the SysV boundary (ESP at entry: 12 mod 16).
+                frame = const { 16 * ((($($bytes)*) + 19) / 16) },
+                frame_m4 = const { 16 * ((($($bytes)*) + 19) / 16) - 4 },
+                wrapper = sym $wrapper,
+            )
+        }
+        guest_frame_preamble
+    }};
+    ( wrapper = $wrapper:ident, abi = $other:literal, args = [ $($arg:ident),* ] ) => {
+        compile_error!(
+            "guest_frame_align: only the C/system/stdcall conventions carry guest-frame alignment"
+        )
+    };
+    (@count []) => { 0usize };
+    (@count [$first:ident $(, $rest:ident)*]) => {
+        1usize + $crate::guest_frame_align! { @count [$($rest),*] }
+    };
+}
+
 /// Register a recording wrapper in place of a bare export: the implemented
 /// lane registers one under the `implemented` tag (issue #34), and the
 /// generated `partials()` and `stubs()` lists register one under their
@@ -200,7 +338,7 @@ pub fn struct_slot<T: Copy>(value: &T) -> u64 {
 /// single branch-not-taken.
 #[macro_export]
 macro_rules! recorded_export {
-    ($dll:literal, $export:literal, $maturity:literal, void, $abi:literal, $symbol:path $(, $arg:ident)*) => {{
+    ($dll:literal, $export:literal, $maturity:literal, void, $abi:tt, $symbol:path $(, $arg:ident)*) => {{
         /// # Safety
         /// The guest calls through the wrapper with the plugin's own calling
         /// convention, so each scalar slot matches one real parameter.
@@ -231,9 +369,26 @@ macro_rules! recorded_export {
             }));
         }
 
-        $crate::as_win_api!(recorded_export_wrapper)
+        // On the 32-bit end the guest keeps its promise of a 4-byte-aligned
+        // ESP at this call site (Windows x86-32 does), so a preamble walks the
+        // frame onto the SysV boundary the wrapper body compiles under. See
+        // [`guest_frame_align!`]. The 64-bit end's register arguments never
+        // carry this shape on the stack.
+        #[cfg(target_pointer_width = "32")]
+        fn recorded_export_win_api() -> $crate::WinApiFunc {
+            $crate::as_win_api!($crate::guest_frame_align!(
+                wrapper = recorded_export_wrapper,
+                abi = $abi,
+                args = [ $($arg),* ]
+            ))
+        }
+        #[cfg(not(target_pointer_width = "32"))]
+        fn recorded_export_win_api() -> $crate::WinApiFunc {
+            $crate::as_win_api!(recorded_export_wrapper)
+        }
+        recorded_export_win_api()
     }};
-    ($dll:literal, $export:literal, $maturity:literal, scalar, $abi:literal, $symbol:path $(, $arg:ident)*) => {{
+    ($dll:literal, $export:literal, $maturity:literal, scalar, $abi:tt, $symbol:path $(, $arg:ident)*) => {{
         /// # Safety
         /// The guest calls through the wrapper with the plugin's own calling
         /// convention, so each scalar slot matches one real parameter.
@@ -268,7 +423,24 @@ macro_rules! recorded_export {
             widened
         }
 
-        $crate::as_win_api!(recorded_export_wrapper)
+        // On the 32-bit end the guest keeps its promise of a 4-byte-aligned
+        // ESP at this call site (Windows x86-32 does), so a preamble walks the
+        // frame onto the SysV boundary the wrapper body compiles under. See
+        // [`guest_frame_align!`]. The 64-bit end's register arguments never
+        // carry this shape on the stack.
+        #[cfg(target_pointer_width = "32")]
+        fn recorded_export_win_api() -> $crate::WinApiFunc {
+            $crate::as_win_api!($crate::guest_frame_align!(
+                wrapper = recorded_export_wrapper,
+                abi = $abi,
+                args = [ $($arg),* ]
+            ))
+        }
+        #[cfg(not(target_pointer_width = "32"))]
+        fn recorded_export_win_api() -> $crate::WinApiFunc {
+            $crate::as_win_api!(recorded_export_wrapper)
+        }
+        recorded_export_win_api()
     }};
     // The seam arms (issue #39): each conversion in `seam(...)` builds a
     // real parameter, a vocabulary seam through its `from_raw` seam (or
@@ -278,7 +450,7 @@ macro_rules! recorded_export {
     // `retval`, so generated code never names the wrapper's bindings. The
     // wrapper still declares one scalar slot per parameter, so the
     // guest's calling convention is untouched.
-    ($dll:literal, $export:literal, $maturity:literal, seam($($param:expr),*), widened_ret(), $abi:literal, $symbol:path $(, $arg:ident)*) => {{
+    ($dll:literal, $export:literal, $maturity:literal, seam($($param:expr),*), widened_ret(), $abi:tt, $symbol:path $(, $arg:ident)*) => {{
         /// # Safety
         /// The guest calls through the wrapper with the plugin's own calling
         /// convention, so each scalar slot matches one real parameter.
@@ -313,9 +485,26 @@ macro_rules! recorded_export {
             widened
         }
 
-        $crate::as_win_api!(recorded_export_wrapper)
+        // On the 32-bit end the guest keeps its promise of a 4-byte-aligned
+        // ESP at this call site (Windows x86-32 does), so a preamble walks the
+        // frame onto the SysV boundary the wrapper body compiles under. See
+        // [`guest_frame_align!`]. The 64-bit end's register arguments never
+        // carry this shape on the stack.
+        #[cfg(target_pointer_width = "32")]
+        fn recorded_export_win_api() -> $crate::WinApiFunc {
+            $crate::as_win_api!($crate::guest_frame_align!(
+                wrapper = recorded_export_wrapper,
+                abi = $abi,
+                args = [ $($arg),* ]
+            ))
+        }
+        #[cfg(not(target_pointer_width = "32"))]
+        fn recorded_export_win_api() -> $crate::WinApiFunc {
+            $crate::as_win_api!(recorded_export_wrapper)
+        }
+        recorded_export_win_api()
     }};
-    ($dll:literal, $export:literal, $maturity:literal, seam($($param:expr),*), as_raw_ret(), $abi:literal, $symbol:path $(, $arg:ident)*) => {{
+    ($dll:literal, $export:literal, $maturity:literal, seam($($param:expr),*), as_raw_ret(), $abi:tt, $symbol:path $(, $arg:ident)*) => {{
         /// # Safety
         /// The guest calls through the wrapper with the plugin's own calling
         /// convention, so each scalar slot matches one real parameter.
@@ -350,9 +539,26 @@ macro_rules! recorded_export {
             widened
         }
 
-        $crate::as_win_api!(recorded_export_wrapper)
+        // On the 32-bit end the guest keeps its promise of a 4-byte-aligned
+        // ESP at this call site (Windows x86-32 does), so a preamble walks the
+        // frame onto the SysV boundary the wrapper body compiles under. See
+        // [`guest_frame_align!`]. The 64-bit end's register arguments never
+        // carry this shape on the stack.
+        #[cfg(target_pointer_width = "32")]
+        fn recorded_export_win_api() -> $crate::WinApiFunc {
+            $crate::as_win_api!($crate::guest_frame_align!(
+                wrapper = recorded_export_wrapper,
+                abi = $abi,
+                args = [ $($arg),* ]
+            ))
+        }
+        #[cfg(not(target_pointer_width = "32"))]
+        fn recorded_export_win_api() -> $crate::WinApiFunc {
+            $crate::as_win_api!(recorded_export_wrapper)
+        }
+        recorded_export_win_api()
     }};
-    ($dll:literal, $export:literal, $maturity:literal, seam_void($($param:expr),*), $abi:literal, $symbol:path $(, $arg:ident)*) => {{
+    ($dll:literal, $export:literal, $maturity:literal, seam_void($($param:expr),*), $abi:tt, $symbol:path $(, $arg:ident)*) => {{
         /// # Safety
         /// The guest calls through the wrapper with the plugin's own calling
         /// convention, so each scalar slot matches one real parameter.
@@ -383,7 +589,24 @@ macro_rules! recorded_export {
             }));
         }
 
-        $crate::as_win_api!(recorded_export_wrapper)
+        // On the 32-bit end the guest keeps its promise of a 4-byte-aligned
+        // ESP at this call site (Windows x86-32 does), so a preamble walks the
+        // frame onto the SysV boundary the wrapper body compiles under. See
+        // [`guest_frame_align!`]. The 64-bit end's register arguments never
+        // carry this shape on the stack.
+        #[cfg(target_pointer_width = "32")]
+        fn recorded_export_win_api() -> $crate::WinApiFunc {
+            $crate::as_win_api!($crate::guest_frame_align!(
+                wrapper = recorded_export_wrapper,
+                abi = $abi,
+                args = [ $($arg),* ]
+            ))
+        }
+        #[cfg(not(target_pointer_width = "32"))]
+        fn recorded_export_win_api() -> $crate::WinApiFunc {
+            $crate::as_win_api!(recorded_export_wrapper)
+        }
+        recorded_export_win_api()
     }};
     // The typed arm (issue #44): the wrapper spells the real parameter and
     // return types the plugin wrote, because a float register or a
@@ -392,7 +615,7 @@ macro_rules! recorded_export {
     // through the bits expression the generated text carries.
     ($dll:literal, $export:literal, $maturity:literal,
      typed($(($name:ident : $t:ty) bits($bits:expr)),* -> ($ret:ty) bits($ret_bits:expr)),
-     $abi:literal, $symbol:path, $retval:ident) => {{
+     $abi:tt, $symbol:path, $retval:ident) => {{
         /// # Safety
         /// The guest calls through the wrapper with the signature the
         /// plugin spelled: the typed wrapper declares the real types, so
@@ -409,13 +632,33 @@ macro_rules! recorded_export {
             $retval
         }
 
-        $crate::as_win_api!(recorded_export_wrapper)
+        // On the 32-bit end the guest keeps its promise of a 4-byte-aligned
+        // ESP at this call site (Windows x86-32 does), so a preamble walks the
+        // frame onto the SysV boundary the wrapper body compiles under. See
+        // [`guest_frame_align!`]. The typed wrapper's parameters spell the
+        // real types, so its argument block sizes each one: a `double` spans
+        // two cells, and the copy must span them or the body reads its wide
+        // parameter through uninitialized frame.
+        #[cfg(target_pointer_width = "32")]
+        fn recorded_export_win_api() -> $crate::WinApiFunc {
+            $crate::as_win_api!($crate::guest_frame_align!(
+                wrapper = recorded_export_wrapper,
+                abi = $abi,
+                arg_bytes = ( 0usize $(+ core::mem::size_of::<$t>())* ),
+                args = [ $($name),* ]
+            ))
+        }
+        #[cfg(not(target_pointer_width = "32"))]
+        fn recorded_export_win_api() -> $crate::WinApiFunc {
+            $crate::as_win_api!(recorded_export_wrapper)
+        }
+        recorded_export_win_api()
     }};
     // The diverging arm (issue #43): the event lands before the call
     // through, because the export never answers and the record would never
     // reach the socket after it. The wrapper's tail is that call: its `!`
     // coerces to the slot return, so the wrapper reports no answer.
-    ($dll:literal, $export:literal, $maturity:literal, diverging($($param:expr),*), $abi:literal, $symbol:path $(, $arg:ident)*) => {{
+    ($dll:literal, $export:literal, $maturity:literal, diverging($($param:expr),*), $abi:tt, $symbol:path $(, $arg:ident)*) => {{
         /// # Safety
         /// The guest calls through the wrapper with the plugin's own calling
         /// convention, so each scalar slot matches one real parameter. The
@@ -448,7 +691,25 @@ macro_rules! recorded_export {
             unsafe { $symbol($($param),*) }
         }
 
-        $crate::as_win_api!(recorded_export_wrapper)
+        // On the 32-bit end the guest keeps its promise of a 4-byte-aligned
+        // ESP at this call site (Windows x86-32 does), so a preamble walks the
+        // frame onto the SysV boundary the wrapper body compiles under. See
+        // [`guest_frame_align!`]. The export diverges, so nothing comes back
+        // through the tail thunk, but the body still compiles under the
+        // boundary this preamble establishes.
+        #[cfg(target_pointer_width = "32")]
+        fn recorded_export_win_api() -> $crate::WinApiFunc {
+            $crate::as_win_api!($crate::guest_frame_align!(
+                wrapper = recorded_export_wrapper,
+                abi = $abi,
+                args = [ $($arg),* ]
+            ))
+        }
+        #[cfg(not(target_pointer_width = "32"))]
+        fn recorded_export_win_api() -> $crate::WinApiFunc {
+            $crate::as_win_api!(recorded_export_wrapper)
+        }
+        recorded_export_win_api()
     }};
 }
 

@@ -128,7 +128,7 @@ static DLL_NAMES: [NamePtr; 1] = [NamePtr(c"kernel32.dll".as_ptr())];
 // recording wrapper sits under its tail call and records that lane's one
 // event with the DLL's own tag.
 macro_rules! wrapped_call_through_entries {
-    ($abi:literal) => {
+    ($abi:tt) => {
         vec![
             DynamicProviderExportV2 {
                 dll_name: c"kernel32.dll".as_ptr(),

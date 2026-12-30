@@ -61,6 +61,20 @@ fn heap_memory() {
     );
 }
 
+// A guest call site keeps the stack only 4-byte aligned — Windows x86-32's
+// promise, not the SysV i386 host's. MSVC-built guests reached the host's
+// partially wrapped exports through such frames and faulted on aligned
+// SSE spills; Windows 95's notepad died this way inside LocalAlloc.
+#[test]
+fn misaligned_guest_calls() {
+    assert_run(
+        "misaligned_guest_calls",
+        0,
+        "local_alloc_from_misaligned_sites: ok\n\
+         local_round_trip_under_misalignment: ok",
+    );
+}
+
 // The region-map lane's fixture (issue #72, roadmap R8a): the guest keeps
 // a heap region and a virtual region live across a sleep, and the
 // embedding lane's driver thread answers the region map query mid-run.
