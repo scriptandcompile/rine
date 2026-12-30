@@ -160,16 +160,25 @@ pub fn text_metrics(render: &TextRender) -> FaceMetrics {
     };
 
     match face.horizontal_line_metrics(px) {
-        Some(metrics) => FaceMetrics {
-            height: metrics.new_line_size.round().max(1.0) as i32,
-            ascent: metrics.ascent.round().max(0.0) as i32,
-            descent: metrics.descent.round().max(0.0) as i32,
-            leading: (metrics.new_line_size - metrics.ascent - metrics.descent)
-                .max(0.0)
-                .round() as i32,
-            average_char_width: face.metrics('n', px).advance_width.round().max(1.0) as i32,
-            max_char_width: max_advance_width(&face, px),
-        },
+        Some(metrics) => {
+            // A guest splits the line height itself — notepad puts its
+            // caret on `ascent + descent + internal leading` — so the
+            // rounded halves must add up. The leading is answered from
+            // the rounded height, not from the face's unrounded gap, and
+            // the height only grows when rounding ascent and descent
+            // past it left the face's own sum short.
+            let ascent = metrics.ascent.round().max(0.0) as i32;
+            let descent = metrics.descent.round().max(0.0) as i32;
+            let height = (metrics.new_line_size.round().max(1.0) as i32).max(ascent + descent);
+            FaceMetrics {
+                height,
+                ascent,
+                descent,
+                leading: height - ascent - descent,
+                average_char_width: face.metrics('n', px).advance_width.round().max(1.0) as i32,
+                max_char_width: max_advance_width(&face, px),
+            }
+        }
         // The face is real but keeps no usable line metrics table: the
         // advances it does answer stay measured, and only the line height
         // falls back on the requested pixel height.

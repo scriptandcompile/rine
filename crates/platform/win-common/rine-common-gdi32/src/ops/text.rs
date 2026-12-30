@@ -300,6 +300,17 @@ mod tests {
             assert!(metrics.tm_descent >= 0);
             assert!(metrics.tm_ave_char_width > 0);
             assert!(metrics.tm_max_char_width >= metrics.tm_ave_char_width);
+            // Notepad splits its caret on the block's line-height: the
+            // ascent, descent and internal leading must add to tmHeight.
+            assert_eq!(
+                metrics.tm_height,
+                metrics.tm_ascent + metrics.tm_descent + metrics.tm_internal_leading,
+                "tmHeight {} does not split into ascent {} + descent {} + leading {}",
+                metrics.tm_height,
+                metrics.tm_ascent,
+                metrics.tm_descent,
+                metrics.tm_internal_leading,
+            );
 
             // A DC with no font selected answers zero flags, the same
             // default UI fallback the text entries already use.
