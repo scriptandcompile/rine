@@ -6,6 +6,7 @@ fn dc_lifecycle_cycles_create_draw_destroy_recreate() {
     // first failure; both arches run it through the loader.
     let expected = "\
 PASS: cycle one drew through window, memory, and paint DCs
+PASS: GetTextMetricsA answers the selected font and the default UI face
 PASS: released and foreign handles report documented failures
 PASS: drawing after ReleaseDC fails with ERROR_INVALID_HANDLE
 PASS: cycle two drew and destroyed exactly like cycle one

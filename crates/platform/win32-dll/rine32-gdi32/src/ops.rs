@@ -1,7 +1,7 @@
 use rine_common_gdi32 as common;
 use rine_types::errors::BOOL;
 use rine_types::strings::{LPCSTR, LPCWSTR};
-use rine_types::windows::{Rect, Size};
+use rine_types::windows::{Rect, Size, TextMetricA};
 
 /// Creates a memory device context (DC) compatible with the specified device.
 ///
@@ -951,30 +951,33 @@ pub unsafe extern "stdcall" fn GetTextCharset(_hdc: usize) -> i32 {
 /// Writes the metrics of the font a device context currently selects.
 ///
 /// # Arguments
-/// * `_hdc`: A handle to the device context whose font to measure.
-/// * `_text_metric`: A pointer to the caller's `TEXTMETRICA` block.
+/// * `hdc`: A handle to the device context whose font to measure.
+/// * `text_metric`: A pointer to the caller's `TEXTMETRICA` block.
 ///
 /// # Returns
-/// `BOOL::TRUE` when the metrics block is written; `BOOL::FALSE` on failure.
-/// This stub answers `BOOL::FALSE`.
+/// `BOOL::TRUE` when the metrics block is written; `BOOL::FALSE` when
+/// `hdc` is not a device context (`ERROR_INVALID_HANDLE`) or the block
+/// pointer is null (`ERROR_INVALID_PARAMETER`).
 ///
 /// # Safety
-/// The caller must pass a device context handle of the run and a writable
-/// `TEXTMETRICA` slot. The stub writes neither.
+/// The caller must pass a device context handle of the run and, when
+/// non-null, a writable `TEXTMETRICA` slot.
 ///
 /// # Notes
-/// Missing implementation features:
-/// - The run's logical-font seam carries the height, width, pitch, and
-///   family these metrics would report, but nothing maps them onto the full
-///   `TEXTMETRICA` layout yet.
-#[rine_dlls::stubbed]
+/// The line metrics come from the face the run resolved the DC's logical
+/// font onto — the same renderer `TextOut` and the extents ink with. The
+/// fields this slice leaves to its sibling slices — the widest glyph
+/// advance and the font fields the guest set in `CreateFont*` (weight,
+/// italic, pitch and family, charset) — carry zero values, so the block
+/// stays a consistent, fully written record, never an uninitialized box.
+#[rine_dlls::implemented]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "stdcall" fn GetTextMetricsA(
-    _hdc: usize,
-    _text_metric: *mut core::ffi::c_void,
+    hdc: usize,
+    text_metric: *mut core::ffi::c_void,
 ) -> BOOL {
-    common::get_text_metrics(_hdc)
+    common::get_text_metrics_a(hdc, text_metric as *mut TextMetricA)
 }
 
 /// Converts a logical point to device coordinates.

@@ -177,11 +177,175 @@ pub unsafe fn write_text_extent_point32(
     BOOL::TRUE
 }
 
+/// Composes the `TEXTMETRICA` block `GetTextMetricsA` writes from the
+/// same face [`text_out`] and the extents measure: the device context's
+/// own face answer for a selected font, and the default UI face when no
+/// font is selected — where Windows' font mapper answers the default
+/// face too.
+///
+/// # Arguments
+/// * `hdc`: A handle to a device context in the one DC table.
+///
+/// # Returns
+/// The whole block when `hdc` names a device context, or `None` when the
+/// handle is unknown. The block is never a partial write: the fields this
+/// slice cannot answer yet carry the record's own values, so a guest
+/// reading the box sees a consistent record, never uninitialized memory.
+///
+/// # Notes
+/// The measured half — height, ascent, descent, internal leading, average
+/// advance — comes from [`crate::fonts::text_metrics`]. Fixed values
+/// answer `tmFirstChar` 0x20, `tmLastChar` 0xFF, `tmDefaultChar` and
+/// `tmBreakChar` a space, `tmOverhang` 0, `tmDigitizedAspectX`/
+/// `tmDigitizedAspectY` 1, and `tmExternalLeading` 0. Fields left to
+/// sibling slices — the widest glyph advance, and the font fields the
+/// guest passed to `CreateFont*`: weight, italic, underlined, struck out,
+/// pitch and family, charset — carry zero values, so the box a guest
+/// reads is always fully written.
+pub fn get_text_metrics(state: &GdiState, hdc: usize) -> Option<TextMetricA> {
+    if !state.dcs.contains_key(&hdc) {
+        return None;
+    }
+
+    let metrics = crate::fonts::text_metrics(&selected_text_render(state, hdc));
+    Some(TextMetricA {
+        tm_height: metrics.height,
+        tm_ascent: metrics.ascent,
+        tm_descent: metrics.descent,
+        tm_internal_leading: metrics.leading,
+        tm_external_leading: 0,
+        tm_ave_char_width: metrics.average_char_width,
+        tm_max_char_width: 0,
+        tm_weight: 0,
+        tm_overhang: 0,
+        tm_digitized_aspect_x: 1,
+        tm_digitized_aspect_y: 1,
+        tm_first_char: b' ',
+        tm_last_char: 0xFF,
+        tm_default_char: b' ',
+        tm_break_char: b' ',
+        tm_italic: 0,
+        tm_underlined: 0,
+        tm_struck_out: 0,
+        tm_pitch_and_family: 0,
+        tm_char_set: 0,
+    })
+}
+
+/// Writes the `TEXTMETRICA` block into guest memory from the DC's face
+/// answer.
+///
+/// # Safety
+/// The caller must ensure that `text_metric` points to writable memory for
+/// a valid `TextMetricA` block, when non-null.
+pub unsafe fn write_text_metrics(
+    state: &GdiState,
+    hdc: usize,
+    text_metric: *mut TextMetricA,
+) -> BOOL {
+    if text_metric.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return BOOL::FALSE;
+    }
+
+    let Some(metrics) = get_text_metrics(state, hdc) else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return BOOL::FALSE;
+    };
+
+    unsafe {
+        (*text_metric) = metrics;
+    }
+
+    BOOL::TRUE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::GdiState;
 
+    #[test]
+    fn get_text_metrics_answers_the_default_ui_face_for_an_unselected_dc() {
+        // A device context that has never had a font selected still
+        // answers metrics: the default UI face, the same fallback the
+        // extent entries and `text_out` ink with.
+        let mut state = GdiState::default();
+        unsafe {
+            let dc = create_compatible_dc(&mut state, 0);
+            let metrics = get_text_metrics(&state, dc).expect("memory DC answers metrics");
+
+            assert!(metrics.tm_height > 0, "tmHeight {}", metrics.tm_height);
+            assert!(metrics.tm_ascent > 0);
+            assert!(metrics.tm_descent >= 0);
+            assert!(metrics.tm_ave_char_width > 0);
+
+            // The record's own values, never uninitialized memory.
+            assert_eq!(metrics.tm_first_char, b' ');
+            assert_eq!(metrics.tm_last_char, 0xFF);
+            assert_eq!(metrics.tm_default_char, b' ');
+            assert_eq!(metrics.tm_break_char, b' ');
+            assert_eq!(metrics.tm_overhang, 0);
+            assert_eq!(metrics.tm_digitized_aspect_x, 1);
+            assert_eq!(metrics.tm_digitized_aspect_y, 1);
+            assert_eq!(metrics.tm_external_leading, 0);
+        }
+    }
+
+    #[test]
+    fn get_text_metrics_follows_the_selected_font_and_the_extent_renderer() {
+        // One face answers all three halves: the metrics height agrees with
+        // the extent cy the same renderer measures for an empty string.
+        let mut state = GdiState::default();
+        unsafe {
+            let dc = acquire_window_dc(&mut state, 0x111, 60, 40);
+            let font = create_font(&mut state, -20, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, None);
+            select_object(&mut state, dc, font);
+
+            let metrics = get_text_metrics(&state, dc).expect("window DC answers metrics");
+            let extent = get_text_extent_point32(&state, dc, "").expect("measurable");
+            assert!(metrics.tm_height > 0);
+            assert!(
+                metrics.tm_ave_char_width > 0,
+                "the selected font averages a width"
+            );
+            assert_eq!(
+                metrics.tm_height, extent.cy,
+                "metrics height and extent cy disagree on one face"
+            );
+        }
+    }
+
+    #[test]
+    fn write_text_metrics_writes_the_block_and_reports_documented_failures() {
+        let mut state = GdiState::default();
+        unsafe {
+            let dc = acquire_window_dc(&mut state, 0x222, 60, 40);
+            let mut block = TextMetricA::default();
+            assert_eq!(write_text_metrics(&state, dc, &mut block), BOOL::TRUE);
+            assert!(block.tm_height > 0);
+            assert_eq!(block.tm_first_char, b' ');
+
+            // A handle that is not a device context, and a null block
+            // pointer, answer the documented failures with their errors.
+            assert_eq!(
+                write_text_metrics(&state, 0xDEADBEEF, &mut block),
+                BOOL::FALSE
+            );
+            assert_eq!(
+                rine_types::last_error::get_last_error(),
+                rine_types::errors::ERROR_INVALID_HANDLE
+            );
+            assert_eq!(
+                write_text_metrics(&state, dc, core::ptr::null_mut()),
+                BOOL::FALSE
+            );
+            assert_eq!(
+                rine_types::last_error::get_last_error(),
+                rine_types::errors::ERROR_INVALID_PARAMETER
+            );
+        }
+    }
     #[test]
     fn get_text_extent_point32_grows_with_selected_font_height() {
         let mut state = GdiState::default();

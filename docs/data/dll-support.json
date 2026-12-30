@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-30T02:25:38.217417+00:00",
+  "generatedAt": "2026-12-30T06:11:40.673428+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -508,12 +508,12 @@
         {
           "name": "GetTextMetricsA",
           "x64": {
-            "status": "stubbed",
+            "status": "implemented",
             "symbol": "ops::GetTextMetricsA",
             "source": "gdi32 - ops.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "implemented",
             "symbol": "ops::GetTextMetricsA",
             "source": "gdi32 - ops.rs"
           }
@@ -5416,15 +5416,15 @@
   "totals": {
     "functions": 412,
     "x64": {
-      "implemented": 159,
+      "implemented": 160,
       "partial": 201,
-      "stubbed": 46,
+      "stubbed": 45,
       "unimplemented": 6
     },
     "x86": {
-      "implemented": 158,
+      "implemented": 159,
       "partial": 207,
-      "stubbed": 46,
+      "stubbed": 45,
       "unimplemented": 1
     }
   }

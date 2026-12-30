@@ -1,6 +1,6 @@
 use rine_types::errors::BOOL;
 use rine_types::strings::{LPCSTR, LPCWSTR};
-use rine_types::windows::{Rect, Size};
+use rine_types::windows::{Rect, Size, TextMetricA};
 
 use crate::fonts::TextRender;
 use crate::objects::{Bitmap, Brush, DcKind, DeviceContext, Font, GdiObject, Pen};
@@ -37,11 +37,11 @@ pub use drawing::{
 pub use object_ops::{
     LogicalFontInfo, acquire_window_dc, create_compatible_bitmap, create_compatible_dc,
     create_font, create_font_a, create_font_w, create_pen, create_solid_brush, delete_dc,
-    delete_object, get_logical_font_info, get_stock_object, get_text_charset, get_text_metrics,
-    release_window_dc, release_window_device_contexts, select_object, set_bk_mode, set_map_mode,
+    delete_object, get_logical_font_info, get_stock_object, get_text_charset, release_window_dc,
+    release_window_device_contexts, select_object, set_bk_mode, set_map_mode,
 };
 pub use print_job::{abort_doc, end_doc, end_page, start_doc, start_page};
 pub use text::{
-    get_text_extent_point, get_text_extent_point_a, get_text_extent_point32, text_out,
-    write_text_extent_point32,
+    get_text_extent_point, get_text_extent_point_a, get_text_extent_point32, get_text_metrics,
+    text_out, write_text_extent_point32, write_text_metrics,
 };

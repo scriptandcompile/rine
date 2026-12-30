@@ -780,25 +780,6 @@ pub fn get_text_charset(hdc: usize) -> i32 {
     0
 }
 
-/// Writes the metrics of the font a device context currently selects
-/// (`GetTextMetricsA`).
-///
-/// # Arguments
-/// * `hdc` - A handle to the device context whose font to measure.
-///
-/// # Returns
-/// `BOOL::FALSE`, the Win32 failure value.
-///
-/// # Notes
-/// Missing implementation features:
-/// - The run's [`get_logical_font_info`] carries the height, width, pitch,
-///   and family the metrics block would report, but nothing maps them onto
-///   the full `TEXTMETRICA` layout yet, so the entry answers FALSE.
-pub fn get_text_metrics(hdc: usize) -> BOOL {
-    let _ = hdc;
-    BOOL::FALSE
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

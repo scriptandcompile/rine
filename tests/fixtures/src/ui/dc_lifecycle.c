@@ -69,6 +69,12 @@ int main(void) {
         puts("FAIL: TextOutA(first cycle)");
         return 1;
     }
+    TEXTMETRICA metrics;
+    if (!GetTextMetricsA(dc, &metrics) ||
+        metrics.tmHeight <= 0 || metrics.tmAscent <= 0 || metrics.tmAveCharWidth <= 0) {
+        puts("FAIL: GetTextMetricsA(selected font)");
+        return 1;
+    }
 
     HDC buffer = CreateCompatibleDC(dc);
     HBITMAP bitmap = CreateCompatibleBitmap(dc, 16, 16);
@@ -79,6 +85,15 @@ int main(void) {
     SelectObject(buffer, bitmap);
     if (!BitBlt(buffer, 0, 0, 16, 16, dc, 0, 0, SRCCOPY)) {
         puts("FAIL: memory-DC round trip(first cycle)");
+        return 1;
+    }
+
+    // A memory DC that never selects a font still gets a full block: the
+    // default UI face, never an uninitialized box.
+    TEXTMETRICA ui_metrics;
+    if (!GetTextMetricsA(buffer, &ui_metrics) ||
+        ui_metrics.tmHeight <= 0 || ui_metrics.tmAscent <= 0 || ui_metrics.tmAveCharWidth <= 0) {
+        puts("FAIL: GetTextMetricsA(no font selected)");
         return 1;
     }
 
@@ -96,6 +111,7 @@ int main(void) {
         return 1;
     }
     puts("PASS: cycle one drew through window, memory, and paint DCs");
+    puts("PASS: GetTextMetricsA answers the selected font and the default UI face");
 
     if (!DestroyWindow(first)) {
         puts("FAIL: DestroyWindow(first)");
@@ -134,6 +150,12 @@ int main(void) {
     if (GetTextExtentPoint32A(dc, kText, 5, &extent) != 0 ||
         GetLastError() != ERROR_INVALID_HANDLE) {
         puts("FAIL: GetTextExtentPoint32A(released DC) must fail with ERROR_INVALID_HANDLE");
+        return 1;
+    }
+    TEXTMETRICA stale_metrics;
+    if (GetTextMetricsA(dc, &stale_metrics) != 0 ||
+        GetLastError() != ERROR_INVALID_HANDLE) {
+        puts("FAIL: GetTextMetricsA(released DC) must fail with ERROR_INVALID_HANDLE");
         return 1;
     }
     // EndPaint with the destroyed window's paint struct: its session is gone
@@ -175,6 +197,14 @@ int main(void) {
     }
     if (!TextOutA(dc2, 10, 10, kText, 5)) {
         puts("FAIL: TextOutA(second cycle)");
+        return 1;
+    }
+    // The block pointer's own failure: a null block answers FALSE with
+    // ERROR_INVALID_PARAMETER, like the extent entries'.
+    SetLastError(0);
+    if (GetTextMetricsA(dc2, NULL) != 0 ||
+        GetLastError() != ERROR_INVALID_PARAMETER) {
+        puts("FAIL: GetTextMetricsA(null block) must fail with ERROR_INVALID_PARAMETER");
         return 1;
     }
     HDC buffer2 = CreateCompatibleDC(dc2);

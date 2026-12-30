@@ -8,7 +8,7 @@
 
 use rine_types::errors::BOOL;
 use rine_types::strings::{LPCSTR, LPCWSTR};
-use rine_types::windows::{Rect, Size};
+use rine_types::windows::{Rect, Size, TextMetricA};
 
 use crate::ops::{self, LogicalFontInfo};
 use crate::state::with_gdi_state;
@@ -231,4 +231,10 @@ pub unsafe fn get_text_extent_point32(hdc: usize, text: &str, size: *mut Size) -
 /// See [`ops::get_text_extent_point_a`]: `size` must be null or writable.
 pub unsafe fn get_text_extent_point_a(hdc: usize, text: &str, size: *mut Size) -> BOOL {
     with_gdi_state(|state| ops::get_text_extent_point_a(state, hdc, text, size))
+}
+
+/// # Safety
+/// See [`ops::write_text_metrics`]: `text_metric` must be null or writable.
+pub unsafe fn get_text_metrics_a(hdc: usize, text_metric: *mut TextMetricA) -> BOOL {
+    with_gdi_state(|state| ops::write_text_metrics(state, hdc, text_metric))
 }
