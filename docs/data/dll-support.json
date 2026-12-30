@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-30T02:13:36.353487+00:00",
+  "generatedAt": "2026-12-30T02:25:38.217417+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -133,7 +133,7 @@
     },
     {
       "name": "comdlg32.dll",
-      "functionCount": 6,
+      "functionCount": 8,
       "functions": [
         {
           "name": "CommDlgExtendedError",
@@ -146,6 +146,19 @@
             "status": "partial",
             "symbol": "error::CommDlgExtendedError",
             "source": "comdlg32 - error.rs"
+          }
+        },
+        {
+          "name": "FindTextA",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "find_setup::FindTextA",
+            "source": "comdlg32 - find_setup.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "find_setup::FindTextA",
+            "source": "comdlg32 - find_setup.rs"
           }
         },
         {
@@ -212,12 +225,25 @@
             "symbol": "save::GetSaveFileNameW",
             "source": "comdlg32 - save.rs"
           }
+        },
+        {
+          "name": "PageSetupDlgA",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "find_setup::PageSetupDlgA",
+            "source": "comdlg32 - find_setup.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "find_setup::PageSetupDlgA",
+            "source": "comdlg32 - find_setup.rs"
+          }
         }
       ]
     },
     {
       "name": "gdi32.dll",
-      "functionCount": 25,
+      "functionCount": 33,
       "functions": [
         {
           "name": "AbortDoc",
@@ -268,6 +294,19 @@
           "x86": {
             "status": "implemented",
             "symbol": "ops::CreateCompatibleDC",
+            "source": "gdi32 - ops.rs"
+          }
+        },
+        {
+          "name": "CreateDCA",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "ops::CreateDCA",
+            "source": "gdi32 - ops.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "ops::CreateDCA",
             "source": "gdi32 - ops.rs"
           }
         },
@@ -376,6 +415,19 @@
           }
         },
         {
+          "name": "GetDeviceCaps",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "ops::GetDeviceCaps",
+            "source": "gdi32 - ops.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "ops::GetDeviceCaps",
+            "source": "gdi32 - ops.rs"
+          }
+        },
+        {
           "name": "GetStockObject",
           "x64": {
             "status": "implemented",
@@ -385,6 +437,19 @@
           "x86": {
             "status": "implemented",
             "symbol": "ops::GetStockObject",
+            "source": "gdi32 - ops.rs"
+          }
+        },
+        {
+          "name": "GetTextCharset",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "ops::GetTextCharset",
+            "source": "gdi32 - ops.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "ops::GetTextCharset",
             "source": "gdi32 - ops.rs"
           }
         },
@@ -441,6 +506,32 @@
           }
         },
         {
+          "name": "GetTextMetricsA",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "ops::GetTextMetricsA",
+            "source": "gdi32 - ops.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "ops::GetTextMetricsA",
+            "source": "gdi32 - ops.rs"
+          }
+        },
+        {
+          "name": "LPtoDP",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "ops::LPtoDP",
+            "source": "gdi32 - ops.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "ops::LPtoDP",
+            "source": "gdi32 - ops.rs"
+          }
+        },
+        {
           "name": "SelectObject",
           "x64": {
             "status": "implemented",
@@ -450,6 +541,19 @@
           "x86": {
             "status": "implemented",
             "symbol": "ops::SelectObject",
+            "source": "gdi32 - ops.rs"
+          }
+        },
+        {
+          "name": "SetAbortProc",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "ops::SetAbortProc",
+            "source": "gdi32 - ops.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "ops::SetAbortProc",
             "source": "gdi32 - ops.rs"
           }
         },
@@ -476,6 +580,32 @@
           "x86": {
             "status": "partial",
             "symbol": "ops::SetMapMode",
+            "source": "gdi32 - ops.rs"
+          }
+        },
+        {
+          "name": "SetViewportExtEx",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "ops::SetViewportExtEx",
+            "source": "gdi32 - ops.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "ops::SetViewportExtEx",
+            "source": "gdi32 - ops.rs"
+          }
+        },
+        {
+          "name": "SetWindowExtEx",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "ops::SetWindowExtEx",
+            "source": "gdi32 - ops.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "ops::SetWindowExtEx",
             "source": "gdi32 - ops.rs"
           }
         },
@@ -4095,7 +4225,7 @@
     },
     {
       "name": "user32.dll",
-      "functionCount": 89,
+      "functionCount": 91,
       "functions": [
         {
           "name": "BeginPaint",
@@ -5164,6 +5294,19 @@
           }
         },
         {
+          "name": "TabbedTextOutA",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "text_output::TabbedTextOutA",
+            "source": "user32 - text_output.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "text_output::TabbedTextOutA",
+            "source": "user32 - text_output.rs"
+          }
+        },
+        {
           "name": "TranslateAcceleratorA",
           "x64": {
             "status": "partial",
@@ -5242,6 +5385,19 @@
           }
         },
         {
+          "name": "WinHelpA",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "help::WinHelpA",
+            "source": "user32 - help.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "help::WinHelpA",
+            "source": "user32 - help.rs"
+          }
+        },
+        {
           "name": "wsprintfA",
           "x64": {
             "status": "partial",
@@ -5258,17 +5414,17 @@
     }
   ],
   "totals": {
-    "functions": 400,
+    "functions": 412,
     "x64": {
       "implemented": 159,
       "partial": 201,
-      "stubbed": 34,
+      "stubbed": 46,
       "unimplemented": 6
     },
     "x86": {
       "implemented": 158,
       "partial": 207,
-      "stubbed": 34,
+      "stubbed": 46,
       "unimplemented": 1
     }
   }

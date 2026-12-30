@@ -869,3 +869,225 @@ pub unsafe extern "stdcall" fn EndDoc(_hdc: usize) -> i32 {
 pub unsafe extern "stdcall" fn AbortDoc(_hdc: usize) -> i32 {
     common::abort_doc(_hdc)
 }
+
+/// Creates the device context named by a device driver.
+///
+/// # Arguments
+/// * `_driver`: The driver to create the DC through; a print path names the spool driver.
+/// * `_device`: The device the win.ini `device` value names.
+/// * `_output`: The port or output file the driver would write to.
+/// * `_dev_mode`: A pointer to a `DEVMODE` block picking the printer's settings.
+///
+/// # Returns
+/// A handle to the created device context; `0` (NULL) on failure. This stub
+/// answers 0.
+///
+/// # Safety
+/// The caller must pass valid null-terminated strings and a valid `DEVMODE`
+/// pointer. The stub reads none.
+///
+/// # Notes
+/// Missing implementation features:
+/// - No device driver is mounted, so every creation answers NULL and the
+///   guest's print path fails at its first step.
+#[rine_dlls::stubbed]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn CreateDCA(
+    _driver: LPCSTR,
+    _device: LPCSTR,
+    _output: LPCSTR,
+    _dev_mode: *mut core::ffi::c_void,
+) -> usize {
+    common::create_dc_a(_driver, _device, _output, _dev_mode)
+}
+
+/// Reports a capability of the device behind a device context.
+///
+/// # Arguments
+/// * `_hdc`: A handle to the device context to query.
+/// * `_index`: The capability index to report.
+///
+/// # Returns
+/// The capability value. Most indices answer `0` only as a value; this stub
+/// answers 0.
+///
+/// # Safety
+/// The caller must pass a device context handle of the run.
+///
+/// # Notes
+/// Missing implementation features:
+/// - `CreateDCA` answers NULL, so the query never meets a printer whose
+///   capabilities it could report.
+#[rine_dlls::stubbed]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn GetDeviceCaps(_hdc: usize, _index: i32) -> i32 {
+    common::get_device_caps(_hdc, _index)
+}
+
+/// Reports the charset of the font a device context currently selects.
+///
+/// # Arguments
+/// * `_hdc`: A handle to the device context whose font to report.
+///
+/// # Returns
+/// The charset value. This stub answers 0, a charset index's failure value.
+///
+/// # Safety
+/// The caller must pass a device context handle created by this runtime.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The run resolves a logical font onto a host face but does not carry a
+///   charset through to this entry.
+#[rine_dlls::stubbed]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn GetTextCharset(_hdc: usize) -> i32 {
+    common::get_text_charset(_hdc)
+}
+
+/// Writes the metrics of the font a device context currently selects.
+///
+/// # Arguments
+/// * `_hdc`: A handle to the device context whose font to measure.
+/// * `_text_metric`: A pointer to the caller's `TEXTMETRICA` block.
+///
+/// # Returns
+/// `BOOL::TRUE` when the metrics block is written; `BOOL::FALSE` on failure.
+/// This stub answers `BOOL::FALSE`.
+///
+/// # Safety
+/// The caller must pass a device context handle of the run and a writable
+/// `TEXTMETRICA` slot. The stub writes neither.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The run's logical-font seam carries the height, width, pitch, and
+///   family these metrics would report, but nothing maps them onto the full
+///   `TEXTMETRICA` layout yet.
+#[rine_dlls::stubbed]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn GetTextMetricsA(
+    _hdc: usize,
+    _text_metric: *mut core::ffi::c_void,
+) -> BOOL {
+    common::get_text_metrics(_hdc)
+}
+
+/// Converts a logical point to device coordinates.
+///
+/// # Arguments
+/// * `_hdc`: A handle to the device context whose transform applies.
+/// * `_point`: A pointer to the caller's `POINT`, converted in place.
+///
+/// # Returns
+/// The conversion result. This stub answers 0, the Win32 failure value.
+///
+/// # Safety
+/// The caller must pass a device context handle of the run and a readable
+/// and writable `POINT`. The stub touches neither.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The run draws one screen whose map modes it does not let a driver
+///   change, so the entry has no device transform to apply.
+#[rine_dlls::stubbed]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn LPtoDP(_hdc: usize, _point: *mut core::ffi::c_void) -> i32 {
+    common::lp_to_dp(_hdc)
+}
+
+/// Hands the print job its abort hook.
+///
+/// # Arguments
+/// * `_hdc`: A handle to the print job's device context.
+/// * `_abort_proc`: The procedure the spool would call between output records.
+///
+/// # Returns
+/// `SP_ERROR` (0) or better on success. This stub answers 0.
+///
+/// # Safety
+/// The caller must pass a device context handle naming a started job.
+///
+/// # Notes
+/// Missing implementation features:
+/// - `StartDoc` answers 0, so the abort entry has no job to hook, and no
+///   print spool would call the hook back.
+#[rine_dlls::stubbed]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn SetAbortProc(
+    _hdc: usize,
+    _abort_proc: *mut core::ffi::c_void,
+) -> i32 {
+    common::set_abort_proc(_hdc)
+}
+
+/// Sets the viewport extent, reporting the previous extent's size back.
+///
+/// # Arguments
+/// * `_hdc`: A handle to the device context whose viewport is set.
+/// * `_x`: The new viewport extent's width.
+/// * `_y`: The new viewport extent's height.
+/// * `_size`: A pointer that receives the previous extent, or NULL.
+///
+/// # Returns
+/// `BOOL::TRUE` when the extent changes and the report is written;
+/// `BOOL::FALSE` on failure. This stub answers `BOOL::FALSE`.
+///
+/// # Safety
+/// The caller must pass a device context handle of the run and, for a
+/// non-NULL report, a writable `SIZE`. The stub writes neither.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The run draws one screen whose viewport extents no caller changes.
+#[rine_dlls::stubbed]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn SetViewportExtEx(
+    _hdc: usize,
+    _x: i32,
+    _y: i32,
+    _size: *mut core::ffi::c_void,
+) -> BOOL {
+    let _ = (_x, _y, _size);
+    common::set_viewport_ext_ex(_hdc)
+}
+
+/// Sets the window extent, reporting the previous extent's size back.
+///
+/// # Arguments
+/// * `_hdc`: A handle to the device context whose window extent is set.
+/// * `_x`: The new window extent's width.
+/// * `_y`: The new window extent's height.
+/// * `_size`: A pointer that receives the previous extent, or NULL.
+///
+/// # Returns
+/// `BOOL::TRUE` when the extent changes and the report is written;
+/// `BOOL::FALSE` on failure. This stub answers `BOOL::FALSE`.
+///
+/// # Safety
+/// The caller must pass a device context handle of the run and, for a
+/// non-NULL report, a writable `SIZE`. The stub writes neither.
+///
+/// # Notes
+/// Missing implementation features:
+/// - See `SetViewportExtEx`: no map-mode seam lets a caller widen the
+///   window extent.
+#[rine_dlls::stubbed]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn SetWindowExtEx(
+    _hdc: usize,
+    _x: i32,
+    _y: i32,
+    _size: *mut core::ffi::c_void,
+) -> BOOL {
+    let _ = (_x, _y, _size);
+    common::set_window_ext_ex(_hdc)
+}

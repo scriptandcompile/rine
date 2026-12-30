@@ -8,6 +8,7 @@ use crate::state::{GdiState, object_selected_by_any_dc, with_selected_bitmap_mut
 use crate::telemetry::{notify_bitmap_alloc, notify_bitmap_free};
 
 mod constants;
+mod dc_setup;
 mod drawing;
 mod object_ops;
 mod print_job;
@@ -26,6 +27,9 @@ pub use constants::{
 };
 use constants::{is_valid_bk_mode, is_valid_map_mode, stock_object_for_index};
 
+pub use dc_setup::{
+    create_dc_a, get_device_caps, lp_to_dp, set_abort_proc, set_viewport_ext_ex, set_window_ext_ex,
+};
 pub use drawing::{
     bit_blt, blit_window_surface, ensure_window_surface, fill_window_surface, frame_dc,
     frame_window_surface, release_window_surface, text_on_window_surface, window_surface_pixels,
@@ -33,8 +37,8 @@ pub use drawing::{
 pub use object_ops::{
     LogicalFontInfo, acquire_window_dc, create_compatible_bitmap, create_compatible_dc,
     create_font, create_font_a, create_font_w, create_pen, create_solid_brush, delete_dc,
-    delete_object, get_logical_font_info, get_stock_object, release_window_dc,
-    release_window_device_contexts, select_object, set_bk_mode, set_map_mode,
+    delete_object, get_logical_font_info, get_stock_object, get_text_charset, get_text_metrics,
+    release_window_dc, release_window_device_contexts, select_object, set_bk_mode, set_map_mode,
 };
 pub use print_job::{abort_doc, end_doc, end_page, start_doc, start_page};
 pub use text::{

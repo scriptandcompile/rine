@@ -1,5 +1,6 @@
 pub mod env_policy;
 pub mod error;
+pub mod find_setup;
 pub mod open;
 pub mod pick;
 pub mod save;

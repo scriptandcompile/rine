@@ -1,6 +1,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 pub mod error;
+pub mod find_setup;
 pub mod open;
 pub mod save;
 pub mod title;

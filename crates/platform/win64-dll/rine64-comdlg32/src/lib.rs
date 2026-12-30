@@ -1,6 +1,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 mod error;
+mod find_setup;
 mod open;
 mod save;
 mod title;

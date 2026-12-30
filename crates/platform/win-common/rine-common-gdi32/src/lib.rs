@@ -41,6 +41,8 @@ pub use ops::{
     BLACK_BRUSH, BLACK_PEN, DC_BRUSH, DC_PEN, DKGRAY_BRUSH, GRAY_BRUSH, HOLLOW_BRUSH, LTGRAY_BRUSH,
     LogicalFontInfo, MM_ANISOTROPIC, MM_HIENGLISH, MM_HIMETRIC, MM_ISOTROPIC, MM_LOENGLISH,
     MM_LOMETRIC, MM_TEXT, MM_TWIPS, NULL_BRUSH, NULL_PEN, OPAQUE, SRCCOPY, TRANSPARENT,
-    WHITE_BRUSH, WHITE_PEN, abort_doc, end_doc, end_page, start_doc, start_page,
+    WHITE_BRUSH, WHITE_PEN, abort_doc, create_dc_a, end_doc, end_page, get_device_caps,
+    get_text_charset, get_text_metrics, lp_to_dp, set_abort_proc, set_viewport_ext_ex,
+    set_window_ext_ex, start_doc, start_page,
 };
 pub use state::{GDI_HANDLE_BASE, GdiState, host_gdi_state_cell};

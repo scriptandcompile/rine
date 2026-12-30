@@ -20,6 +20,7 @@ pub mod device_context;
 pub mod dialogs;
 pub mod focus;
 pub mod format;
+pub mod help;
 pub mod icon;
 pub mod menu;
 pub mod message_queue;
@@ -28,6 +29,7 @@ pub(crate) mod queue_core;
 pub mod sound;
 pub mod string_resource;
 pub mod system_metrics;
+pub mod text_output;
 pub mod window_lifecycle;
 pub mod window_long;
 pub mod window_text;
@@ -36,11 +38,13 @@ pub use char_navigation::{char_next_a, char_prev_a};
 pub use class_registration::unregister_class;
 pub use device_context::{begin_paint, end_paint, get_dc, get_window_dc, release_dc};
 pub use focus::{get_focus, get_last_active_popup, set_focus, set_foreground_window};
+pub use help::win_help;
 pub use message_queue::{
     def_window_proc, dispatch_message, get_message, is_dialog_message, peek_message, post_message,
     post_quit_message, send_message, translate_message,
 };
 pub use message_registration::register_window_message;
+pub use text_output::tabbed_text_out;
 pub use window_lifecycle::{
     child_window_from_point, create_window, destroy_window, enable_window, get_client_rect,
     invalidate_rect, is_iconic, move_window, screen_to_client, set_window_control_id, show_window,
