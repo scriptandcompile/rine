@@ -31,8 +31,7 @@
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
-| R14 | **GDI drawing surface** — real object semantics and pixels on the DC's surface, and the GDI text metrics under `EDIT`/`STATIC` | `crates/platform/win-common/rine-common-gdi32` + the `win{32,64}-gdi32` adapters, conformance baselines | — | land the stock-object and blit slices so `GetStockObject` crosses on a real answer; issue #117 carries the design |
-| R12 | **Golden-standard visual harness** — golden-image regression of control drawing against pinned canonical environments | new `crates/rine-test-utils`, `crates/platform/win-common/rine-common-user32` composition, `tests/goldens/` | R14's pixels | transfer the branch's self-contained scaffolding; issue #115 carries the design |
+| R12 | **Golden-standard visual harness** — golden-image regression of control drawing against pinned canonical environments | new `crates/rine-test-utils`, `crates/platform/win-common/rine-common-user32` composition, `tests/goldens/` | — | transfer the branch's self-contained scaffolding; issue #115 carries the design |
 | R13 | **MSI installer scope for configuration** — one config base per installed package, per-executable overrides, direct-run behavior unchanged | `crates/rine-types` config scope keys, runtime config load/merge, registry + WIN.INI paths, `rine-config` | — | land scope primitives and identity resolution; issue #116 carries the design |
 
 Coverage picks come from two directions, and a track aimed at either
@@ -51,27 +50,6 @@ objective gets a row when it is opened:
 The matrix names the tracks; the briefs carry their designs. Pick up a
 track by checking what the code answers today — status lives in the code
 and the issues, not in this file.
-
-### R14 — GDI drawing surface
-
-Opened as #117. The differential lane's only live non-environmental
-divergence is a GDI one: the `fallback_stub` case exits 134 on rine where
-wine exits 0, and its boot-level report crosses `GDI32.dll!GetStockObject`
-on a `stubbed` import row (`conformance/RESULTS.md`). gdi32 answers 18
-exports per arch today — 6 implemented, 12 partial — and every drawing and
-text entry sits in the partials: `GetStockObject`, `BitBlt`, `CreatePen`,
-the compatible-DC/bitmap pair, `CreateFont`, the `GetTextExtentPoint*`
-family at `crates/platform/win64-dll/rine64-gdi32/src/ops.rs`. Phases, in
-dependency order: stock-object answers first, so the import row crosses on
-a real answer instead of the fallback stub's; then the `BitBlt` raster path
-and pen/brush select semantics over `surface.rs`, which puts real pixels in
-a standard program's client area and is what R12's goldens capture; then
-the text-metrics seam feeding user32's `EDIT`/`STATIC` drawing. R12's
-"Blocked by" waits on this track's pixels, not the other way round; the
-`fallback_stub` case's `exit` entry stays pinned while the run still
-forces the fallback stub through its config (issue #32 owns that
-disposition story). Metafiles, printing DCs, palettes, regions, and font
-enumeration beyond metrics stay differential-lane picks.
 
 ### R12 — Golden-standard visual harness
 
