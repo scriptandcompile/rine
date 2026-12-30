@@ -1173,8 +1173,8 @@ mod tests {
         // is a window surface or the bitmap selected into a memory DC
         // (issue #119).
         let cases = [
-            (PATCOPY, 0xFF00_BB00),     // the brush lands as the pattern
-            (MERGECOPY, 0xFF00_0000),   // green & blue source = black
+            (PATCOPY, 0xFF00_BB00),   // the brush lands as the pattern
+            (MERGECOPY, 0xFF00_0000), // green & blue source = black
             (PATPAINT, 0xFF00_BB00),  // green | !white = green
             (PATINVERT, 0xFFFF_44FF), // white ^ green = the channels inverted
         ];

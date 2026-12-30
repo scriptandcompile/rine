@@ -110,7 +110,8 @@ fn draw_control(top_level_hwnd: usize, child: &WindowState) {
 
     if !child.title.is_empty() {
         let render = control_text_render(child.hwnd);
-        let (text_x, text_y) = control_text_position(&child.class_name, child.style, &area, &render, &child.title);
+        let (text_x, text_y) =
+            control_text_position(&child.class_name, child.style, &area, &render, &child.title);
         text_on_window_surface(top_level_hwnd, text_x, text_y, &child.title, &render);
     }
 }
@@ -366,10 +367,7 @@ mod tests {
         state
     }
 
-    fn ink_bounds(
-        frame: &ComposedFrame,
-        area: (i32, i32, i32, i32),
-    ) -> (i32, i32, i32, i32) {
+    fn ink_bounds(frame: &ComposedFrame, area: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
         let (left, top, right, bottom) = area;
         let mut min_x = i32::MAX;
         let mut min_y = i32::MAX;
@@ -400,7 +398,10 @@ mod tests {
         assert_eq!(render.face_name.as_deref(), Some("MS Shell Dlg"));
         assert_eq!(render.height, 11);
         assert_eq!(render.weight, 400);
-        assert_eq!(render.pitch, 0x22, "FF_SWISS | VARIABLE_PITCH from the stock record");
+        assert_eq!(
+            render.pitch, 0x22,
+            "FF_SWISS | VARIABLE_PITCH from the stock record"
+        );
     }
 
     #[test]

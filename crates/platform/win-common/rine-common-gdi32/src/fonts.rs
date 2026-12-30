@@ -130,20 +130,24 @@ pub struct FaceMetrics {
 /// parameters.
 pub fn text_metrics(render: &TextRender) -> FaceMetrics {
     let px = render.pixel_height();
-    let face =
-        match face_for(render.face_name.clone(), render.weight, render.italic, render.pitch) {
-            Some(face) => face,
-            None => {
-                let height = px as i32;
-                return FaceMetrics {
-                    average_char_width: (height / 2).max(1),
-                    height,
-                    ascent: height,
-                    descent: 0,
-                    leading: 0,
-                };
-            }
-        };
+    let face = match face_for(
+        render.face_name.clone(),
+        render.weight,
+        render.italic,
+        render.pitch,
+    ) {
+        Some(face) => face,
+        None => {
+            let height = px as i32;
+            return FaceMetrics {
+                average_char_width: (height / 2).max(1),
+                height,
+                ascent: height,
+                descent: 0,
+                leading: 0,
+            };
+        }
+    };
 
     match face.horizontal_line_metrics(px) {
         Some(metrics) => FaceMetrics {
@@ -153,11 +157,7 @@ pub fn text_metrics(render: &TextRender) -> FaceMetrics {
             leading: (metrics.new_line_size - metrics.ascent - metrics.descent)
                 .max(0.0)
                 .round() as i32,
-            average_char_width: face
-                .metrics('n', px)
-                .advance_width
-                .round()
-                .max(1.0) as i32,
+            average_char_width: face.metrics('n', px).advance_width.round().max(1.0) as i32,
         },
         None => FaceMetrics {
             height: px as i32,
@@ -178,11 +178,15 @@ pub fn text_metrics(render: &TextRender) -> FaceMetrics {
 /// font height.
 pub fn measure_text(render: &TextRender, text: &str) -> Size {
     let px = render.pixel_height();
-    let face =
-        match face_for(render.face_name.clone(), render.weight, render.italic, render.pitch) {
-            Some(face) => face,
-            None => return fallback_metrics(px as i32, text),
-        };
+    let face = match face_for(
+        render.face_name.clone(),
+        render.weight,
+        render.italic,
+        render.pitch,
+    ) {
+        Some(face) => face,
+        None => return fallback_metrics(px as i32, text),
+    };
 
     let advance = layout_advances(&face, px, text);
 
@@ -233,7 +237,12 @@ pub(crate) fn rasterize_text(
     text: &str,
 ) -> Option<Vec<RasterizedGlyph>> {
     let px = render.pixel_height();
-    let face = face_for(render.face_name.clone(), render.weight, render.italic, render.pitch)?;
+    let face = face_for(
+        render.face_name.clone(),
+        render.weight,
+        render.italic,
+        render.pitch,
+    )?;
 
     // First pass: the same advance walk `measure_text` sums, recording each
     // glyph's pen position.
@@ -500,7 +509,10 @@ mod tests {
             pitch_and_family: 0x0031, // FF_MODERN | FIXED_PITCH
         };
         let render = TextRender::from_logical_font(&fixed);
-        assert_eq!(render.pitch & TextRender::PITCH_FIXED, TextRender::PITCH_FIXED);
+        assert_eq!(
+            render.pitch & TextRender::PITCH_FIXED,
+            TextRender::PITCH_FIXED
+        );
         let metrics = text_metrics(&render);
         assert!(metrics.average_char_width > 0);
         assert!(host_face_name(Some("Courier"), 400, false, render.pitch).is_some());
