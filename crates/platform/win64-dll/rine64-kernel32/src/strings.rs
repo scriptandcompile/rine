@@ -42,11 +42,11 @@ pub unsafe extern "win64" fn lstrlenA(lpString: LPCSTR) -> u32 {
 #[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn lstrcmpa(lpstring1: LPCSTR, lpstring2: LPCSTR) -> i32 {
+pub unsafe extern "win64" fn lstrcmpA(lpstring1: LPCSTR, lpstring2: LPCSTR) -> i32 {
     common::lstrcmpa(lpstring1, lpstring2)
 }
 
-/// A case-insensitive version of `lstrcmpa` that handles null pointers by treating them as empty strings.
+/// A case-insensitive version of `lstrcmpA` that handles null pointers by treating them as empty strings.
 ///
 /// # Arguments
 /// * `lpstring1` - A pointer to the first null-terminated string. Can be null, in which case it is treated as an empty string.

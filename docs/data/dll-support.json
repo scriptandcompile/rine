@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-30T01:44:08.878749+00:00",
+  "generatedAt": "2026-12-30T02:13:36.353487+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -2839,15 +2839,15 @@
           }
         },
         {
-          "name": "lstrcmpa",
+          "name": "lstrcmpA",
           "x64": {
             "status": "partial",
-            "symbol": "strings::lstrcmpa",
+            "symbol": "strings::lstrcmpA",
             "source": "kernel32 - strings.rs"
           },
           "x86": {
             "status": "partial",
-            "symbol": "strings::lstrcmpa",
+            "symbol": "strings::lstrcmpA",
             "source": "kernel32 - strings.rs"
           }
         },
