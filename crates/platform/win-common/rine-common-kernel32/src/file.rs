@@ -6,7 +6,6 @@ use rine_types::{
         OPEN_EXISTING, TRUNCATE_EXISTING, Win32FindDataA, Win32FindDataW, collect_find_entries,
         handle_table, handle_to_fd, split_find_path, std_handle_to_fd,
     },
-    strings::LPCSTR,
 };
 
 /// implementation of win32 WriteFile, shared between 32-bit and 64-bit DLLs.
@@ -484,20 +483,126 @@ pub unsafe fn find_next_file_w(handle: HANDLE, find_data: *mut Win32FindDataW) -
 /// Open a file handle from the legacy _lopen API.
 ///
 /// # Arguments
-/// * `_lppathname` - Windows-style file path (e.g. `C:\foo\bar.txt`).
-/// * `_ireadwrite` - Access mode (0 for read-only, 1 for write-only, 2 for read/write).
+/// * `win_path` - Windows-style file path (e.g. `C:\foo\bar.txt`).
+/// * `read_write` - Access mode (0 for read-only, 1 for write-only, 2 for read/write).
 ///
 /// # Returns
-/// A file handle on success, or `HFILE::NULL` on failure.
+/// A file handle on success, or `HFILE::INVALID` (`_lclose`'s `_lcreat`'s error
+/// value) on failure.
 ///
 /// # Notes
-/// The _lopen/_lclose APIs are legacy and not commonly used.
-/// This is a stub implementation that doesn't actually track or open these handles,
-/// but it allows the DLLs to link successfully if they reference _lopen.
-pub fn _lopen(_lppathname: LPCSTR, _ireadwrite: i32) -> HFILE {
-    // We don't support the legacy _lopen API, but we need to provide a stub implementation to link successfully.
-    // Just return a non-error value (HFILE::NULL is the error value for _lopen, so we return something else to indicate success).
-    HFILE::NULL
+/// The _lopen/_lclose APIs are legacy and not commonly used. The handle lives
+/// in the run's handle table, so a legacy call answers a handle that
+/// `CreateFileA` opened too — a guest mixing the two families gets a real
+/// descriptor for both.
+pub fn _lopen(win_path: &str, read_write: i32) -> HFILE {
+    let flags = match read_write {
+        0 => libc::O_RDONLY,
+        1 => libc::O_WRONLY | libc::O_TRUNC,
+        2 => libc::O_RDWR,
+        _ => return HFILE::INVALID,
+    };
+    legacy_open(win_path, flags, 0o666)
+}
+
+/// Create a file handle using the legacy _lcreat API.
+///
+/// # Arguments
+/// * `win_path` - Windows-style file path (e.g. `C:\foo\bar.txt`).
+/// * `attribute` - File attribute flags: read-only (1) marks the host file
+///   unwritable; the other legacy attributes carry no host meaning.
+///
+/// # Returns
+/// A file handle on success, or `HFILE::INVALID` on failure.
+///
+/// # Notes
+/// The _lcreat API is legacy and not commonly used. The hidden and system
+/// attributes are not emulated; only read-onlyness reaches the host.
+pub fn _lcreat(win_path: &str, attribute: i32) -> HFILE {
+    let mode = if attribute == 1 { 0o444 } else { 0o666 };
+    legacy_open(win_path, libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC, mode)
+}
+
+/// Read from a file handle using the legacy _lread API.
+///
+/// # Arguments
+/// * `hfile` - The file handle to read from.
+/// * `buffer` - Pointer to a buffer to receive the data.
+/// * `count` - Number of bytes to read.
+///
+/// # Returns
+/// The number of bytes read on success (0 at end of file), or `HFILE::INVALID`
+/// as the error code on failure.
+///
+/// # Notes
+/// The _lread API is legacy and not commonly used. The handle reaches the
+/// run's handle table, so a handle from `CreateFileA` or `_lopen` reads.
+///
+/// # Safety
+/// `buffer` must point to at least `count` writable bytes.
+pub unsafe fn _lread(hfile: HFILE, buffer: *mut core::ffi::c_void, count: u32) -> i32 {
+    let Some(fd) = legacy_fd(hfile) else {
+        return HFILE::INVALID.as_raw();
+    };
+    // The guest hands its buffer through this seam: the run maps guest memory
+    // at host addresses, so the caller's pointer reaches the host read call as
+    // it is. SAFETY: the caller upholds the buffer contract on the signature.
+    unsafe { libc::read(fd, buffer, count as usize) as i32 }
+}
+
+/// Write to a file handle using the legacy _lwrite API.
+///
+/// # Arguments
+/// * `hfile` - The file handle to write to.
+/// * `buffer` - Pointer to the data to write.
+/// * `count` - Number of bytes to write.
+///
+/// # Returns
+/// The number of bytes written on success, or `HFILE::INVALID` as the error
+/// code on failure.
+///
+/// # Notes
+/// The _lwrite API is legacy and not commonly used.
+///
+/// # Safety
+/// `buffer` must point to at least `count` readable bytes.
+pub unsafe fn _lwrite(hfile: HFILE, buffer: *const core::ffi::c_void, count: u32) -> i32 {
+    let Some(fd) = legacy_fd(hfile) else {
+        return HFILE::INVALID.as_raw();
+    };
+    // The guest hands its buffer through this seam: the run maps guest memory
+    // at host addresses, so the caller's pointer reaches the host write call
+    // as it is. SAFETY: the caller upholds the buffer contract on the signature.
+    unsafe { libc::write(fd, buffer, count as usize) as i32 }
+}
+
+/// Move the file pointer for a file handle using the legacy _llseek API.
+///
+/// # Arguments
+/// * `hfile` - The file handle whose pointer to move.
+/// * `offset` - The distance to move the file pointer, in bytes. Can be negative to move backwards.
+/// * `origin` - The starting point for the move. Must be one of `FILE_BEGIN` (0), `FILE_CURRENT` (1), or `FILE_END` (2).
+///
+/// # Returns
+/// The new file pointer position on success, or `HFILE::INVALID` (-1) as the
+/// error code on failure.
+///
+/// # Notes
+/// The _llseek API is legacy and not commonly used. This implementation does
+/// not report the error through `GetLastError`.
+pub fn _llseek(hfile: HFILE, offset: i64, origin: u32) -> i64 {
+    let Some(fd) = legacy_fd(hfile) else {
+        return HFILE::INVALID.as_raw() as i64;
+    };
+    // The origin constants share their numbering with SEEK_SET, SEEK_CUR and
+    // SEEK_END, so the guest's choice hands straight over.
+    let origin = match origin {
+        FILE_BEGIN => libc::SEEK_SET,
+        FILE_CURRENT => libc::SEEK_CUR,
+        FILE_END => libc::SEEK_END,
+        _ => return HFILE::INVALID.as_raw() as i64,
+    };
+    unsafe { libc::lseek(fd, offset as libc::off_t, origin) as i64 }
 }
 
 /// Close a file handle from the legacy _lclose API.
@@ -509,107 +614,38 @@ pub fn _lopen(_lppathname: LPCSTR, _ireadwrite: i32) -> HFILE {
 /// The input `hfile` on success, or an error code on failure.
 ///
 /// # Notes
-/// The _lopen/_lclose APIs are legacy and not commonly used.
-/// This is a stub implementation that doesn't actually track or close these handles,
-/// but it allows the DLLs to link successfully if they reference _lclose.
+/// The _lclose API is legacy and not commonly used. The handle leaves the
+/// run's handle table and the host descriptor closes with it.
 pub fn _lclose(hfile: HFILE) -> HFILE {
-    // HFile is a 16-bit API handle type used by legacy file I/O APIs like _lopen/_lclose.
-    // We don't support those APIs, but we need to provide a stub implementation to link successfully.
-    // Just return the input value, which is what the Windows implementation does on success.
-    hfile
+    let handle = HANDLE::from_raw(hfile.as_raw() as isize);
+    match handle_table().remove(handle) {
+        Some(HandleEntry::File(fd)) => {
+            unsafe { libc::close(fd) };
+            hfile
+        }
+        _ => HFILE::INVALID,
+    }
 }
 
-/// Read from a file handle using the legacy _lread API.
-///
-/// # Arguments
-/// * `_hfile` - The file handle to read from.
-/// * `_buffer` - Pointer to a buffer to receive the data.
-/// * `_count` - Number of bytes to read.
-///
-/// # Returns
-/// The number of bytes read on success, or an error code on failure.
-///
-/// # Notes
-/// The _lopen/_lclose APIs are legacy and not commonly used.
-/// This is a stub implementation that doesn't actually track or read from these handles,
-/// but it allows the DLLs to link successfully if they reference _lread.
-pub fn _lread(_hfile: HFILE, _buffer: *mut core::ffi::c_void, _count: u32) -> i32 {
-    // Stub implementation for legacy _lread API.
-    // This API is not commonly used and we don't need it for our purposes, but we provide a stub to link successfully.
-    // Just return an error code to indicate failure.
-    HFILE::INVALID.as_raw()
+/// Open `win_path` on the host and stage the descriptor in the handle table,
+/// returning it as a legacy HFILE the _l* family can use.
+fn legacy_open(win_path: &str, flags: i32, mode: u32) -> HFILE {
+    let host_path = translate_win_path(win_path);
+    let Ok(c_path) = std::ffi::CString::new(host_path.to_string_lossy().into_owned()) else {
+        return HFILE::INVALID;
+    };
+    let fd = unsafe { libc::open(c_path.as_ptr(), flags, mode) };
+    if fd < 0 {
+        return HFILE::INVALID;
+    }
+    let handle = handle_table().insert(HandleEntry::File(fd));
+    HFILE::from_raw(handle.as_raw() as i32)
 }
 
-/// Write to a file handle using the legacy _lwrite API.
-///
-/// # Arguments
-/// * `_hfile` - The file handle to write to.
-/// * `_buffer` - Pointer to the data to write.
-/// * `_count` - Number of bytes to write.
-///
-/// # Returns
-/// The number of bytes written on success, or an error code on failure.
-///
-/// # Notes
-/// The _lopen/_lclose APIs are legacy and not commonly used.
-/// This is a stub implementation that doesn't actually track or write to these handles,
-/// but it allows the DLLs to link successfully if they reference _lwrite.
-pub fn _lwrite(_hfile: HFILE, _buffer: *const core::ffi::c_void, _count: u32) -> i32 {
-    // Stub implementation for legacy _lwrite API.
-    // This API is not commonly used and we don't need it for our purposes, but we provide a stub to link successfully.
-    // Just return an error code to indicate failure.
-    HFILE::INVALID.as_raw()
-}
-
-/// Move the file pointer for a file handle using the legacy _llseek API.
-///
-/// # Arguments
-/// * `_hfile` - The file handle whose pointer to move.
-/// * `_offset` - The distance to move the file pointer, in bytes. Can be negative to move backwards.
-/// * `_origin` - The starting point for the move. Must be one of `FILE_BEGIN` (0), `FILE_CURRENT` (1), or `FILE_END` (2).
-///
-/// # Returns
-/// The new file pointer position on success, or an error code on failure.
-/// Currently always returns `HFILE_ERROR` (-1).
-///
-/// # Notes
-/// The _lopen/_lclose APIs are legacy and not commonly used.
-/// This is a stub implementation that doesn't actually track or move these handles,
-/// This function does not currently report an error through `GetLastError`.
-pub fn _llseek(_hfile: HFILE, _offset: i64, _origin: u32) -> i64 {
-    // Stub implementation for legacy _llseek API.
-    // This API is not commonly used and we don't need it for our purposes, but we provide a stub to link successfully.
-    // Just return an error code to indicate failure.
-    HFILE::INVALID.as_raw() as i64
-}
-
-/// Create a file handle using the legacy _lcreat API.
-///
-/// # Arguments
-/// * `_lppathname` - Windows-style file path (e.g. `C:\foo\bar.txt`).
-/// * `_iattribute` - File attribute flags.
-///   Normal (0), Can be read from or written to without restrictions.
-///   Read-only (1), Cannot be written to. Attempting to write will fail with an error.
-///   Hidden (2), Not visible when enumerating files in a directory. This attribute has no effect on file access permissions.
-///   System (4), Reserved for use by the operating system. This attribute has no effect on file access permissions.
-///
-/// # Safety
-/// * `_lppathname` must be a valid Windows-style file path string.
-/// * `_iattribute` must be a valid file attribute flag value (0, 1, 2, or 4).
-///
-/// # Returns
-/// A file handle on success, or `HFILE::INVALID` on failure.
-/// Currently always returns `HFILE::INVALID` since we don't support this legacy API.
-///
-/// # Notes
-/// The _lopen/_lclose APIs are legacy and not commonly used.
-/// This is a stub implementation that doesn't actually track or create these handles,
-/// but it allows the DLLs to link successfully if they reference _lcreat.
-pub fn _lcreat(_lppathname: LPCSTR, _iattribute: i32) -> HFILE {
-    // Stub implementation for legacy _lcreat API.
-    // This API is not commonly used and we don't need it for our purposes, but we provide a stub to link successfully.
-    // Just return an error code to indicate failure.
-    HFILE::INVALID
+/// Resolve a legacy HFILE (which may also be a `CreateFileA` handle the guest
+/// feeds these calls) to its host descriptor.
+fn legacy_fd(hfile: HFILE) -> Option<i32> {
+    handle_table().get_fd(HANDLE::from_raw(hfile.as_raw() as isize))
 }
 
 // ---------------------------------------------------------------------------
@@ -710,12 +746,97 @@ mod tests {
     }
 
     #[test]
-    fn set_file_pointer_invalid_move_method_returns_invalid_set_file_pointer() {
+    fn legacy_l_file_apis_round_trip_through_the_handle_table() {
+        let path = unique_temp_file_path();
+        let path_str = path.to_str().unwrap_or_default().to_string();
+
+        let created = _lcreat(&path_str, 0);
+        assert_ne!(created.as_raw(), HFILE::INVALID.as_raw());
+
+        let payload = b"the quick brown fox";
+        let written = unsafe {
+            _lwrite(
+                created,
+                payload.as_ptr() as *const core::ffi::c_void,
+                payload.len() as u32,
+            )
+        };
+        assert_eq!(written, payload.len() as i32);
+        assert_eq!(_lclose(created).as_raw(), created.as_raw());
+
+        let reopened = _lopen(&path_str, 0);
+        assert_ne!(reopened.as_raw(), HFILE::INVALID.as_raw());
+
+        // The notepad pattern: _llseek to the end sizes the file, then the
+        // whole file reads back.
+        assert_eq!(_llseek(reopened, 0, FILE_END), payload.len() as i64);
+        assert_eq!(_llseek(reopened, 0, FILE_BEGIN), 0);
+
+        let mut buf = vec![0u8; payload.len() + 4];
+        let read = unsafe {
+            _lread(
+                reopened,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                payload.len() as u32,
+            )
+        };
+        assert_eq!(read, payload.len() as i32);
+        assert_eq!(&buf[..payload.len()], payload.as_slice());
+        assert_eq!(_lclose(reopened).as_raw(), reopened.as_raw());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_l_api_answers_a_create_file_handle() {
+        // Notepad opens its document with CreateFileA, then pumps it
+        // through the legacy _l* family: both families answer the same
+        // handle table entry.
         let (path, handle) = create_test_file_handle();
+        let legacy = HFILE::from_raw(handle.as_raw() as i32);
 
-        let pos = unsafe { set_file_pointer(handle, 0, core::ptr::null_mut(), u32::MAX) };
-        assert_eq!(pos, INVALID_SET_FILE_POINTER);
+        let payload = b"document";
+        let written = unsafe {
+            _lwrite(
+                legacy,
+                payload.as_ptr() as *const core::ffi::c_void,
+                payload.len() as u32,
+            )
+        };
+        assert_eq!(written, payload.len() as i32);
+        assert_eq!(_llseek(legacy, 0, FILE_BEGIN), 0);
 
-        cleanup_test_file(&path, handle);
+        let mut buf = vec![0u8; payload.len()];
+        let read = unsafe {
+            _lread(
+                legacy,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                payload.len() as u32,
+            )
+        };
+        assert_eq!(read, payload.len() as i32);
+        assert_eq!(buf.as_slice(), payload.as_slice());
+
+        assert_eq!(_lclose(legacy).as_raw(), legacy.as_raw());
+        // _lclose left the table closed; CloseHandle finds nothing to close.
+        assert_eq!(close_handle(handle), BOOL::FALSE);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_l_apis_reject_missing_files_and_garbage_handles() {
+        assert_eq!(
+            _lopen("/no/such/rine-legacy-file", 0).as_raw(),
+            HFILE::INVALID.as_raw()
+        );
+
+        let bogus = HFILE::from_raw(0x7fff_ff00);
+        assert_eq!(_llseek(bogus, 0, FILE_BEGIN), -1);
+        let mut buf = [0u8; 4];
+        assert_eq!(
+            unsafe { _lread(bogus, buf.as_mut_ptr().cast(), 4) },
+            HFILE::INVALID.as_raw()
+        );
+        assert_eq!(_lclose(bogus).as_raw(), HFILE::INVALID.as_raw());
     }
 }

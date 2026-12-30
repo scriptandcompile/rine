@@ -55,6 +55,26 @@ fn register_builtin_control_classes() {
     }
 }
 
+/// Read a `WNDCLASS.lpszMenuName` field that may carry a `MAKEINTRESOURCE`
+/// integer menu resource id: the small pointer answers a `"#<id>"` name so
+/// the menu id survives, distinct from a named menu resource, without the
+/// integer ever being dereferenced as a string pointer.
+unsafe fn read_menu_cstr(ptr: *const u8) -> Option<String> {
+    if !ptr.is_null() && (ptr as usize) < 0x10000 {
+        return Some(format!("#{}", (ptr as usize) as u16));
+    }
+    read_cstr(ptr)
+}
+
+/// Read a `WNDCLASSW.lpszMenuName` field the way [`read_menu_cstr`] reads
+/// its ANSI sibling.
+unsafe fn read_menu_wstr(ptr: *const u16) -> Option<String> {
+    if !ptr.is_null() && (ptr as usize) < 0x10000 {
+        return Some(format!("#{}", (ptr as usize) as u16));
+    }
+    read_wstr(ptr)
+}
+
 /// Window class registration
 ///
 /// # Arguments
@@ -83,7 +103,7 @@ pub unsafe fn register_class_a(wc: *const WndClassA) -> ATOM {
 
     let wc = &*wc;
     let class_name = read_cstr(wc.lpsz_class_name).unwrap_or_default();
-    let menu_name = read_cstr(wc.lpsz_menu_name);
+    let menu_name = read_menu_cstr(wc.lpsz_menu_name);
     let class = WindowClass {
         name: class_name.clone(),
         style: wc.style,
@@ -129,7 +149,7 @@ pub unsafe fn register_class_w(wc: *const WndClassW) -> ATOM {
 
     let wc = &*wc;
     let class_name = read_wstr(wc.lpsz_class_name).unwrap_or_default();
-    let menu_name = read_wstr(wc.lpsz_menu_name);
+    let menu_name = read_menu_wstr(wc.lpsz_menu_name);
     let class = WindowClass {
         name: class_name.clone(),
         style: wc.style,
@@ -175,7 +195,7 @@ pub unsafe fn register_class_ex_a(wc: *const WndClassExA) -> ATOM {
 
     let wc = &*wc;
     let class_name = read_cstr(wc.lpsz_class_name).unwrap_or_default();
-    let menu_name = read_cstr(wc.lpsz_menu_name);
+    let menu_name = read_menu_cstr(wc.lpsz_menu_name);
     let class = WindowClass {
         name: class_name.clone(),
         style: wc.style,
@@ -221,7 +241,7 @@ pub unsafe fn register_class_ex_w(wc: *const WndClassExW) -> ATOM {
 
     let wc = &*wc;
     let class_name = read_wstr(wc.lpsz_class_name).unwrap_or_default();
-    let menu_name = read_wstr(wc.lpsz_menu_name);
+    let menu_name = read_menu_wstr(wc.lpsz_menu_name);
     let class = WindowClass {
         name: class_name.clone(),
         style: wc.style,

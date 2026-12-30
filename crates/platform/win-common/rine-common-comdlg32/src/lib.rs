@@ -47,6 +47,21 @@ pub struct OpenFileNameA {
     pub FlagsEx: u32,
 }
 
+/// The `PAGESETUPDLGA` fields the Page Setup entry reads and writes: the
+/// struct size, the owner window, and the two printer handles the entry
+/// answers. A guest's block continues with the rest of the Win32 struct
+/// after these, so writing this prefix with `ptr::write_unaligned` leaves
+/// the rest of the block alone, the way the open and save entries write
+/// their `OPENFILENAME` structs.
+#[allow(non_snake_case)]
+#[repr(C)]
+pub struct PageSetupDlgA {
+    pub lStructSize: u32,
+    pub hwndOwner: HWND,
+    pub hDevMode: usize,
+    pub hDevNames: usize,
+}
+
 #[allow(non_snake_case)]
 #[repr(C)]
 pub struct OpenFileNameW {

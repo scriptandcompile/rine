@@ -46,9 +46,9 @@ pub use message_queue::{
 pub use message_registration::register_window_message;
 pub use text_output::tabbed_text_out;
 pub use window_lifecycle::{
-    child_window_from_point, create_window, destroy_window, enable_window, get_client_rect,
-    invalidate_rect, is_iconic, move_window, screen_to_client, set_window_control_id, show_window,
-    update_window,
+    child_window_from_point, create_window, destroy_window, dispatch_window_created_pair,
+    enable_window, get_client_rect, invalidate_rect, is_iconic, move_window, resolve_window_rect,
+    screen_to_client, set_window_control_id, show_window, update_window,
 };
 pub use window_long::set_window_long_a;
 pub use window_text::{

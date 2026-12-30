@@ -879,18 +879,18 @@ pub unsafe extern "stdcall" fn AbortDoc(_hdc: usize) -> i32 {
 /// * `_dev_mode`: A pointer to a `DEVMODE` block picking the printer's settings.
 ///
 /// # Returns
-/// A handle to the created device context; `0` (NULL) on failure. This stub
-/// answers 0.
+/// A handle to the created device context; `0` (NULL) on failure. The partial
+/// answer carries a stub printer's handle with no device behind it.
 ///
 /// # Safety
 /// The caller must pass valid null-terminated strings and a valid `DEVMODE`
-/// pointer. The stub reads none.
+/// pointer. The partial answer reads none.
 ///
 /// # Notes
 /// Missing implementation features:
-/// - No device driver is mounted, so every creation answers NULL and the
-///   guest's print path fails at its first step.
-#[rine_dlls::stubbed]
+/// - No device driver is mounted, so the answered device context carries no
+///   device behind it.
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "stdcall" fn CreateDCA(
@@ -917,8 +917,8 @@ pub unsafe extern "stdcall" fn CreateDCA(
 ///
 /// # Notes
 /// Missing implementation features:
-/// - `CreateDCA` answers NULL, so the query never meets a printer whose
-///   capabilities it could report.
+/// - The device context `CreateDCA` answers has no device behind it, so the
+///   query never meets a printer whose capabilities it could report.
 #[rine_dlls::stubbed]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]

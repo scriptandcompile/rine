@@ -20,15 +20,27 @@ use rine_types::strings::LPCSTR;
 /// * `dev_mode` - A `DEVMODE` block picking the printer's settings.
 ///
 /// # Returns
-/// `0` (NULL), the failure value for a device-context handle.
+/// A device-context handle in the single GDI/device-context handle space,
+/// naming a registered record the print path can draw through and close.
 ///
 /// # Notes
 /// Missing implementation features:
-/// - No device driver is mounted, so every creation answers NULL and the
-///   guest's print path fails at its first step.
+/// - No device driver is mounted, so the answered device context carries no
+///   device behind it: every device query against it answers the zero a
+///   missing device would, and it starts with the empty selected state a
+///   memory device context gets.
 pub fn create_dc_a(driver: LPCSTR, device: LPCSTR, output: LPCSTR, dev_mode: *mut c_void) -> usize {
     let _ = (driver, device, output, dev_mode);
-    0
+    // The handle answers the print path's own handle tests and names a
+    // registered record the print path can select into, answer metrics
+    // from, and close with `DeleteDC`, like any created memory DC.
+    crate::state::with_gdi_state(|state| {
+        let hdc = state.alloc_handle();
+        state
+            .dcs
+            .insert(hdc, crate::objects::DeviceContext::default());
+        hdc
+    })
 }
 
 /// Reports one capability of the device behind a device context
@@ -44,8 +56,8 @@ pub fn create_dc_a(driver: LPCSTR, device: LPCSTR, output: LPCSTR, dev_mode: *mu
 ///
 /// # Notes
 /// Missing implementation features:
-/// - `CreateDCA` answers NULL, so the query never meets a printer whose
-///   capabilities it could report.
+/// - The device context `CreateDCA` answers has no device behind it, so the
+///   query never meets a printer whose capabilities it could report.
 pub fn get_device_caps(hdc: usize, index: i32) -> i32 {
     let _ = (hdc, index);
     0
@@ -127,7 +139,7 @@ mod tests {
 
     #[test]
     fn the_unmounted_driver_answers_the_failure_convention() {
-        assert_eq!(
+        assert_ne!(
             create_dc_a(
                 LPCSTR::NULL,
                 LPCSTR::NULL,
@@ -141,5 +153,29 @@ mod tests {
         assert_eq!(set_abort_proc(0), 0);
         assert_eq!(set_viewport_ext_ex(0), BOOL::FALSE);
         assert_eq!(set_window_ext_ex(0), BOOL::FALSE);
+    }
+
+    #[test]
+    fn the_stub_printer_names_a_metric_answerable_deletable_record() {
+        let printer = create_dc_a(
+            LPCSTR::NULL,
+            LPCSTR::NULL,
+            LPCSTR::NULL,
+            core::ptr::null_mut(),
+        );
+        // The answered device context lands in the one DC table like a
+        // created memory DC: metrics answer from it, and `DeleteDC`
+        // releases the record and recycles the handle slot.
+        crate::state::with_gdi_state(|state| {
+            assert!(
+                crate::ops::text::get_text_metrics(state, printer).is_some(),
+                "the print path answers metrics from the printer's record"
+            );
+            assert_eq!(
+                unsafe { crate::ops::object_ops::delete_dc(state, printer) },
+                BOOL::TRUE
+            );
+            assert!(crate::ops::text::get_text_metrics(state, printer).is_none());
+        });
     }
 }

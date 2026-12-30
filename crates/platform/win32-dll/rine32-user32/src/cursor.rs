@@ -31,11 +31,15 @@ use tracing::warn;
 /// resource does not exist or if the module handle is invalid).
 ///
 /// # Notes
-/// This function is currently a stub and returns `0` as a placeholder.
 /// Integer resource identifiers (MAKEINTRESOURCE) are correctly detected and forwarded as
-/// `"#<id>"` to the common layer, but no actual cursor loading is performed.
+/// `"#<id>"` to the common layer, and the predefined system cursors
+/// (`hinstance = 0`, `IDC_*` ids) answer the cursor handles the guest asks for.
+///
+/// Missing implementation features:
+/// - A module's named cursor resources (a non-zero `hinstance`) still answer `0`.
+///
 /// This function does not set the `GetLastError` value on failure.
-#[rine_dlls::stubbed]
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "stdcall" fn LoadCursorA(hinstance: u32, name: LPCSTR) -> u32 {
@@ -85,11 +89,15 @@ pub unsafe extern "stdcall" fn LoadCursorA(hinstance: u32, name: LPCSTR) -> u32 
 /// resource does not exist or if the module handle is invalid).
 ///
 /// # Notes
-/// This function is currently a stub and returns `0` as a placeholder.
 /// Integer resource identifiers (MAKEINTRESOURCE) are correctly detected and forwarded as
-/// `"#<id>"` to the common layer, but no actual cursor loading is performed.
+/// `"#<id>"` to the common layer, and the predefined system cursors
+/// (`hinstance = 0`, `IDC_*` ids) answer the cursor handles the guest asks for.
+///
+/// Missing implementation features:
+/// - A module's named cursor resources (a non-zero `hinstance`) still answer `0`.
+///
 /// This function does not set the `GetLastError` value on failure.
-#[rine_dlls::stubbed]
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "stdcall" fn LoadCursorW(hinstance: u32, name: LPCWSTR) -> u32 {

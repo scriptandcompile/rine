@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-30T07:04:51.855659+00:00",
+  "generatedAt": "2026-12-30T21:41:29.688423+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -229,12 +229,12 @@
         {
           "name": "PageSetupDlgA",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "find_setup::PageSetupDlgA",
             "source": "comdlg32 - find_setup.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "find_setup::PageSetupDlgA",
             "source": "comdlg32 - find_setup.rs"
           }
@@ -300,12 +300,12 @@
         {
           "name": "CreateDCA",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "ops::CreateDCA",
             "source": "gdi32 - ops.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "ops::CreateDCA",
             "source": "gdi32 - ops.rs"
           }
@@ -2880,12 +2880,12 @@
         {
           "name": "_lclose",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "file::_lclose",
             "source": "kernel32 - file.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "file::_lclose",
             "source": "kernel32 - file.rs"
           }
@@ -2893,12 +2893,12 @@
         {
           "name": "_lcreat",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "file::_lcreat",
             "source": "kernel32 - file.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "file::_lcreat",
             "source": "kernel32 - file.rs"
           }
@@ -2906,12 +2906,12 @@
         {
           "name": "_llseek",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "file::_llseek",
             "source": "kernel32 - file.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "file::_llseek",
             "source": "kernel32 - file.rs"
           }
@@ -2919,12 +2919,12 @@
         {
           "name": "_lopen",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "file::_lopen",
             "source": "kernel32 - file.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "file::_lopen",
             "source": "kernel32 - file.rs"
           }
@@ -2932,12 +2932,12 @@
         {
           "name": "_lread",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "file::_lread",
             "source": "kernel32 - file.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "file::_lread",
             "source": "kernel32 - file.rs"
           }
@@ -2945,12 +2945,12 @@
         {
           "name": "_lwrite",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "file::_lwrite",
             "source": "kernel32 - file.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "file::_lwrite",
             "source": "kernel32 - file.rs"
           }
@@ -4802,12 +4802,12 @@
         {
           "name": "LoadCursorA",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "cursor::LoadCursorA",
             "source": "user32 - cursor.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "cursor::LoadCursorA",
             "source": "user32 - cursor.rs"
           }
@@ -4815,12 +4815,12 @@
         {
           "name": "LoadCursorW",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "cursor::LoadCursorW",
             "source": "user32 - cursor.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "cursor::LoadCursorW",
             "source": "user32 - cursor.rs"
           }
@@ -4828,12 +4828,12 @@
         {
           "name": "LoadIconA",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "icon::LoadIconA",
             "source": "user32 - icon.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "icon::LoadIconA",
             "source": "user32 - icon.rs"
           }
@@ -4841,12 +4841,12 @@
         {
           "name": "LoadIconW",
           "x64": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "icon::LoadIconW",
             "source": "user32 - icon.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "partial",
             "symbol": "icon::LoadIconW",
             "source": "user32 - icon.rs"
           }
@@ -5417,14 +5417,14 @@
     "functions": 412,
     "x64": {
       "implemented": 161,
-      "partial": 201,
-      "stubbed": 44,
+      "partial": 213,
+      "stubbed": 32,
       "unimplemented": 6
     },
     "x86": {
       "implemented": 160,
-      "partial": 207,
-      "stubbed": 44,
+      "partial": 219,
+      "stubbed": 32,
       "unimplemented": 1
     }
   }

@@ -323,8 +323,12 @@ fn load_accelerator_entries_from_main_module(resource_id: u16) -> Option<Vec<Acc
 }
 
 fn guest_main_module_path() -> Option<std::path::PathBuf> {
-    std::env::args_os()
-        .nth(1)
+    // The guest's own argv row, not the host process's argv: the row
+    // publishes the guest exe as its first entry whatever the launcher's
+    // own flags (`--config`, run-record wiring) consume ahead of it
+    // (issue #96's argv seam).
+    rine_types::guest_argv::guest_argv()
+        .first()
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::current_exe().ok())
 }

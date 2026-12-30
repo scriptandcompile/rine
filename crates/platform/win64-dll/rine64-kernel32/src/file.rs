@@ -475,25 +475,35 @@ pub unsafe extern "win64" fn FindClose(find_file: HANDLE) -> BOOL {
 /// Open a file handle from the legacy _lopen API.
 ///
 /// # Arguments
-/// * `_lppathname` - Windows-style file path (e.g. `C:\foo\bar.txt`).
-/// * `_ireadwrite` - Access mode (0 for read-only, 1 for write-only, 2 for read/write).
+/// * `lppathname` - Windows-style file path (e.g. `C:\foo\bar.txt`).
+/// * `ireadwrite` - Access mode (0 for read-only, 1 for write-only, 2 for read/write).
 ///
 /// # Safety
-/// `_lppathname` must be a valid null-terminated ANSI string.
+/// `lppathname` must be a valid null-terminated ANSI string.
 /// The caller must ensure that the file path is valid and that the access mode is appropriate.
 ///
 /// # Returns
-/// A file handle on success, or `HFILE::NULL` on failure.
+/// A file handle on success, or `HFILE::INVALID` on failure.
 ///
 /// # Notes
-/// The _lopen/_lclose APIs are legacy and not commonly used.
-/// This is a stub implementation that doesn't actually track or open these handles,
-/// but it allows the DLLs to link successfully if they reference _lopen.
-#[rine_dlls::stubbed]
+/// The _lopen/_lclose APIs are legacy and not commonly used. The handle lives
+/// in the run's handle table, so a legacy call answers a handle that
+/// `CreateFileA` opened too — a guest mixing the two families gets a real
+/// descriptor for both.
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn _lopen(_lppathname: LPCSTR, _ireadwrite: i32) -> HFILE {
-    common::file::_lopen(_lppathname, _ireadwrite)
+pub unsafe extern "win64" fn _lopen(lppathname: LPCSTR, ireadwrite: i32) -> HFILE {
+    if lppathname.is_null() {
+        return HFILE::INVALID;
+    }
+
+    unsafe {
+        let Some(path) = lppathname.read_string() else {
+            return HFILE::INVALID;
+        };
+        common::file::_lopen(&path, ireadwrite)
+    }
 }
 
 /// Close a file handle from the legacy _lopen API.
@@ -509,10 +519,9 @@ pub unsafe extern "win64" fn _lopen(_lppathname: LPCSTR, _ireadwrite: i32) -> HF
 /// The input `hfile` on success, or an error code on failure.
 ///
 /// # Notes
-/// The _lopen/_lclose APIs are legacy and not commonly used.
-/// This is a stub implementation that doesn't actually track or close these handles,
-/// but it allows the DLLs to link successfully if they reference _lclose.
-#[rine_dlls::stubbed]
+/// The _lopen/_lclose APIs are legacy and not commonly used. The handle
+/// leaves the run's handle table and the host descriptor closes with it.
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn _lclose(hfile: HFILE) -> HFILE {
@@ -522,115 +531,117 @@ pub unsafe extern "win64" fn _lclose(hfile: HFILE) -> HFILE {
 /// Read from a file handle using the legacy _lread API.
 ///
 /// # Arguments
-/// * `_hfile` - The file handle to read from.
-/// * `_buffer` - Pointer to a buffer to receive the data.
-/// * `_count` - Number of bytes to read.
+/// * `hfile` - The file handle to read from.
+/// * `buffer` - Pointer to a buffer to receive the data.
+/// * `count` - Number of bytes to read.
 ///
 /// # Safety
-/// `_hfile` must be a valid file handle returned by `_lopen`.
-/// `_buffer` must point to at least `_count` writable bytes.
+/// `hfile` must be a valid file handle returned by `_lopen`.
+/// `buffer` must point to at least `count` writable bytes.
 /// After this call, the caller must ensure that the file handle is properly closed with `_lclose`.
 ///
 /// # Returns
-/// The number of bytes read on success, or an error code on failure.
+/// The number of bytes read on success (0 at end of file), or an error code on failure.
 ///
 /// # Notes
-/// The _lopen/_lclose APIs are legacy and not commonly used.
-/// This is a stub implementation that doesn't actually track or read from these handles,
-/// but it allows the DLLs to link successfully if they reference _lread.
-#[rine_dlls::stubbed]
+/// The _lopen/_lread APIs are legacy and not commonly used. The handle also
+/// answers a `CreateFileA` handle the guest feeds it.
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn _lread(
-    _hfile: HFILE,
-    _buffer: *mut core::ffi::c_void,
-    _count: u32,
+    hfile: HFILE,
+    buffer: *mut core::ffi::c_void,
+    count: u32,
 ) -> i32 {
-    common::file::_lread(_hfile, _buffer, _count)
+    unsafe { common::file::_lread(hfile, buffer, count) }
 }
 
 /// Write to a file handle using the legacy _lwrite API.
 ///
 /// # Arguments
-/// * `_hfile` - The file handle to write to.
-/// * `_buffer` - Pointer to the data to write.
-/// * `_count` - Number of bytes to write.
+/// * `hfile` - The file handle to write to.
+/// * `buffer` - Pointer to the data to write.
+/// * `count` - Number of bytes to write.
 ///
 /// # Safety
-/// `_hfile` must be a valid file handle returned by `_lopen`.
-/// `_buffer` must point to at least `_count` readable bytes.
+/// `hfile` must be a valid file handle returned by `_lopen`.
+/// `buffer` must point to at least `count` readable bytes.
 /// After this call, the caller must ensure that the file handle is properly closed with `_lclose`.
 ///
 /// # Returns
 /// The number of bytes written on success, or an error code on failure.
 ///
 /// # Notes
-/// The _lopen/_lclose APIs are legacy and not commonly used.
-/// This is a stub implementation that doesn't actually track or write to these handles,
-/// but it allows the DLLs to link successfully if they reference _lwrite.
-#[rine_dlls::stubbed]
+/// The _lopen/_lwrite APIs are legacy and not commonly used.
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn _lwrite(
-    _hfile: HFILE,
-    _buffer: *const core::ffi::c_void,
-    _count: u32,
+    hfile: HFILE,
+    buffer: *const core::ffi::c_void,
+    count: u32,
 ) -> i32 {
-    common::file::_lwrite(_hfile, _buffer, _count)
+    unsafe { common::file::_lwrite(hfile, buffer, count) }
 }
 
 /// Move the file pointer for a file handle using the legacy _llseek API.
 ///
 /// # Arguments
-/// * `_hfile` - The file handle whose pointer to move.
-/// * `_offset` - The distance to move the file pointer, in bytes. Can be negative to move backwards.
-/// * `_origin` - The starting point for the move. Must be one of `FILE_BEGIN` (0), `FILE_CURRENT` (1), or `FILE_END` (2).
+/// * `hfile` - The file handle whose pointer to move.
+/// * `offset` - The distance to move the file pointer, in bytes. Can be negative to move backwards.
+/// * `origin` - The starting point for the move. Must be one of `FILE_BEGIN` (0), `FILE_CURRENT` (1), or `FILE_END` (2).
 ///
 /// # Safety
-/// `_hfile` must be a valid file handle returned by `_lopen`.
+/// `hfile` must be a valid file handle returned by `_lopen`.
 /// After this call, the caller must ensure that the file handle is properly closed with `_lclose`.
-/// `_origin` must be a valid seek method must be one of `FILE_BEGIN` (0), `FILE_CURRENT` (1), or `FILE_END` (2).
+/// `origin` must be a valid seek method must be one of `FILE_BEGIN` (0), `FILE_CURRENT` (1), or `FILE_END` (2).
 ///
 /// # Returns
-/// The new file pointer position on success, or an error code on failure.
-/// Currently always returns `HFILE_ERROR` (-1).
+/// The new file pointer position on success, or `HFILE_ERROR` (-1) on failure.
 ///
 /// # Notes
-/// The _lopen/_lclose APIs are legacy and not commonly used.
-/// This is a stub implementation that doesn't actually track or move these handles,
-/// This function does not currently report an error through `GetLastError`.
-#[rine_dlls::stubbed]
+/// The _lopen/_llseek APIs are legacy and not commonly used. This function
+/// does not report an error through `GetLastError`.
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn _llseek(_hfile: HFILE, _offset: i64, _origin: u32) -> i64 {
-    common::file::_llseek(_hfile, _offset, _origin)
+pub unsafe extern "win64" fn _llseek(hfile: HFILE, offset: i64, origin: u32) -> i64 {
+    common::file::_llseek(hfile, offset, origin)
 }
 
 /// Create a file handle using the legacy _lcreat API.
 ///
 /// # Arguments
-/// * `_lppathname` - Windows-style file path (e.g. `C:\foo\bar.txt`).
-/// * `_iattribute` - File attribute flags.
+/// * `lppathname` - Windows-style file path (e.g. `C:\foo\bar.txt`).
+/// * `iattribute` - File attribute flags.
 ///   Normal (0), Can be read from or written to without restrictions.
 ///   Read-only (1), Cannot be written to. Attempting to write will fail with an error.
 ///   Hidden (2), Not visible when enumerating files in a directory. This attribute has no effect on file access permissions.
 ///   System (4), Reserved for use by the operating system. This attribute has no effect on file access permissions.
 ///
 /// # Safety
-/// * `_lppathname` must be a valid Windows-style file path string.
-/// * `_iattribute` must be a valid file attribute flag value (0, 1, 2, or 4).
+/// * `lppathname` must be a valid Windows-style file path string.
+/// * `iattribute` must be a valid file attribute flag value (0, 1, 2, or 4).
 ///
 /// # Returns
 /// A file handle on success, or `HFILE::INVALID` on failure.
-/// Currently always returns `HFILE::INVALID` since we don't support this legacy API.
 ///
 /// # Notes
-/// The _lopen/_lclose APIs are legacy and not commonly used.
-/// This is a stub implementation that doesn't actually track or create these handles,
-/// but it allows the DLLs to link successfully if they reference _lcreat.
-#[rine_dlls::stubbed]
+/// The _lcreat API is legacy and not commonly used. The hidden and system
+/// attributes are not emulated; only read-onlyness reaches the host.
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn _lcreat(_lppathname: LPCSTR, _iattribute: i32) -> HFILE {
-    common::file::_lcreat(_lppathname, _iattribute)
+pub unsafe extern "win64" fn _lcreat(lppathname: LPCSTR, iattribute: i32) -> HFILE {
+    if lppathname.is_null() {
+        return HFILE::INVALID;
+    }
+
+    unsafe {
+        let Some(path) = lppathname.read_string() else {
+            return HFILE::INVALID;
+        };
+        common::file::_lcreat(&path, iattribute)
+    }
 }

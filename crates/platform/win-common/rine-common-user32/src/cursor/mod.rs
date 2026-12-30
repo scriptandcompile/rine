@@ -63,12 +63,39 @@ pub mod system_cursors {
 /// # Returns
 /// `Some(u16)` if `name` starts with `"#"` followed by a non-empty decimal
 /// number. Returns `None` otherwise.
-fn parse_resource_id(name: &str) -> Option<u16> {
+/// Parse the numeric id a `MAKEINTRESOURCE` pointer carries back from its
+/// `"#<id>"` string form (`None` for a named resource or an out-of-range id).
+pub(crate) fn parse_resource_id(name: &str) -> Option<u16> {
     let stripped = name.strip_prefix('#')?;
     if stripped.is_empty() {
         return None;
     }
     stripped.parse::<u16>().ok()
+}
+
+/// Determines whether `id` is one of the predefined system cursor IDs.
+fn is_predefined_system_cursor(id: u16) -> bool {
+    matches!(
+        id,
+        system_cursors::IDC_ARROW
+            | system_cursors::IDC_IBEAM
+            | system_cursors::IDC_WAIT
+            | system_cursors::IDC_CROSS
+            | system_cursors::IDC_UPARROW
+            | system_cursors::IDC_SIZE
+            | system_cursors::IDC_ICON
+            | system_cursors::IDC_SIZENWSE
+            | system_cursors::IDC_SIZENESW
+            | system_cursors::IDC_SIZEWE
+            | system_cursors::IDC_SIZENS
+            | system_cursors::IDC_SIZEALL
+            | system_cursors::IDC_NO
+            | system_cursors::IDC_HAND
+            | system_cursors::IDC_APPSTARTING
+            | system_cursors::IDC_HELP
+            | system_cursors::IDC_PIN
+            | system_cursors::IDC_PERSON
+    )
 }
 
 /// Loads the specified cursor resource, returning a handle to the cursor if successful.
@@ -96,28 +123,34 @@ fn parse_resource_id(name: &str) -> Option<u16> {
 /// cursor resource does not exist or if the module handle is invalid).
 ///
 /// # Notes
-/// This function is currently a stub and returns `None` as a placeholder.
-/// Resource IDs (`"#<id>"` format) are correctly parsed but no system or module cursors
-/// are actually loaded. The function does not set `GetLastError` on failure.
+/// The predefined system cursors (`hinstance = 0`, `IDC_*` resource IDs) answer
+/// with the cursor handle Win32 hands out for that id. The guest reads a
+/// predefined cursor's handle as its own check on window creation, and a NULL
+/// answer makes Win95-era `InitInstance` routines bail before they create a
+/// window. The X11 cursor provider picks the real cursor the run shows.
+/// The function does not set `GetLastError` on failure.
 /// The following operations are **not yet implemented**:
-/// - Loading system predefined cursors (hinstance = 0) from the runtime environment
-/// - Loading cursor resources from module PE resources
+/// - Loading cursor resources from module PE resources (a non-zero `hinstance`)
 /// - Reference counting or reuse of already-loaded cursors
 pub fn load_cursor(hinstance: u32, name: &str) -> Option<u32> {
-    let _ = hinstance;
+    let Some(res_id) = parse_resource_id(name) else {
+        warn!("load_cursor cannot load named cursor resources (name '{name}'). Returning None.",);
+        return None;
+    };
 
-    if let Some(res_id) = parse_resource_id(name) {
-        warn!(
-            "load_cursor is not implemented yet (resource ID {}). Returning None as a placeholder.",
-            res_id
-        );
-    } else {
-        warn!(
-            "load_cursor is not implemented yet (resource name '{}'). Returning None as a placeholder.",
-            name
-        );
+    if hinstance == 0 && is_predefined_system_cursor(res_id) {
+        // Win32 hands back the resource id itself as the handle for a
+        // predefined cursor, so the guest's non-NULL handle checks pass.
+        return Some(u32::from(res_id));
     }
 
+    if hinstance == 0 {
+        warn!("load_cursor received the unknown predefined cursor id {res_id}. Returning None.",);
+    } else {
+        warn!(
+            "load_cursor cannot load module cursor resources (resource ID {res_id} of instance {hinstance:#x}). Returning None.",
+        );
+    }
     None
 }
 
@@ -273,7 +306,7 @@ mod tests {
         assert_eq!(parse_resource_id("#-1"), None);
     }
 
-    // ── load_cursor stub ────────────────────────────────────────
+    // ── load_cursor answers and misses ──────────────────────────
 
     #[test]
     fn load_cursor_returns_none_for_resource_name() {
@@ -281,8 +314,29 @@ mod tests {
     }
 
     #[test]
-    fn load_cursor_returns_none_for_predefined_id() {
-        assert!(load_cursor(0, "#32512").is_none());
+    fn load_cursor_answers_a_handle_for_every_predefined_id() {
+        for (name, id) in [
+            ("#32512", 32512u32), // IDC_ARROW
+            ("#32513", 32513),    // IDC_IBEAM
+            ("#32514", 32514),    // IDC_WAIT
+            ("#32515", 32515),    // IDC_CROSS
+            ("#32516", 32516),    // IDC_UPARROW
+            ("#32640", 32640),    // IDC_SIZE
+            ("#32641", 32641),    // IDC_ICON
+            ("#32642", 32642),    // IDC_SIZENWSE
+            ("#32643", 32643),    // IDC_SIZENESW
+            ("#32644", 32644),    // IDC_SIZEWE
+            ("#32645", 32645),    // IDC_SIZENS
+            ("#32646", 32646),    // IDC_SIZEALL
+            ("#32648", 32648),    // IDC_NO
+            ("#32649", 32649),    // IDC_HAND
+            ("#32650", 32650),    // IDC_APPSTARTING
+            ("#32651", 32651),    // IDC_HELP
+            ("#32671", 32671),    // IDC_PIN
+            ("#32672", 32672),    // IDC_PERSON
+        ] {
+            assert_eq!(load_cursor(0, name), Some(id));
+        }
     }
 
     #[test]
@@ -291,8 +345,14 @@ mod tests {
     }
 
     #[test]
-    fn load_cursor_returns_none_for_zero_hinstance_and_arrow() {
-        assert!(load_cursor(0, "#32512").is_none());
+    fn load_cursor_returns_none_for_unknown_id_under_null_instance() {
+        assert!(load_cursor(0, "#101").is_none());
+    }
+
+    #[test]
+    fn load_cursor_returns_none_for_predefined_id_under_module_instance() {
+        // A module's own cursor resources still sit ahead of the loader.
+        assert!(load_cursor(0x00400000, "#32512").is_none());
     }
 
     // ── set_cursor stub ─────────────────────────────────────────

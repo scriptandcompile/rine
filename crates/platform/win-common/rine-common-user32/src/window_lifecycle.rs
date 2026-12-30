@@ -90,10 +90,85 @@ pub fn create_window(
     );
     rine_types::dev_notify!(on_handle_created(hwnd.as_raw() as i64, "Window", &detail));
 
-    // WM_CREATE is dispatched by the architecture-specific CreateWindowEx*
-    // wrappers so they can provide a correctly laid out CREATESTRUCT* in lParam.
+    // WM_CREATE and its WM_MOVE/WM_SIZE pair are dispatched by the
+    // architecture-specific CreateWindowEx* wrappers, so they can provide a
+    // correctly laid out CREATESTRUCT* in lParam.
 
     hwnd
+}
+
+/// Dispatch the position pair Win32 sends while a window is created: the
+/// `WM_MOVE` and `WM_SIZE` pair that reaches the window procedure after
+/// `WM_CREATE`, before `CreateWindowEx` returns.
+///
+/// The architecture-specific `CreateWindowEx*` wrappers dispatch `WM_CREATE`
+/// themselves (so they can provide a correctly laid out `CREATESTRUCT*` in
+/// `lParam`) and then call this to finish the creation pair.
+///
+/// # Safety
+/// The caller must pass a valid window handle that belongs to this runtime
+/// and provide a callback that can safely invoke the target window procedure.
+pub unsafe fn dispatch_window_created_pair(
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    call_wnd_proc: &impl Fn(usize, HWND, u32, usize, isize) -> isize,
+) {
+    let l_param_move = ((y as i16 as u16 as usize) << 16) | (x as i16 as u16 as usize);
+    let _ = crate::message_queue::send_message(
+        hwnd,
+        window_message::WM_MOVE,
+        0,
+        l_param_move as isize,
+        call_wnd_proc,
+    );
+
+    let l_param_size = ((height as u16 as usize) << 16) | (width as u16 as usize);
+    let _ = crate::message_queue::send_message(
+        hwnd,
+        window_message::WM_SIZE,
+        0,
+        l_param_size as isize,
+        call_wnd_proc,
+    );
+}
+
+/// Resolve the position and size a `CreateWindowEx` was called into a rect.
+///
+/// Win32 treats `CW_USEDEFAULT` (0x80000000 as i32) in a top-level window's
+/// position/size as "the system chooses": rine places the window at the
+/// origin with a 500x250 client until the window manager's default
+/// placement reaches the guest rect. The sentinel has no defined meaning
+/// for a child window, so the entry answers its coordinates unchanged; a
+/// child asking for `CW_USEDEFAULT` gets the sentinel as a plain value,
+/// which is what the real window procedure hands it too.
+pub fn resolve_window_rect(style: u32, x: i32, y: i32, width: i32, height: i32) -> Rect {
+    const CW_USEDEFAULT: i32 = i32::MIN; // 0x8000_0000, the "system chooses" sentinel
+    let child = (style & window_style::WS_CHILD) != 0;
+    let (left, top) = if child {
+        (x, y)
+    } else {
+        (
+            if x == CW_USEDEFAULT { 0 } else { x },
+            if y == CW_USEDEFAULT { 0 } else { y },
+        )
+    };
+    let (width, height) = if child {
+        (width, height)
+    } else {
+        (
+            if width == CW_USEDEFAULT { 500 } else { width },
+            if height == CW_USEDEFAULT { 250 } else { height },
+        )
+    };
+    Rect {
+        left,
+        top,
+        right: left.saturating_add(width),
+        bottom: top.saturating_add(height),
+    }
 }
 
 /// Record a dialog/control ID for a previously created child window.

@@ -33,18 +33,18 @@ pub unsafe extern "win64" fn FindTextA(_lpstrfnm: *mut u8, _fwstyle: u16) -> usi
 ///
 /// # Returns
 /// `BOOL::TRUE` when the user accepts the page setup; `BOOL::FALSE` when the
-/// dialog is not mounted or the user cancels. This stub answers `BOOL::FALSE`.
+/// block pointer is null. The partial answer seeds the block with stock
+/// printer handles instead of editing them through a mounted dialog.
 ///
 /// # Safety
-/// The caller must pass a readable and writable `PAGESETUPDLG` block. The stub
-/// touches neither.
+/// The caller must pass a readable and writable `PAGESETUPDLG` block.
 ///
 /// # Notes
 /// Missing implementation features:
-/// - The run does not mount the Page Setup dialog, so the entry answers FALSE
-///   and leaves the caller's block untouched. A print path that needs a
-///   `DEVMODE` from the dialog then fails at its printer entries.
-#[rine_dlls::stubbed]
+/// - The run does not mount the Page Setup dialog, so the entry answers the
+///   accepted-dialog convention with the stock `DEVMODE` and `DEVNAMES`
+///   handles instead of editing them with the user's choices.
+#[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn PageSetupDlgA(

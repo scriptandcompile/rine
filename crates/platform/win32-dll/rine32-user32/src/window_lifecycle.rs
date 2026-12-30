@@ -84,17 +84,16 @@ pub unsafe extern "stdcall" fn CreateWindowExA(
     instance: usize,
     param: *mut u8,
 ) -> HWND {
+    let rect = common::resolve_window_rect(style, x, y, width, height);
+    let (x, y) = (rect.left, rect.top);
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
     let hwnd = common::create_window(
         ex_style,
         class_name.read_string().unwrap_or_default(),
         window_name.read_string().unwrap_or_default(),
         style,
-        Rect {
-            left: x,
-            top: y,
-            right: x + width,
-            bottom: y + height,
-        },
+        rect,
         parent,
     );
 
@@ -119,19 +118,18 @@ pub unsafe extern "stdcall" fn CreateWindowExA(
         };
 
         let l_param = (&create as *const CreateStructA) as isize;
-        let _ = unsafe {
-            common::send_message(
-                hwnd,
-                window_message::WM_CREATE,
-                0,
-                l_param,
-                |proc_fn, h, msg, wp, lp| {
-                    let f: extern "stdcall" fn(HWND, u32, usize, isize) -> isize =
-                        std::mem::transmute(proc_fn);
-                    f(h, msg, wp, lp)
-                },
-            )
+        let call_wnd_proc = |proc_fn, h, msg, wp, lp| {
+            let f: extern "stdcall" fn(HWND, u32, usize, isize) -> isize =
+                std::mem::transmute(proc_fn);
+            f(h, msg, wp, lp)
         };
+        let _ = unsafe {
+            common::send_message(hwnd, window_message::WM_CREATE, 0, l_param, call_wnd_proc)
+        };
+
+        // The pair Win32 sends to the window procedure while the window
+        // exists: WM_MOVE, then WM_SIZE.
+        unsafe { common::dispatch_window_created_pair(hwnd, x, y, width, height, &call_wnd_proc) };
     }
 
     hwnd
@@ -185,17 +183,16 @@ pub unsafe extern "stdcall" fn CreateWindowExW(
     instance: usize,
     param: *mut u8,
 ) -> HWND {
+    let rect = common::resolve_window_rect(style, x, y, width, height);
+    let (x, y) = (rect.left, rect.top);
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
     let hwnd = common::create_window(
         ex_style,
         class_name.read_string().unwrap_or_default(),
         window_name.read_string().unwrap_or_default(),
         style,
-        Rect {
-            left: x,
-            top: y,
-            right: x + width,
-            bottom: y + height,
-        },
+        rect,
         parent,
     );
 
@@ -220,19 +217,18 @@ pub unsafe extern "stdcall" fn CreateWindowExW(
         };
 
         let l_param = (&create as *const CreateStructW) as isize;
-        let _ = unsafe {
-            common::send_message(
-                hwnd,
-                window_message::WM_CREATE,
-                0,
-                l_param,
-                |proc_fn, h, msg, wp, lp| {
-                    let f: extern "stdcall" fn(HWND, u32, usize, isize) -> isize =
-                        std::mem::transmute(proc_fn);
-                    f(h, msg, wp, lp)
-                },
-            )
+        let call_wnd_proc = |proc_fn, h, msg, wp, lp| {
+            let f: extern "stdcall" fn(HWND, u32, usize, isize) -> isize =
+                std::mem::transmute(proc_fn);
+            f(h, msg, wp, lp)
         };
+        let _ = unsafe {
+            common::send_message(hwnd, window_message::WM_CREATE, 0, l_param, call_wnd_proc)
+        };
+
+        // The pair Win32 sends to the window procedure while the window
+        // exists: WM_MOVE, then WM_SIZE.
+        unsafe { common::dispatch_window_created_pair(hwnd, x, y, width, height, &call_wnd_proc) };
     }
 
     hwnd

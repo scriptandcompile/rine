@@ -57,3 +57,18 @@ fn test_window_show() {
          All window show tests passed",
     );
 }
+
+#[test]
+fn test_window_message_loop() {
+    assert_run(
+        "window_message_loop",
+        0,
+        "PASS: LoadCursorA predefined ids\n\
+         PASS: PeekMessageA answers an empty queue\n\
+         PASS: CreateWindowExA dispatched WM_CREATE, WM_MOVE, WM_SIZE\n\
+         PASS: PeekMessageA sees the posted queue\n\
+         PASS: message loop pumped the first paint\n\
+         PASS: DestroyWindow dispatched WM_DESTROY\n\
+         All window message loop tests passed",
+    );
+}

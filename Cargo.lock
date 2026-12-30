@@ -3778,6 +3778,7 @@ name = "rine-common-comdlg32"
 version = "0.1.4"
 dependencies = [
  "rfd",
+ "rine-common-kernel32",
  "rine-types",
  "serial_test",
  "text",
