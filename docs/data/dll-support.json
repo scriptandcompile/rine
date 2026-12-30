@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-30T00:19:01.627520+00:00",
+  "generatedAt": "2026-12-30T01:44:08.878749+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -217,8 +217,21 @@
     },
     {
       "name": "gdi32.dll",
-      "functionCount": 19,
+      "functionCount": 25,
       "functions": [
+        {
+          "name": "AbortDoc",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "ops::AbortDoc",
+            "source": "gdi32 - ops.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "ops::AbortDoc",
+            "source": "gdi32 - ops.rs"
+          }
+        },
         {
           "name": "BitBlt",
           "x64": {
@@ -337,6 +350,32 @@
           }
         },
         {
+          "name": "EndDoc",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "ops::EndDoc",
+            "source": "gdi32 - ops.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "ops::EndDoc",
+            "source": "gdi32 - ops.rs"
+          }
+        },
+        {
+          "name": "EndPage",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "ops::EndPage",
+            "source": "gdi32 - ops.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "ops::EndPage",
+            "source": "gdi32 - ops.rs"
+          }
+        },
+        {
           "name": "GetStockObject",
           "x64": {
             "status": "implemented",
@@ -437,6 +476,45 @@
           "x86": {
             "status": "partial",
             "symbol": "ops::SetMapMode",
+            "source": "gdi32 - ops.rs"
+          }
+        },
+        {
+          "name": "StartDocA",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "ops::StartDocA",
+            "source": "gdi32 - ops.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "ops::StartDocA",
+            "source": "gdi32 - ops.rs"
+          }
+        },
+        {
+          "name": "StartDocW",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "ops::StartDocW",
+            "source": "gdi32 - ops.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "ops::StartDocW",
+            "source": "gdi32 - ops.rs"
+          }
+        },
+        {
+          "name": "StartPage",
+          "x64": {
+            "status": "stubbed",
+            "symbol": "ops::StartPage",
+            "source": "gdi32 - ops.rs"
+          },
+          "x86": {
+            "status": "stubbed",
+            "symbol": "ops::StartPage",
             "source": "gdi32 - ops.rs"
           }
         },
@@ -5180,17 +5258,17 @@
     }
   ],
   "totals": {
-    "functions": 394,
+    "functions": 400,
     "x64": {
       "implemented": 159,
       "partial": 201,
-      "stubbed": 28,
+      "stubbed": 34,
       "unimplemented": 6
     },
     "x86": {
       "implemented": 158,
       "partial": 207,
-      "stubbed": 28,
+      "stubbed": 34,
       "unimplemented": 1
     }
   }

@@ -10,6 +10,7 @@ use crate::telemetry::{notify_bitmap_alloc, notify_bitmap_free};
 mod constants;
 mod drawing;
 mod object_ops;
+mod print_job;
 mod text;
 
 pub(crate) use constants::bitmap_bytes;
@@ -35,6 +36,7 @@ pub use object_ops::{
     delete_object, get_logical_font_info, get_stock_object, release_window_dc,
     release_window_device_contexts, select_object, set_bk_mode, set_map_mode,
 };
+pub use print_job::{abort_doc, end_doc, end_page, start_doc, start_page};
 pub use text::{
     get_text_extent_point, get_text_extent_point_a, get_text_extent_point32, text_out,
     write_text_extent_point32,

@@ -729,3 +729,143 @@ pub unsafe extern "stdcall" fn GetTextExtentPoint32W(
         common::get_text_extent_point32(hdc, &text, size)
     }
 }
+
+/// Starts a print job on the specified device context (ANSI variant).
+///
+/// # Arguments
+/// * `_hdc`: A handle to the device context the job would start on.
+/// * `_doc_info`: A pointer to a `DOCINFO` structure naming the document to spool.
+///
+/// # Returns
+/// The print job number, greater than zero, on success;
+/// `SP_ERROR` (0) on failure. This stub answers 0.
+///
+/// # Safety
+/// The caller must pass a valid device context handle and a valid `DOCINFO`
+/// pointer. The stub reads neither.
+///
+/// # Notes
+/// Missing implementation features:
+/// - The run mounts no print spool, so every `StartDoc` fails with 0: the
+///   guest sees "cannot print", and `StartPage`, `EndPage`, and `EndDoc`
+///   never meet a job to work on.
+#[rine_dlls::stubbed]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn StartDocA(_hdc: usize, _doc_info: usize) -> i32 {
+    common::start_doc(_hdc, _doc_info)
+}
+
+/// Starts a print job on the specified device context (Unicode variant).
+///
+/// # Arguments
+/// * `_hdc`: A handle to the device context the job would start on.
+/// * `_doc_info`: A pointer to a `DOCINFO` structure naming the document to spool.
+///
+/// # Returns
+/// The print job number, greater than zero, on success;
+/// `SP_ERROR` (0) on failure. This stub answers 0.
+///
+/// # Safety
+/// The caller must pass a valid device context handle and a valid `DOCINFO`
+/// pointer. The stub reads neither.
+///
+/// # Notes
+/// Missing implementation features:
+/// - See [`StartDocA`]: the run holds no print spool to start a job on.
+#[rine_dlls::stubbed]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn StartDocW(_hdc: usize, _doc_info: usize) -> i32 {
+    common::start_doc(_hdc, _doc_info)
+}
+
+/// Starts a page in the print job on the specified device context.
+///
+/// # Arguments
+/// * `_hdc`: A handle to the device context holding the job.
+///
+/// # Returns
+/// The page number, greater than zero, on success; `SP_ERROR` (0) on
+/// failure. This stub answers 0.
+///
+/// # Safety
+/// The caller must pass a device context handle that names a started job.
+///
+/// # Notes
+/// Missing implementation features:
+/// - `StartDoc` answers 0, so this entry never meets a job whose page it
+///   could start.
+#[rine_dlls::stubbed]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn StartPage(_hdc: usize) -> i32 {
+    common::start_page(_hdc)
+}
+
+/// Ends a page in the print job on the specified device context.
+///
+/// # Arguments
+/// * `_hdc`: A handle to the device context holding the job.
+///
+/// # Returns
+/// The page number, greater than zero, on success; `SP_ERROR` (0) on
+/// failure. This stub answers 0.
+///
+/// # Safety
+/// The caller must pass a device context handle that names a started job.
+///
+/// # Notes
+/// Missing implementation features:
+/// - `StartDoc` answers 0, so this entry never meets a job whose page it
+///   could end.
+#[rine_dlls::stubbed]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn EndPage(_hdc: usize) -> i32 {
+    common::end_page(_hdc)
+}
+
+/// Ends the print job on the specified device context.
+///
+/// # Arguments
+/// * `_hdc`: A handle to the device context holding the job.
+///
+/// # Returns
+/// The print job number, greater than zero, on success; `SP_ERROR` (0) on
+/// failure. This stub answers 0.
+///
+/// # Safety
+/// The caller must pass a device context handle that names a started job.
+///
+/// # Notes
+/// Missing implementation features:
+/// - `StartDoc` answers 0, so this entry never meets a job it could close.
+#[rine_dlls::stubbed]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn EndDoc(_hdc: usize) -> i32 {
+    common::end_doc(_hdc)
+}
+
+/// Stops the current print job and discards everything it spooled.
+///
+/// # Arguments
+/// * `_hdc`: A handle to the device context holding the job.
+///
+/// # Returns
+/// `SP_ABORTDOC` (2) when the abort succeeds; `SP_ERROR` (0) on failure.
+/// This stub answers 0.
+///
+/// # Safety
+/// The caller must pass a device context handle that names a started job.
+///
+/// # Notes
+/// Missing implementation features:
+/// - `StartDoc` answers 0, so this entry never meets a job it could abort.
+#[rine_dlls::stubbed]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "stdcall" fn AbortDoc(_hdc: usize) -> i32 {
+    common::abort_doc(_hdc)
+}
