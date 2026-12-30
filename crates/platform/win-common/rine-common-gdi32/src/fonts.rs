@@ -120,6 +120,11 @@ pub struct FaceMetrics {
     pub leading: i32,
     /// A representative glyph advance, for a control sizing a box of text.
     pub average_char_width: i32,
+    /// The widest advance the face offers at the requested height, measured
+    /// from the same advances [`measure_text`]'s layout walk sums; a host
+    /// with no font file to measure answers the half-height stand-in that
+    /// [`fallback_metrics`] lays out.
+    pub max_char_width: i32,
 }
 
 /// The metrics of the face `render` resolves to, at the requested height:
@@ -138,9 +143,14 @@ pub fn text_metrics(render: &TextRender) -> FaceMetrics {
     ) {
         Some(face) => face,
         None => {
+            // A host with no font file to measure follows the requested
+            // height everywhere: the pseudo-face's glyphs are all as wide
+            // as the stand-in `fallback_metrics` lays out, and its line is
+            // just tall enough.
             let height = px as i32;
             return FaceMetrics {
                 average_char_width: (height / 2).max(1),
+                max_char_width: (height / 2).max(1),
                 height,
                 ascent: height,
                 descent: 0,
@@ -158,15 +168,33 @@ pub fn text_metrics(render: &TextRender) -> FaceMetrics {
                 .max(0.0)
                 .round() as i32,
             average_char_width: face.metrics('n', px).advance_width.round().max(1.0) as i32,
+            max_char_width: max_advance_width(&face, px),
         },
+        // The face is real but keeps no usable line metrics table: the
+        // advances it does answer stay measured, and only the line height
+        // falls back on the requested pixel height.
         None => FaceMetrics {
             height: px as i32,
             ascent: px as i32,
             descent: 0,
             leading: 0,
-            average_char_width: (px as i32 / 2).max(1),
+            average_char_width: face.metrics('n', px).advance_width.round().max(1.0) as i32,
+            max_char_width: max_advance_width(&face, px),
         },
     }
+}
+
+/// The widest advance the face offers at `px` — measured over the printable
+/// ASCII range, which is what [`measure_text`] and [`rasterize_text`] walks
+/// actually lay out for the text entries, from the same `metrics` advances
+/// those walks sum. Windows' widest advance across a face's full charset
+/// would need the face's own table, a constant this slice never copies.
+fn max_advance_width(face: &Font, px: f32) -> i32 {
+    (b' '..=b'~')
+        .map(|byte| face.metrics(char::from(byte), px).advance_width)
+        .fold(0.0f32, f32::max)
+        .round()
+        .max(1.0) as i32
 }
 
 /// Measures `text` as it would be laid out with `render`, returning the
@@ -458,6 +486,7 @@ mod tests {
             assert!(metrics.descent >= 0);
             assert!(metrics.leading >= 0);
             assert!(metrics.average_char_width > 0);
+            assert!(metrics.max_char_width >= metrics.average_char_width);
             let measured = measure_text(&render, "");
             assert_eq!(
                 metrics.height, measured.cy,
@@ -475,6 +504,8 @@ mod tests {
         assert!(large.height >= small.height * 2);
         assert!(large.height <= small.height * 4);
         assert!(large.ascent >= small.ascent * 2 / 3);
+        assert!(large.max_char_width >= small.max_char_width * 2);
+        assert!(large.average_char_width >= small.average_char_width * 2);
     }
 
     #[test]

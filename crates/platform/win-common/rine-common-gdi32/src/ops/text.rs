@@ -193,15 +193,17 @@ pub unsafe fn write_text_extent_point32(
 /// reading the box sees a consistent record, never uninitialized memory.
 ///
 /// # Notes
-/// The measured half — height, ascent, descent, internal leading, average
-/// advance — comes from [`crate::fonts::text_metrics`]. Fixed values
-/// answer `tmFirstChar` 0x20, `tmLastChar` 0xFF, `tmDefaultChar` and
+/// The measured half — height, ascent, descent, internal leading, and the
+/// average and widest glyph advances — comes from
+/// [`crate::fonts::text_metrics`]: `tmAveCharWidth` is the face's `'n'`
+/// advance, `tmMaxCharWidth` its widest advance at the requested height,
+/// measured from the advances the layout walk sums. Fixed values answer
+/// `tmFirstChar` 0x20, `tmLastChar` 0xFF, `tmDefaultChar` and
 /// `tmBreakChar` a space, `tmOverhang` 0, `tmDigitizedAspectX`/
 /// `tmDigitizedAspectY` 1, and `tmExternalLeading` 0. Fields left to
-/// sibling slices — the widest glyph advance, and the font fields the
-/// guest passed to `CreateFont*`: weight, italic, underlined, struck out,
-/// pitch and family, charset — carry zero values, so the box a guest
-/// reads is always fully written.
+/// sibling slices — the font fields the guest passed to `CreateFont*`:
+/// weight, italic, underlined, struck out, pitch and family, charset —
+/// carry zero values, so the box a guest reads is always fully written.
 pub fn get_text_metrics(state: &GdiState, hdc: usize) -> Option<TextMetricA> {
     if !state.dcs.contains_key(&hdc) {
         return None;
@@ -215,7 +217,7 @@ pub fn get_text_metrics(state: &GdiState, hdc: usize) -> Option<TextMetricA> {
         tm_internal_leading: metrics.leading,
         tm_external_leading: 0,
         tm_ave_char_width: metrics.average_char_width,
-        tm_max_char_width: 0,
+        tm_max_char_width: metrics.max_char_width,
         tm_weight: 0,
         tm_overhang: 0,
         tm_digitized_aspect_x: 1,
@@ -279,6 +281,7 @@ mod tests {
             assert!(metrics.tm_ascent > 0);
             assert!(metrics.tm_descent >= 0);
             assert!(metrics.tm_ave_char_width > 0);
+            assert!(metrics.tm_max_char_width >= metrics.tm_ave_char_width);
 
             // The record's own values, never uninitialized memory.
             assert_eq!(metrics.tm_first_char, b' ');
@@ -312,6 +315,60 @@ mod tests {
             assert_eq!(
                 metrics.tm_height, extent.cy,
                 "metrics height and extent cy disagree on one face"
+            );
+        }
+    }
+
+    #[test]
+    fn get_text_metrics_grows_with_selected_font_height() {
+        // The face-measured `TEXTMETRICA` fields ride the face's own
+        // advances and line metrics at the requested height, like the
+        // extent-height test above.
+        let mut state = GdiState::default();
+        unsafe {
+            let dc = acquire_window_dc(&mut state, 0x111, 60, 40);
+            let small = create_font(&mut state, -12, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, None);
+            let large = create_font(&mut state, -36, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, None);
+            select_object(&mut state, dc, small);
+            let small_metrics = get_text_metrics(&state, dc).expect("window DC answers metrics");
+            select_object(&mut state, dc, large);
+            let large_metrics = get_text_metrics(&state, dc).expect("window DC answers metrics");
+
+            // A 12px font request answers tmHeight near 12.
+            assert!(
+                (9..=17).contains(&small_metrics.tm_height),
+                "height -12 measured tmHeight {}",
+                small_metrics.tm_height
+            );
+            // The face answers tmMaxCharWidth with its widest advance at
+            // that height: never a constant, always at least as wide as
+            // the average advance, even when a monospace face ties them.
+            assert!(small_metrics.tm_max_char_width > 0);
+            assert!(small_metrics.tm_max_char_width >= small_metrics.tm_ave_char_width);
+
+            // Tripling the requested height scales the measured fields
+            // proportionally; bounds stay proportional because the exact
+            // face depends on the host's fonts.
+            assert!(
+                (small_metrics.tm_height * 2..=small_metrics.tm_height * 4)
+                    .contains(&large_metrics.tm_height),
+                "height -36 measured tmHeight {}, expected near 3x {}",
+                large_metrics.tm_height,
+                small_metrics.tm_height
+            );
+            assert!(
+                (small_metrics.tm_ave_char_width * 2..=small_metrics.tm_ave_char_width * 4)
+                    .contains(&large_metrics.tm_ave_char_width),
+                "height -36 measured tmAveCharWidth {}, expected near 3x {}",
+                large_metrics.tm_ave_char_width,
+                small_metrics.tm_ave_char_width
+            );
+            assert!(
+                (small_metrics.tm_max_char_width * 2..=small_metrics.tm_max_char_width * 4)
+                    .contains(&large_metrics.tm_max_char_width),
+                "height -36 measured tmMaxCharWidth {}, expected near 3x {}",
+                large_metrics.tm_max_char_width,
+                small_metrics.tm_max_char_width
             );
         }
     }

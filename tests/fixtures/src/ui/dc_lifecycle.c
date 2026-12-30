@@ -71,7 +71,8 @@ int main(void) {
     }
     TEXTMETRICA metrics;
     if (!GetTextMetricsA(dc, &metrics) ||
-        metrics.tmHeight <= 0 || metrics.tmAscent <= 0 || metrics.tmAveCharWidth <= 0) {
+        metrics.tmHeight <= 0 || metrics.tmAscent <= 0 || metrics.tmAveCharWidth <= 0 ||
+        metrics.tmMaxCharWidth < metrics.tmAveCharWidth) {
         puts("FAIL: GetTextMetricsA(selected font)");
         return 1;
     }
@@ -92,7 +93,8 @@ int main(void) {
     // default UI face, never an uninitialized box.
     TEXTMETRICA ui_metrics;
     if (!GetTextMetricsA(buffer, &ui_metrics) ||
-        ui_metrics.tmHeight <= 0 || ui_metrics.tmAscent <= 0 || ui_metrics.tmAveCharWidth <= 0) {
+        ui_metrics.tmHeight <= 0 || ui_metrics.tmAscent <= 0 || ui_metrics.tmAveCharWidth <= 0 ||
+        ui_metrics.tmMaxCharWidth < ui_metrics.tmAveCharWidth) {
         puts("FAIL: GetTextMetricsA(no font selected)");
         return 1;
     }

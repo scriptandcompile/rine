@@ -966,10 +966,12 @@ pub unsafe extern "stdcall" fn GetTextCharset(_hdc: usize) -> i32 {
 /// # Notes
 /// The line metrics come from the face the run resolved the DC's logical
 /// font onto — the same renderer `TextOut` and the extents ink with. The
-/// fields this slice leaves to its sibling slices — the widest glyph
-/// advance and the font fields the guest set in `CreateFont*` (weight,
-/// italic, pitch and family, charset) — carry zero values, so the block
-/// stays a consistent, fully written record, never an uninitialized box.
+/// average and widest glyph advances are measured from that face's own
+/// advances at the requested height. The fields this slice leaves to its
+/// sibling slices — the font fields the guest set in `CreateFont*`
+/// (weight, italic, pitch and family, charset) — carry zero values, so
+/// the block stays a consistent, fully written record, never an
+/// uninitialized box.
 #[rine_dlls::implemented]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
