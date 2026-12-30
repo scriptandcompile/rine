@@ -1,3 +1,4 @@
+use super::text::selected_font;
 use super::*;
 use rine_types::errors::ERROR_INVALID_HANDLE;
 use rine_types::last_error::set_last_error;
@@ -768,16 +769,12 @@ pub unsafe fn delete_object(state: &mut GdiState, object: usize) -> BOOL {
 /// * `hdc` - A handle to the device context whose font to report.
 ///
 /// # Returns
-/// `0`. A charset index's failure value.
-///
-/// # Notes
-/// Missing implementation features:
-/// - The run resolves a logical font onto a host face but does not carry a
-///   charset through to this entry, so the query answers 0 rather than the
-///   selected face's charset.
-pub fn get_text_charset(hdc: usize) -> i32 {
-    let _ = hdc;
-    0
+/// The charset the guest asked the selected font for, carried as the guest
+/// passed it to `CreateFont*`. A device context with no font selected
+/// answers 0, consistent with the default UI fallback the text entries
+/// already use.
+pub fn get_text_charset(state: &GdiState, hdc: usize) -> i32 {
+    selected_font(state, hdc).map_or(0, |font| font.char_set as i32)
 }
 
 #[cfg(test)]
@@ -1096,6 +1093,24 @@ mod tests {
                 face_name,
                 "face name for index {index}"
             );
+        }
+    }
+
+    #[test]
+    fn get_text_charset_answers_the_selected_font_record_charset() {
+        // The charset comes from the record the guest selected, not a
+        // guess: the entry carries the record's own charset. With no font
+        // selected the entry answers 0, the default UI fallback's value.
+        let mut state = GdiState::default();
+        unsafe {
+            let dc = acquire_window_dc(&mut state, 0x111, 60, 40);
+            assert_eq!(get_text_charset(&state, dc), 0, "default UI fallback");
+
+            let font = create_font(
+                &mut state, -16, 0, 0, 0, 700, 0, 0, 0, 0x004E, 0, 0, 0, 0, None,
+            );
+            select_object(&mut state, dc, font);
+            assert_eq!(get_text_charset(&state, dc), 0x4E);
         }
     }
 

@@ -33,17 +33,17 @@ pub use global::{
     acquire_window_dc, bit_blt, blit_window_surface, create_compatible_bitmap,
     create_compatible_dc, create_font_a, create_font_w, create_pen, create_solid_brush, delete_dc,
     delete_object, ensure_window_surface, fill_window_surface, frame_window_surface,
-    get_logical_font_info, get_stock_object, get_text_extent_point_a, get_text_extent_point32,
-    get_text_metrics_a, release_window_dc, release_window_device_contexts, release_window_surface,
-    select_object, set_bk_mode, set_map_mode, text_on_window_surface, text_out,
-    window_surface_pixels,
+    get_logical_font_info, get_stock_object, get_text_charset, get_text_extent_point_a,
+    get_text_extent_point32, get_text_metrics_a, release_window_dc, release_window_device_contexts,
+    release_window_surface, select_object, set_bk_mode, set_map_mode, text_on_window_surface,
+    text_out, window_surface_pixels,
 };
 pub use ops::{
     BLACK_BRUSH, BLACK_PEN, DC_BRUSH, DC_PEN, DKGRAY_BRUSH, GRAY_BRUSH, HOLLOW_BRUSH, LTGRAY_BRUSH,
     LogicalFontInfo, MM_ANISOTROPIC, MM_HIENGLISH, MM_HIMETRIC, MM_ISOTROPIC, MM_LOENGLISH,
     MM_LOMETRIC, MM_TEXT, MM_TWIPS, NULL_BRUSH, NULL_PEN, OPAQUE, SRCCOPY, TRANSPARENT,
     WHITE_BRUSH, WHITE_PEN, abort_doc, create_dc_a, end_doc, end_page, get_device_caps,
-    get_text_charset, get_text_metrics, lp_to_dp, set_abort_proc, set_viewport_ext_ex,
-    set_window_ext_ex, start_doc, start_page,
+    get_text_metrics, lp_to_dp, set_abort_proc, set_viewport_ext_ex, set_window_ext_ex, start_doc,
+    start_page,
 };
 pub use state::{GDI_HANDLE_BASE, GdiState, host_gdi_state_cell};

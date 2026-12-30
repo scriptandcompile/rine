@@ -53,19 +53,34 @@ pub fn text_out(state: &mut GdiState, hdc: usize, x: i32, y: i32, text: &str) ->
     }
 }
 
-/// The renderer parameters for the logical font selected into `hdc`, or the
-/// default UI renderer when no font is selected (the font mapper's default
-/// on Windows).
-fn selected_text_render(state: &GdiState, hdc: usize) -> TextRender {
+/// The font object selected into `hdc`'s device context, or `None` when
+/// the DC has no font selected. [`selected_text_render`] answers that
+/// case with [`TextRender::default_ui`].
+pub(super) fn selected_font(state: &GdiState, hdc: usize) -> Option<&Font> {
     state
         .dcs
         .get(&hdc)
         .and_then(|dc| dc.selected_font)
-        .and_then(|handle| match state.objects.get(&handle) {
-            Some(GdiObject::Font(font)) => Some(TextRender::from_gdi_font(font)),
+        .and_then(|handle| state.objects.get(&handle))
+        .and_then(|object| match object {
+            GdiObject::Font(font) => Some(font),
             _ => None,
         })
-        .unwrap_or_else(TextRender::default_ui)
+}
+
+/// The renderer parameters for the logical font selected into `hdc`, or the
+/// default UI renderer when no font is selected (the font mapper's default
+/// on Windows).
+fn selected_text_render(state: &GdiState, hdc: usize) -> TextRender {
+    match selected_font(state, hdc) {
+        Some(font) => TextRender::from_gdi_font(font),
+        None => TextRender::default_ui(),
+    }
+}
+
+/// A `CreateFont*` `BOOL` flag answered as a `TEXTMETRICA` `BYTE` flag.
+const fn byte_flag(value: u32) -> u8 {
+    (value != 0) as u8
 }
 
 /// Computes the text extent using the same font renderer [`text_out`]
@@ -200,16 +215,19 @@ pub unsafe fn write_text_extent_point32(
 /// measured from the advances the layout walk sums. Fixed values answer
 /// `tmFirstChar` 0x20, `tmLastChar` 0xFF, `tmDefaultChar` and
 /// `tmBreakChar` a space, `tmOverhang` 0, `tmDigitizedAspectX`/
-/// `tmDigitizedAspectY` 1, and `tmExternalLeading` 0. Fields left to
-/// sibling slices — the font fields the guest passed to `CreateFont*`:
+/// `tmDigitizedAspectY` 1, and `tmExternalLeading` 0. The flag fields —
 /// weight, italic, underlined, struck out, pitch and family, charset —
-/// carry zero values, so the box a guest reads is always fully written.
+/// echo the record the guest passed to `CreateFont*` and selected into
+/// the device context, carried as the guest asked for them. A device
+/// context with no font selected answers their zero values, consistent
+/// with the default UI fallback the text entries already use.
 pub fn get_text_metrics(state: &GdiState, hdc: usize) -> Option<TextMetricA> {
     if !state.dcs.contains_key(&hdc) {
         return None;
     }
 
     let metrics = crate::fonts::text_metrics(&selected_text_render(state, hdc));
+    let record = selected_font(state, hdc);
     Some(TextMetricA {
         tm_height: metrics.height,
         tm_ascent: metrics.ascent,
@@ -218,7 +236,7 @@ pub fn get_text_metrics(state: &GdiState, hdc: usize) -> Option<TextMetricA> {
         tm_external_leading: 0,
         tm_ave_char_width: metrics.average_char_width,
         tm_max_char_width: metrics.max_char_width,
-        tm_weight: 0,
+        tm_weight: record.map_or(0, |font| font.weight),
         tm_overhang: 0,
         tm_digitized_aspect_x: 1,
         tm_digitized_aspect_y: 1,
@@ -226,11 +244,11 @@ pub fn get_text_metrics(state: &GdiState, hdc: usize) -> Option<TextMetricA> {
         tm_last_char: 0xFF,
         tm_default_char: b' ',
         tm_break_char: b' ',
-        tm_italic: 0,
-        tm_underlined: 0,
-        tm_struck_out: 0,
-        tm_pitch_and_family: 0,
-        tm_char_set: 0,
+        tm_italic: record.map_or(0, |font| byte_flag(font.italic)),
+        tm_underlined: record.map_or(0, |font| byte_flag(font.underline)),
+        tm_struck_out: record.map_or(0, |font| byte_flag(font.strike_out)),
+        tm_pitch_and_family: record.map_or(0, |font| (font.pitch_and_family & 0xFF) as u8),
+        tm_char_set: record.map_or(0, |font| (font.char_set & 0xFF) as u8),
     })
 }
 
@@ -283,6 +301,15 @@ mod tests {
             assert!(metrics.tm_ave_char_width > 0);
             assert!(metrics.tm_max_char_width >= metrics.tm_ave_char_width);
 
+            // A DC with no font selected answers zero flags, the same
+            // default UI fallback the text entries already use.
+            assert_eq!(metrics.tm_weight, 0);
+            assert_eq!(metrics.tm_italic, 0);
+            assert_eq!(metrics.tm_underlined, 0);
+            assert_eq!(metrics.tm_struck_out, 0);
+            assert_eq!(metrics.tm_pitch_and_family, 0);
+            assert_eq!(metrics.tm_char_set, 0);
+
             // The record's own values, never uninitialized memory.
             assert_eq!(metrics.tm_first_char, b' ');
             assert_eq!(metrics.tm_last_char, 0xFF);
@@ -316,6 +343,42 @@ mod tests {
                 metrics.tm_height, extent.cy,
                 "metrics height and extent cy disagree on one face"
             );
+        }
+    }
+
+    #[test]
+    fn get_text_metrics_flag_fields_echo_the_selected_font_record() {
+        // The flag half comes from the record the guest itself passed to
+        // `CreateFont*` and selected into the device context — a guest
+        // that asks for a bold, italic, underlined, fixed-pitch font
+        // reads its own choices back, not the resolved face's guesses.
+        let mut state = GdiState::default();
+        unsafe {
+            let dc = acquire_window_dc(&mut state, 0x111, 60, 40);
+            let font = create_font(
+                &mut state, -16, 0, 0, 0, 700, 1, 1, 1, 1, 0, 0, 0, 0x0031, None,
+            );
+            select_object(&mut state, dc, font);
+
+            let metrics = get_text_metrics(&state, dc).expect("window DC answers metrics");
+            assert_eq!(metrics.tm_weight, 700, "tmWeight echoes FW_BOLD");
+            assert_eq!(metrics.tm_italic, 1);
+            assert_eq!(metrics.tm_underlined, 1);
+            assert_eq!(metrics.tm_struck_out, 1);
+            assert_eq!(metrics.tm_pitch_and_family, 0x31, "FF_MODERN | FIXED_PITCH");
+            assert_eq!(metrics.tm_char_set, 1);
+
+            // The record travels with the handle the guest selected: a
+            // second request with different flags answers its own record,
+            // and the measured half keeps its own source.
+            let other = create_font(&mut state, -16, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, None);
+            select_object(&mut state, dc, other);
+            let metrics = get_text_metrics(&state, dc).expect("window DC answers metrics");
+            assert_eq!(metrics.tm_weight, 400);
+            assert_eq!(metrics.tm_italic, 0);
+            assert_eq!(metrics.tm_pitch_and_family, 0);
+            assert_eq!(metrics.tm_char_set, 0);
+            assert!(metrics.tm_height > 0);
         }
     }
 

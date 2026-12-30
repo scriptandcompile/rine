@@ -99,6 +99,37 @@ int main(void) {
         return 1;
     }
 
+    // The flag half of the block echoes the record the guest passed to
+    // CreateFontW and selected into the DC: a bold, italic, underlined,
+    // struck-out, fixed-pitch selection reads back through the metrics,
+    // never as the resolved face's guesses. GetTextCharset answers the
+    // same record's charset.
+    HFONT record = CreateFontW(
+        -14, 0, 0, 0, FW_BOLD, TRUE, TRUE, TRUE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        DEFAULT_QUALITY, FF_MODERN | FIXED_PITCH, NULL);
+    if (!record) {
+        puts("FAIL: CreateFontW(record font)");
+        return 1;
+    }
+    SelectObject(dc, record);
+    TEXTMETRICA record_metrics;
+    if (!GetTextMetricsA(dc, &record_metrics) ||
+        record_metrics.tmWeight != FW_BOLD ||
+        record_metrics.tmItalic != TRUE ||
+        record_metrics.tmUnderlined != TRUE ||
+        record_metrics.tmStruckOut != TRUE ||
+        record_metrics.tmPitchAndFamily != (FF_MODERN | FIXED_PITCH) ||
+        record_metrics.tmCharSet != DEFAULT_CHARSET) {
+        puts("FAIL: GetTextMetricsA(guest's own font record)");
+        return 1;
+    }
+    if (GetTextCharset(dc) != DEFAULT_CHARSET) {
+        puts("FAIL: GetTextCharset(guest's own font record)");
+        return 1;
+    }
+    puts("PASS: GetTextMetricsA echoes the guest's own CreateFontW record");
+
     // A paint session left open when the window dies: the destroy must
     // release the session's DC and surface, not leave the guest's handles
     // bound to them.

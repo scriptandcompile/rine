@@ -925,23 +925,21 @@ pub unsafe extern "win64" fn GetDeviceCaps(_hdc: usize, _index: i32) -> i32 {
 /// Reports the charset of the font a device context currently selects.
 ///
 /// # Arguments
-/// * `_hdc`: A handle to the device context whose font to report.
+/// * `hdc`: A handle to the device context whose font to report.
 ///
 /// # Returns
-/// The charset value. This stub answers 0, a charset index's failure value.
+/// The charset the guest asked the selected font for, carried as the guest
+/// passed it to `CreateFont*`. A device context with no font selected
+/// answers 0, consistent with the default UI fallback the text entries
+/// already use.
 ///
 /// # Safety
 /// The caller must pass a device context handle created by this runtime.
-///
-/// # Notes
-/// Missing implementation features:
-/// - The run resolves a logical font onto a host face but does not carry a
-///   charset through to this entry.
-#[rine_dlls::stubbed]
+#[rine_dlls::implemented]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetTextCharset(_hdc: usize) -> i32 {
-    common::get_text_charset(_hdc)
+pub unsafe extern "win64" fn GetTextCharset(hdc: usize) -> i32 {
+    common::get_text_charset(hdc)
 }
 
 /// Writes the metrics of the font a device context currently selects.
@@ -963,11 +961,12 @@ pub unsafe extern "win64" fn GetTextCharset(_hdc: usize) -> i32 {
 /// The line metrics come from the face the run resolved the DC's logical
 /// font onto — the same renderer `TextOut` and the extents ink with. The
 /// average and widest glyph advances are measured from that face's own
-/// advances at the requested height. The fields this slice leaves to its
-/// sibling slices — the font fields the guest set in `CreateFont*`
-/// (weight, italic, pitch and family, charset) — carry zero values, so
-/// the block stays a consistent, fully written record, never an
-/// uninitialized box.
+/// advances at the requested height. The flag fields — weight, italic,
+/// underlined, struck out, pitch and family, charset — echo the record
+/// the guest passed to `CreateFont*` and selected into the device
+/// context. A device context with no font selected answers their zero
+/// values, so the block stays a consistent, fully written record, never
+/// an uninitialized box.
 #[rine_dlls::implemented]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]

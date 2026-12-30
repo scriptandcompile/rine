@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-30T06:11:40.673428+00:00",
+  "generatedAt": "2026-12-30T07:04:51.855659+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -443,12 +443,12 @@
         {
           "name": "GetTextCharset",
           "x64": {
-            "status": "stubbed",
+            "status": "implemented",
             "symbol": "ops::GetTextCharset",
             "source": "gdi32 - ops.rs"
           },
           "x86": {
-            "status": "stubbed",
+            "status": "implemented",
             "symbol": "ops::GetTextCharset",
             "source": "gdi32 - ops.rs"
           }
@@ -5416,15 +5416,15 @@
   "totals": {
     "functions": 412,
     "x64": {
-      "implemented": 160,
+      "implemented": 161,
       "partial": 201,
-      "stubbed": 45,
+      "stubbed": 44,
       "unimplemented": 6
     },
     "x86": {
-      "implemented": 159,
+      "implemented": 160,
       "partial": 207,
-      "stubbed": 45,
+      "stubbed": 44,
       "unimplemented": 1
     }
   }

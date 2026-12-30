@@ -23,6 +23,11 @@ pub unsafe fn get_stock_object(object: i32) -> usize {
     with_gdi_state(|state| ops::get_stock_object(state, object))
 }
 
+/// Reports the charset of the font a device context currently selects.
+pub fn get_text_charset(hdc: usize) -> i32 {
+    with_gdi_state(|state| ops::get_text_charset(state, hdc))
+}
+
 /// # Safety
 /// See [`ops::create_compatible_dc`].
 pub unsafe fn create_compatible_dc(hdc: usize) -> usize {
