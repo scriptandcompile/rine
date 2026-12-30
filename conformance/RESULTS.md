@@ -42,10 +42,11 @@ outright. Everything below is a case where wine and rine *still disagree*
 - `text_extents` — identical on both arches (wine exit 0, rine exit 0).
   The new case measures a text row through the extent family, and prints
   per call whether it answered, that `GetTextExtentPoint32A`,
-  `GetTextExtentPoint32W` and plain `GetTextExtentPointA` agree for one
-  string, that a taller `CreateFontA` record grows the extent, that the
-  stock `DEFAULT_GUI_FONT` font measures, and that `TextOutA` inks; see
-  the section below.
+  `GetTextExtentPoint32W`, `GetTextExtentPointA` and
+  `GetTextExtentPointW` measure one string the same, that a taller
+  `CreateFontA` record grows the extent, that the stock
+  `DEFAULT_GUI_FONT` font measures, and that `TextOutA` inks; see the
+  section below.
 - `engine_answer` exit codes, `wine_power` exit codes — as clean as the
   entries make them look.
 - `wine_thread` — the port runs clean through rine on both arches since
@@ -145,23 +146,24 @@ trade this track's answer for a baseline entry of its own.
 ## What the new text-extent case pins, and what it crosses
 
 `text_extents` measures `"Hello"` through the extent family —
-`GetTextExtentPoint32A`, `GetTextExtentPoint32W`, and plain
-`GetTextExtentPointA` — under a `CreateFontA` record the case selects,
-and prints whether each call answered, whether the three spellings agree
-on one extent, whether the extent is positive, and whether a repeat call
-names the same extent. A taller `CreateFontA` record grows the extent's
-width and height; the stock `DEFAULT_GUI_FONT` font issue #118 answers
-selects and measures positive, and `TextOutA` inks its row into a
-`CreateCompatibleBitmap` selected into the memory DC. No raw extent
-reaches the capture — each engine measures with the host faces its own
-font matching picks, so the case pins facts about the answers the way the
-stock-object and blit cases pin handle presence and BOOLs, and the two
-engines agree on all 14 fact lines on both arches.
+`GetTextExtentPoint32A`, `GetTextExtentPoint32W`, plain
+`GetTextExtentPointA`, and the fourth member the case adds to the
+adapter, `GetTextExtentPointW` — under a `CreateFontA` record the case
+selects, and prints whether each call answered, whether the four
+spellings measure one string the same, whether the extent is positive,
+and whether a repeat call names the same extent. A taller `CreateFontA`
+record grows the extent's width and height; the stock `DEFAULT_GUI_FONT`
+font issue #118 answers selects and measures positive, and `TextOutA`
+inks its row into a `CreateCompatibleBitmap` selected into the memory
+DC. No raw extent reaches the capture — each engine measures with the
+host faces its own font matching picks, so the case pins facts about the
+answers the way the stock-object and blit cases pin handle presence and
+BOOLs, and the two engines agree on all 15 fact lines on both arches.
 
 The run's trace rows carry the crossings this track retired: the extent
-rows the retag touched now read maturity `implemented` —
-`GetTextExtentPoint32A` on its four measuring calls per arch,
-`GetTextExtentPoint32W` and `GetTextExtentPointA` on one each, beside
+rows now read maturity `implemented` — `GetTextExtentPoint32A` on its
+four measuring calls per arch, `GetTextExtentPoint32W`,
+`GetTextExtentPointA`, and `GetTextExtentPointW` on one each, beside
 `TextOutA` and `GetStockObject` which already carried the tag. Only
 `CreateFontA` keeps its `partial` tag on both lanes' import-binding rows:
 the `CreateFont*` record itself stays a roadmap R14 pick, and the case's

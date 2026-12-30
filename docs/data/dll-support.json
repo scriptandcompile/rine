@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-29T23:46:24.094636+00:00",
+  "generatedAt": "2026-12-30T00:19:01.627520+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -217,7 +217,7 @@
     },
     {
       "name": "gdi32.dll",
-      "functionCount": 18,
+      "functionCount": 19,
       "functions": [
         {
           "name": "BitBlt",
@@ -385,6 +385,19 @@
           "x86": {
             "status": "implemented",
             "symbol": "ops::GetTextExtentPointA",
+            "source": "gdi32 - ops.rs"
+          }
+        },
+        {
+          "name": "GetTextExtentPointW",
+          "x64": {
+            "status": "implemented",
+            "symbol": "ops::GetTextExtentPointW",
+            "source": "gdi32 - ops.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "ops::GetTextExtentPointW",
             "source": "gdi32 - ops.rs"
           }
         },
@@ -5167,15 +5180,15 @@
     }
   ],
   "totals": {
-    "functions": 393,
+    "functions": 394,
     "x64": {
-      "implemented": 158,
+      "implemented": 159,
       "partial": 201,
       "stubbed": 28,
       "unimplemented": 6
     },
     "x86": {
-      "implemented": 157,
+      "implemented": 158,
       "partial": 207,
       "stubbed": 28,
       "unimplemented": 1

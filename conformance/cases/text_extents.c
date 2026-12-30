@@ -5,15 +5,16 @@
 // the case prints the facts about the answers, the way the stock-object and
 // blit cases print handle presence and BOOLs instead of values.
 //
-// The facts: the extent family answers (32A, 32W, and plain A agree for the
-// same string), the extent a bigger font measures really grows, a repeated
-// call names the same extent, the stock `DEFAULT_GUI_FONT` font measures,
-// and `TextOutA` inks its row into a bitmap selected into a memory DC. The
-// SelectObject answers that name the previous pen, brush, or 1x1 bitmap are
-// already the blit case's to pin, so this case leaves the previous-font
-// answer out of the capture: a fresh memory DC's default font is NULL on one
-// engine's books and not the other's, and it is not this track's answer.
-// The extent entries cross on their maturity tags — the rows this track
+// The facts: the extent family answers — 32A, 32W, plain A, and plain W
+// measure the same string the same way; the extent a bigger font
+// measures really grows; a repeated call names the same extent; the
+// stock `DEFAULT_GUI_FONT` font measures; and `TextOutA` inks its row
+// into a bitmap selected into a memory DC. The SelectObject answers
+// that name the previous pen, brush, or 1x1 bitmap are already the blit
+// case's to pin, so this case leaves the previous-font answer out of the
+// capture: a fresh memory DC's default font is NULL on one engine's
+// books and not the other's, and it is not this track's answer. The
+// extent entries cross on their maturity tags — the rows this track
 // retagged read `implemented` in the run's boot-level report.
 #include <windows.h>
 
@@ -49,6 +50,10 @@ int main(void)
              ? "extent32W yes" : "extent32W no");
     puts(GetTextExtentPointA(mem, "Hello", 5, &again_extent)
              ? "extentA yes" : "extentA no");
+    puts(GetTextExtentPointW(mem, L"Hello", 5, &again_extent)
+             && again_extent.cx == small_extent.cx
+             && again_extent.cy == small_extent.cy
+             ? "extentW yes" : "extentW no");
     puts(small_extent.cx == wide_extent.cx && small_extent.cy == wide_extent.cy
              ? "A_W_agree yes" : "A_W_agree no");
     puts(small_extent.cx > 0 && small_extent.cy > 0

@@ -606,6 +606,46 @@ pub unsafe extern "win64" fn GetTextExtentPointA(
     }
 }
 
+/// Computes the width and height of the specified UTF-16LE text string,
+/// using the metrics of the font currently selected into the DC.
+///
+/// # Arguments
+/// * `hdc`: A handle to the device context used for measurement.
+/// * `text`: Pointer to a UTF-16LE string buffer to measure.
+/// * `count`: Number of UTF-16 code units to measure from `text`.
+/// * `size`: Pointer to a `Size` structure that receives the measured extent.
+///
+/// # Returns
+/// Returns `BOOL::TRUE` on success, or `BOOL::FALSE` if inputs are invalid.
+///
+/// # Safety
+/// The caller must ensure `text` points to at least `count` readable UTF-16 code units when `count > 0`.
+/// The caller must ensure `size` is a valid writable pointer to a `Size` structure.
+/// `hdc` must refer to a valid device context handle created by this runtime.
+///
+/// # Notes
+/// Metrics come from the host face matched to the logical font request,
+/// by the same renderer `TextOut` inks with — the inked glyphs sit inside
+/// the reported extent. Windows GDI's exact font-mapper rounding, map-mode
+/// scaling, and escapement rotation stay out (roadmap R14).
+#[rine_dlls::implemented]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetTextExtentPointW(
+    hdc: usize,
+    text: LPCWSTR,
+    count: i32,
+    size: *mut Size,
+) -> BOOL {
+    unsafe {
+        let Some(text) = text.read_string_counted(count) else {
+            return BOOL::FALSE;
+        };
+
+        common::get_text_extent_point32(hdc, &text, size)
+    }
+}
+
 /// Computes the width and height of the specified ANSI text string, using
 /// the metrics of the font currently selected into the DC.
 ///
