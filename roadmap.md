@@ -31,7 +31,7 @@
 
 | # | Track | Area | Blocked by | Next step |
 |---|-------|------|-----------|-----------|
-| R15 | **Windows 95 notepad runs** — the run objective's frontier: the guest opens a window and draws | `crates/platform/win-common/rine-common-gdi32` text metrics, `rine-common-user32` window and message seams, `rine-common-comdlg32` dialogs | — | carry the window and message-loop set to notepad's first paint; issue #126 carries the design |
+| R15 | **Windows 95 notepad runs** — the run objective's frontier: the guest opens a window and draws | `crates/platform/win-common/rine-common-gdi32` text metrics, `rine-common-user32` window and message seams, `rine-common-comdlg32` dialogs | — | paint the edit text and caption the guest sets; issue #128 carries the design |
 | R12 | **Golden-standard visual harness** — golden-image regression of control drawing against pinned canonical environments | new `crates/rine-test-utils`, `crates/platform/win-common/rine-common-user32` composition, `tests/goldens/` | — | transfer the branch's self-contained scaffolding; issue #115 carries the design |
 | R13 | **MSI installer scope for configuration** — one config base per installed package, per-executable overrides, direct-run behavior unchanged | `crates/rine-types` config scope keys, runtime config load/merge, registry + WIN.INI paths, `rine-config` | — | land scope primitives and identity resolution; issue #116 carries the design |
 
