@@ -6,5 +6,7 @@ mod dialogs;
 mod gdi;
 #[path = "ui/print_path.rs"]
 mod print_path;
+#[path = "ui/string_resources.rs"]
+mod string_resources;
 #[path = "ui/window.rs"]
 mod window;

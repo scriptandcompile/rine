@@ -1,0 +1,29 @@
+// String resources in the guest's own image (issue #127).
+//
+// windres reads this file through code page 1252: the literal high bytes on
+// the cp1252 entry below encode a string of smart quotes, ellipsis and e-acute.
+
+LANGUAGE 0x09, 0x01
+STRINGTABLE
+{
+  1 "First string"
+  2 "Second string"
+  3 ""
+  6 "‘’“”…é"
+  7 "Does not fit into a tiny buffer"
+  15 "id fifteen"
+}
+STRINGTABLE
+{
+  16 "id sixteen"
+}
+LANGUAGE 0x09, 0x01
+STRINGTABLE
+{
+  32 "english variant"
+}
+LANGUAGE 0x07, 0x01
+STRINGTABLE
+{
+  32 "german variant"
+}

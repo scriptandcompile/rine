@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-30T21:41:29.688423+00:00",
+  "generatedAt": "2026-12-31T00:56:03.604220+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -4225,7 +4225,7 @@
     },
     {
       "name": "user32.dll",
-      "functionCount": 91,
+      "functionCount": 92,
       "functions": [
         {
           "name": "BeginPaint",
@@ -4854,13 +4854,26 @@
         {
           "name": "LoadStringA",
           "x64": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "load_string::LoadStringA",
             "source": "user32 - load_string.rs"
           },
           "x86": {
-            "status": "partial",
+            "status": "implemented",
             "symbol": "load_string::LoadStringA",
+            "source": "user32 - load_string.rs"
+          }
+        },
+        {
+          "name": "LoadStringW",
+          "x64": {
+            "status": "implemented",
+            "symbol": "load_string::LoadStringW",
+            "source": "user32 - load_string.rs"
+          },
+          "x86": {
+            "status": "implemented",
+            "symbol": "load_string::LoadStringW",
             "source": "user32 - load_string.rs"
           }
         },
@@ -5414,16 +5427,16 @@
     }
   ],
   "totals": {
-    "functions": 412,
+    "functions": 413,
     "x64": {
-      "implemented": 161,
-      "partial": 213,
+      "implemented": 163,
+      "partial": 212,
       "stubbed": 32,
       "unimplemented": 6
     },
     "x86": {
-      "implemented": 160,
-      "partial": 219,
+      "implemented": 162,
+      "partial": 218,
       "stubbed": 32,
       "unimplemented": 1
     }
