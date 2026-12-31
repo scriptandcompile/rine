@@ -244,6 +244,7 @@ pub(crate) unsafe fn destroy_window_on(
         // go with it, so a recycled HWND never inherits their records.
         rine_common_gdi32::release_window_device_contexts(hwnd.as_raw());
         crate::device_context::discard_paint_sessions(hwnd);
+        crate::device_context::discard_update_regions(hwnd);
         rine_types::dev_notify!(on_handle_closed(hwnd.as_raw() as i64));
         BOOL::TRUE
     } else {
@@ -401,9 +402,13 @@ pub(crate) fn invalidate_rect_on(
     _rect: Option<&Rect>,
     erase: BOOL,
 ) -> BOOL {
-    if manager.get_window(hwnd).is_none() {
+    let Some(state) = manager.get_window(hwnd) else {
         return BOOL::FALSE;
-    }
+    };
+    // The invalidation path answers whole-window today, and the recorded
+    // region is what the next `BeginPaint` of the window reports as
+    // `rc_paint`, with the erase flag riding the request.
+    crate::device_context::record_update_region(hwnd, state.client_rect, erase == BOOL::TRUE);
 
     request_top_level_redraw(manager, hwnd);
 

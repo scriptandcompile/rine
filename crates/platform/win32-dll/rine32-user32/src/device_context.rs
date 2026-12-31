@@ -106,8 +106,10 @@ pub unsafe extern "stdcall" fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32 {
 ///
 /// # Notes — incomplete elements
 ///
-/// - `rc_paint` reports the whole client rectangle; Windows computes an
-///   validated update region, and `WM_ERASEBKGND` is not sent.
+/// - `rc_paint` and `f_erase` answer the update region the `InvalidateRect`
+///   path records — a window that never painted yet reports the whole
+///   client rectangle, and `EndPaint` retires the region it validated.
+///   `WM_ERASEBKGND` is not sent by `BeginPaint` itself.
 ///
 /// # Safety
 /// The caller must pass a valid pointer to a writable `PaintStruct`.

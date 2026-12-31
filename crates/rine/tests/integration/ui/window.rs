@@ -126,6 +126,50 @@ fn test_window_geometry() {
     );
 }
 
+/// The notepad frame probe (issue #128): the fixture creates the frame with
+/// the shape the Windows 95 notepad uses, sets the edit control's text row
+/// through `WM_SETTEXT`, and rewrites the caption with `SetWindowTextA`.
+/// While it runs, watch the X11 display for the caption the guest set — the
+/// title bar answering what the guest set is what the first notepad frame
+/// needs — and after the run, check the in-process answers for the edit
+/// text roundtrip and caption.
+#[test]
+fn test_notepad_frame_probe() {
+    let exe = fixture("notepad_frame");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(run_rine(&exe, &[])).unwrap());
+
+    let mut caption_seen = false;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        if probe_window_geometry("Notepad Caption Answer").is_some() {
+            caption_seen = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let output = receiver.recv().expect("the probe run ended");
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    assert_eq!(
+        output.status.code().unwrap_or(-1),
+        0,
+        "--- notepad_frame ---\nstdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert_eq!(
+        stdout,
+        "PASS: WM_SETTEXT stored the edit row\n\
+         PASS: WM_GETTEXT read the edit row back\n\
+         PASS: SetWindowTextA rewrote the caption\n\
+         All notepad frame tests passed"
+    );
+    assert!(
+        caption_seen,
+        "notepad_frame: the X display never showed the caption the guest set"
+    );
+}
+
 /// `(outer, Some(frame))`, where `outer` is the size the screen shows and
 /// `frame` is the title bar and borders the window manager added.
 type ProbeGeometry = ((u32, u32), Option<(u32, u32)>);

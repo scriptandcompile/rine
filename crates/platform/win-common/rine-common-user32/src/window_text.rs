@@ -7,6 +7,31 @@ use text::{write_ansi_truncating_nul, write_wide_truncating_nul};
 use crate::backend::set_native_title;
 use crate::window_lifecycle::invalidate_rect_on;
 
+/// Decodes the single-byte buffer the `A` entry points hand over as a
+/// message argument — the string `WM_SETTEXT` carries in `l_param`. A null
+/// pointer means the caller clears the row, as Windows does. The `W`
+/// entry points' UTF-16 buffers are not decoded yet.
+///
+/// # Safety
+/// The caller must pass a pointer the message route carried as a message
+/// argument, read in the run's own address space: the exception to "the
+/// bitness crates read guest pointers" that message arguments force, the
+/// way `dialogs.rs`'s control trio already reads its `WM_SETTEXT`
+/// argument.
+pub(crate) unsafe fn ansi_message_argument(l_param: isize) -> String {
+    let src = {
+        use std::os::raw::c_char;
+        l_param as *const c_char
+    };
+    if src.is_null() {
+        String::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(src) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
 /// SetWindowText — set the title bar text for a window.
 ///
 /// Returns `BOOL::TRUE` on success, `BOOL::FALSE` if the HWND is not found.

@@ -258,6 +258,9 @@ pub unsafe fn send_message(
 /// Missing implementation features:
 /// - Only a minimal subset of default behavior is implemented.
 /// - No non-client, keyboard, mouse, or system-command default handling yet.
+/// - The window text trio decodes the single-byte buffer the `A` entry
+///   points hand over; the UTF-16 buffers the `W` entry points hand over
+///   are not decoded yet.
 pub fn def_window_proc(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> isize {
     if let Some(result) =
         crate::controls::dispatch_default_control_proc(hwnd, msg, w_param, l_param)
@@ -268,9 +271,43 @@ pub fn def_window_proc(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> 
     match msg {
         // Default proc reports background erased when app does not handle it.
         window_message::WM_ERASEBKGND => 1,
-        // Default proc validates paint/update region in Win32; our queue-backed
-        // model does not track regions yet, so consuming the message is enough.
+        // The default proc consumes the paint message. The update region
+        // the window carries is tracked in the device-context module: the
+        // `BeginPaint`/`EndPaint` pair reads and retires what the
+        // invalidate path records.
         window_message::WM_PAINT => 0,
+        // The window text row the default proc stores: `WM_SETTEXT` hands
+        // over a single-byte string behind the window, and the row answers
+        // `WM_GETTEXT` and `WM_GETTEXTLENGTH`. The row is the window's
+        // title, so `GetWindowText` and the frame's caption answer it too.
+        window_message::WM_SETTEXT => {
+            // SAFETY: the message route handed this guest pointer over as a
+            // message argument, so it is read in the run's own address
+            // space — the exception to "the bitness crates read guest
+            // pointers" that message arguments force.
+            let text = unsafe { crate::window_text::ansi_message_argument(l_param) };
+            if crate::window_text::set_window_text_on(window_manager(), hwnd, text).is_true() {
+                1
+            } else {
+                0
+            }
+        }
+        window_message::WM_GETTEXT => {
+            // The read side of the row: the caller's buffer and its size
+            // answer through the `GetWindowTextA` seam, null terminator
+            // included, exactly as `GetWindowText` does.
+            unsafe {
+                crate::window_text::get_window_text_a_on(
+                    window_manager(),
+                    hwnd,
+                    l_param as *mut u8,
+                    w_param as i32,
+                ) as isize
+            }
+        }
+        window_message::WM_GETTEXTLENGTH => {
+            crate::window_text::get_window_text_length_on(window_manager(), hwnd) as isize
+        }
         _ => 0,
     }
 }

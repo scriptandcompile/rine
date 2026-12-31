@@ -36,6 +36,59 @@ fn paint_sessions() -> &'static PaintSessions {
     rine_types::session_state::state_cell(PaintSessions::default)
 }
 
+// Owner: the device-context module, the `BeginPaint`/`EndPaint` pair. Each
+// row records the update region the window carries — the answer
+// `BeginPaint` reports as `rc_paint` — with the erase flag
+// `InvalidateRect`'s request asked the window to answer. A window with no
+// row is freshly created: its whole client area is invalid, the way a new
+// Windows window starts, and carries the erase request. A row of `None`
+// says the last `EndPaint` validated the region: the window is clean until
+// the next invalidation.
+#[derive(Default)]
+struct UpdateRegions {
+    regions: Mutex<HashMap<HWND, Option<UpdateRegion>>>,
+}
+
+/// One invalidated update region: the client rectangle the invalidation
+/// covered and whether the background should be erased before the paint.
+#[derive(Clone, Copy)]
+struct UpdateRegion {
+    rect: Rect,
+    erase: bool,
+}
+
+fn update_regions() -> &'static UpdateRegions {
+    rine_types::session_state::state_cell(UpdateRegions::default)
+}
+
+/// Records the client rectangle an `InvalidateRect` request invalidated,
+/// unioning into the region the window already carries. The invalidate path
+/// answers whole-window today, so the union rarely grows past the client.
+pub(crate) fn record_update_region(hwnd: HWND, rect: Rect, erase: bool) {
+    let mut regions = update_regions().regions.lock().unwrap();
+    let entry = regions.entry(hwnd).or_insert(None);
+    match entry {
+        Some(existing) => {
+            existing.rect = Rect {
+                left: existing.rect.left.min(rect.left),
+                top: existing.rect.top.min(rect.top),
+                right: existing.rect.right.max(rect.right),
+                bottom: existing.rect.bottom.max(rect.bottom),
+            };
+            existing.erase |= erase;
+        }
+        // A clean (validated) window turns invalid again with the new rect.
+        slot @ None => {
+            *slot = Some(UpdateRegion { rect, erase });
+        }
+    }
+}
+
+/// Discards the update region recorded for a window being destroyed.
+pub(crate) fn discard_update_regions(hwnd: HWND) {
+    update_regions().regions.lock().unwrap().remove(&hwnd);
+}
+
 /// Discards the paint sessions begun for a window being destroyed.
 ///
 /// The window's `PaintStruct` goes with it: the destroyed window's
@@ -211,7 +264,15 @@ pub(crate) unsafe fn begin_paint_on(
         set_last_error(ERROR_INVALID_HANDLE);
         return HDC::NULL;
     };
-    let paint_rect = window.client_rect;
+    // `rc_paint` answers the update region the invalidation path recorded:
+    // whole client for a window that never painted yet, the empty rectangle
+    // once `EndPaint` validated the region, and the erase flag riding the
+    // invalidate request that asked for the background erased first.
+    let (paint_rect, erase) = match update_regions().regions.lock().unwrap().get(&hwnd) {
+        Some(Some(region)) => (region.rect, region.erase),
+        Some(None) => (Rect::default(), false),
+        None => (window.client_rect, true),
+    };
     let client_width = window.client_rect.right - window.client_rect.left;
     let client_height = window.client_rect.bottom - window.client_rect.top;
 
@@ -226,7 +287,7 @@ pub(crate) unsafe fn begin_paint_on(
 
     *paint = PaintStruct {
         hdc,
-        f_erase: BOOL::TRUE,
+        f_erase: if erase { BOOL::TRUE } else { BOOL::FALSE },
         rc_paint: paint_rect,
         f_restore: BOOL::FALSE,
         f_inc_update: BOOL::FALSE,
@@ -290,6 +351,11 @@ pub(crate) unsafe fn end_paint_on(
     if !released {
         return BOOL::FALSE;
     }
+
+    // The documented `EndPaint` side effect: the update region is validated
+    // with the session closed, so the next `BeginPaint` reports it empty
+    // until the next invalidation turns the window invalid again.
+    update_regions().regions.lock().unwrap().insert(hwnd, None);
 
     if let Some(top_level) = top_level_host_hwnd(manager, hwnd) {
         present_native_window(top_level);
@@ -449,6 +515,99 @@ mod tests {
 
         let ended = unsafe { end_paint_on(&run, hwnd, &ps) };
         assert_eq!(ended, BOOL::TRUE);
+    }
+
+    fn sized_test_state() -> WindowState {
+        WindowState {
+            client_rect: Rect {
+                left: 0,
+                top: 0,
+                right: 40,
+                bottom: 20,
+            },
+            ..test_window_state()
+        }
+    }
+
+    fn zeroed_paint_struct() -> PaintStruct {
+        PaintStruct {
+            hdc: HDC::NULL,
+            f_erase: BOOL::FALSE,
+            rc_paint: Rect::default(),
+            f_restore: BOOL::FALSE,
+            f_inc_update: BOOL::FALSE,
+            rgb_reserved: [0; 32],
+        }
+    }
+
+    #[test]
+    fn begin_paint_reports_the_whole_client_and_end_paint_retires_the_region() {
+        // The issue #128 seam: a fresh window starts fully invalidated,
+        // `BeginPaint` reports that as `rc_paint`, and `EndPaint` retires
+        // the update region — the next session the guest does not invalidate
+        // again reports the empty rectangle Windows answers then.
+        let run = test_bundle();
+        let hwnd = run.create_window(sized_test_state());
+        let client = run.get_window(hwnd).unwrap().client_rect;
+        assert_eq!(
+            client,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 40,
+                bottom: 20
+            }
+        );
+
+        let mut ps = zeroed_paint_struct();
+        let hdc = unsafe { begin_paint_on(&run, hwnd, &mut ps) };
+        assert!(!hdc.is_null());
+        assert_eq!(ps.rc_paint, client, "a fresh window starts fully invalid");
+        assert_eq!(ps.f_erase, BOOL::TRUE, "the first paint erases");
+        assert_eq!(unsafe { end_paint_on(&run, hwnd, &ps) }, BOOL::TRUE);
+
+        let mut ps = zeroed_paint_struct();
+        let hdc = unsafe { begin_paint_on(&run, hwnd, &mut ps) };
+        assert!(!hdc.is_null());
+        assert_eq!(
+            ps.rc_paint,
+            Rect::default(),
+            "EndPaint retired the update region"
+        );
+        assert_eq!(ps.f_erase, BOOL::FALSE, "no erase after a validated region");
+        unsafe {
+            end_paint_on(&run, hwnd, &ps);
+        }
+    }
+
+    #[test]
+    fn invalidate_rect_records_the_region_begin_paint_reports() {
+        // The invalidate path answers whole-window today, so the recorded
+        // region is the whole client — and the erase flag the guest asked
+        // for rides into `PaintStruct`.
+        let run = test_bundle();
+        let hwnd = run.create_window(sized_test_state());
+        let client = run.get_window(hwnd).unwrap().client_rect;
+
+        // Retire the fresh-window region first.
+        let mut ps = zeroed_paint_struct();
+        unsafe {
+            begin_paint_on(&run, hwnd, &mut ps);
+            end_paint_on(&run, hwnd, &ps);
+        }
+
+        assert_eq!(
+            crate::window_lifecycle::invalidate_rect_on(&run, hwnd, None, BOOL::TRUE),
+            BOOL::TRUE
+        );
+        let mut ps = zeroed_paint_struct();
+        let hdc = unsafe { begin_paint_on(&run, hwnd, &mut ps) };
+        assert!(!hdc.is_null());
+        assert_eq!(ps.rc_paint, client, "the invalidated region answers");
+        assert_eq!(ps.f_erase, BOOL::TRUE, "the erase request rides the region");
+        unsafe {
+            end_paint_on(&run, hwnd, &ps);
+        }
     }
 
     #[test]
