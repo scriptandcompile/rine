@@ -126,13 +126,18 @@ fn test_window_geometry() {
     );
 }
 
-/// The notepad frame probe (issue #128): the fixture creates the frame with
-/// the shape the Windows 95 notepad uses, sets the edit control's text row
-/// through `WM_SETTEXT`, and rewrites the caption with `SetWindowTextA`.
-/// While it runs, watch the X11 display for the caption the guest set — the
-/// title bar answering what the guest set is what the first notepad frame
-/// needs — and after the run, check the in-process answers for the edit
-/// text roundtrip and caption.
+/// The notepad frame probe (issues #128 and #131): the fixture creates the
+/// frame with the shape the Windows 95 notepad uses, builds its caption on
+/// the caption chain the real guest runs (`LoadStringA` parts into one
+/// `LocalAlloc` block, a shrinking `LocalReAlloc`, concatenation back out of
+/// it), sets the edit control's text row through `WM_SETTEXT`, and rewrites
+/// the caption with `SetWindowTextA`. While it runs, watch the X11 display
+/// for the caption the guest set — the title bar answering what the guest
+/// set is what the first notepad frame needs — and after the run, check the
+/// in-process answers for the edit text roundtrip and caption. Where the
+/// caption never lands, the chain's own PASS lines and this failure name the
+/// first stage that fails on the caption path rather than leaving it to be
+/// guessed.
 #[test]
 fn test_notepad_frame_probe() {
     let exe = fixture("notepad_frame");
@@ -159,14 +164,20 @@ fn test_notepad_frame_probe() {
     );
     assert_eq!(
         stdout,
-        "PASS: WM_SETTEXT stored the edit row\n\
-         PASS: WM_GETTEXT read the edit row back\n\
+        "PASS: the caption parts loaded into the LocalAlloc block\n\
+         PASS: the shrinking LocalReAlloc carried the loaded strings\n\
+         PASS: the parts concatenated into a caption\n\
          PASS: SetWindowTextA rewrote the caption\n\
+         PASS: WM_SETTEXT stored the edit row\n\
+         PASS: WM_GETTEXT read the edit row back\n\
          All notepad frame tests passed"
     );
     assert!(
         caption_seen,
-        "notepad_frame: the X display never showed the caption the guest set"
+        "notepad_frame: the caption never reached the X display. \
+         the fixture's PASS lines say the caption chain answered in process, \
+         so the window host never published it. \
+         when the chain dies before SetWindowTextA the fixture's FAIL line names the stage"
     );
 }
 
@@ -192,14 +203,24 @@ fn probe_window_geometry(title: &str) -> Option<ProbeGeometry> {
         .reply()
         .ok()?
         .atom;
+    let legacy_name_atom = conn.intern_atom(false, b"WM_NAME").ok()?.reply().ok()?.atom;
 
     // Breadth-first hunt for the guest's window through the display tree.
+    // The title may sit in `_NET_WM_NAME` or in the legacy `WM_NAME`
+    // property: check both.
     let title_of = |window: u32| -> Option<String> {
-        let cookie = conn
-            .get_property(false, window, name_atom, AtomEnum::ANY, 0, 1024)
-            .ok()?;
-        let reply = cookie.reply().ok()?;
-        (!reply.value.is_empty()).then(|| String::from_utf8_lossy(&reply.value).into_owned())
+        for name in [name_atom, legacy_name_atom] {
+            let Ok(cookie) = conn.get_property(false, window, name, AtomEnum::ANY, 0, 1024) else {
+                continue;
+            };
+            let Ok(reply) = cookie.reply() else {
+                continue;
+            };
+            if !reply.value.is_empty() {
+                return Some(String::from_utf8_lossy(&reply.value).into_owned());
+            }
+        }
+        None
     };
     let mut probe = None;
     let mut frontier = vec![conn.setup().roots[screen_num].root];

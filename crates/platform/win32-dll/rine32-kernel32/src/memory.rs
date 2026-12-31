@@ -696,9 +696,9 @@ pub unsafe extern "stdcall" fn GlobalUnlock(hmem: HGLOBAL) -> BOOL {
 /// obtained by calling `GetLastError`.
 ///
 /// # Notes
-/// Since our `LocalAlloc` implementation doesn't actually support movable memory, we ignore the flags and just allocate a new block of memory,
-/// copy the data, and free the old block. This means that the function always returns a new handle, and the old handle is always freed,
-/// regardless of the flags.
+/// Since our `LocalAlloc` implementation doesn't actually support movable memory, the realloc runs through the heap seam: the block's
+/// bytes are copied into the resized block, and the old handle is retired when the block has to move. The flags choose only whether
+/// the grown tail is zeroed.
 #[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
@@ -733,9 +733,9 @@ pub unsafe extern "stdcall" fn LocalReAlloc(
 /// obtained by calling `GetLastError`.
 ///
 /// # Notes
-/// Since our `GlobalAlloc` implementation doesn't actually support movable memory, we ignore the flags and just allocate a new block of memory,
-/// copy the data, and free the old block. This means that the function always returns a new handle, and the old handle is always freed,
-/// regardless of the flags.
+/// Since our `GlobalAlloc` implementation doesn't actually support movable memory, the realloc runs through the heap seam: the block's
+/// bytes are copied into the resized block, and the old handle is retired when the block has to move. The flags choose only whether
+/// the grown tail is zeroed.
 #[rine_dlls::partial]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]

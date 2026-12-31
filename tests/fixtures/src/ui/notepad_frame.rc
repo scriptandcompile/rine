@@ -1,0 +1,11 @@
+// The caption parts the notepad frame fixture loads with LoadStringA, in
+// the image string table the fixture exe itself carries (the chain issue
+// #131 mirrors). The notepad loads its caption parts through ids 11 and 12;
+// the fixture splits "Notepad Caption Answer" across the same two ids.
+
+LANGUAGE 0x09, 0x01
+STRINGTABLE
+{
+  11 "Notepad Caption"
+  12 " Answer"
+}

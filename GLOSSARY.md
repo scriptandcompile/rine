@@ -118,6 +118,7 @@ repeated here.
 | backend adapter | The window host behind the windowing seam: `native` (winit + X11) or `emulated` (socket to an external host process). Chosen at compile time. |
 | present | Publishing a window's surface to the screen. |
 | composition | The path that assembles a top-level frame from window and control surfaces. |
+| caption chain | notepad's caption pipeline: `LoadStringA` parts into one `LocalAlloc` block, a shrinking `LocalReAlloc` onto the loaded strings, concatenation back out of them, and `SetWindowTextA` before `ShowWindow`. The `notepad_frame` fixture builds one (issue #131). |
 
 ## Graphics (gdi32)
 

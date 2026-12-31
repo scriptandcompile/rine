@@ -62,6 +62,10 @@ pub const LPTR: u32 = LMEM_FIXED | LMEM_ZEROINIT;
 pub const NONZEROLHND: u32 = 0x00000002; // LMEM_MOVEABLE
 /// Same as `LMEM_FIXED`.
 pub const NONZEROLPTR: u32 = 0x00000000; // LMEM_FIXED
+/// Allocates fixed memory for `GlobalAlloc` and `GlobalReAlloc`.
+pub const GMEM_FIXED: u32 = 0x00000000;
+/// Initializes memory to zero for `GlobalAlloc` and `GlobalReAlloc`.
+pub const GMEM_ZEROINIT: u32 = 0x00000040;
 /// Obsolete flag that is ignored by the system.
 /// It was originally used to indicate that the memory could be discarded when no longer needed,
 /// but this behavior is not implemented in modern Windows versions.
@@ -1158,13 +1162,26 @@ pub unsafe fn global_unlock(hmem: HGLOBAL) -> BOOL {
 /// obtained by calling `GetLastError`.
 ///
 /// # Notes
-/// Since our `LocalAlloc` implementation doesn't actually support movable memory, we ignore the flags and just allocate a new block of memory,
-/// copy the data, and free the old block. This means that the function always returns a new handle, and the old handle is always freed,
-/// regardless of the flags.
-pub unsafe fn local_realloc(_hmem: HLOCAL, _new_size: usize, _flags: u32) -> HLOCAL {
-    // Since our `LocalAlloc` implementation doesn't actually support movable memory, we ignore the flags and just allocate a new block of memory.
-    local_free(_hmem);
-    local_alloc(0, _new_size)
+/// Since our `LocalAlloc` implementation doesn't actually support movable memory, the realloc runs through the heap seam: the block's
+/// bytes are copied into the resized block, and the old handle is retired when the block has to move. The flags choose only whether
+/// the grown tail is zeroed.
+pub unsafe fn local_realloc(hmem: HLOCAL, new_size: usize, flags: u32) -> HLOCAL {
+    // Our `LocalAlloc` doesn't support movable memory, so the flags choose
+    // only whether the grown tail is zeroed. The heap seam copies the
+    // block's bytes into the smaller or grown block — the Windows 95 notepad
+    // shrinks its string block with `LocalReAlloc` and reads the loaded
+    // strings back off it, so the copy is what a guest sees (issue #131).
+    let heap_flags = if flags & LMEM_ZEROINIT != 0 {
+        HEAP_ZERO_MEMORY
+    } else {
+        0
+    };
+    HLOCAL::from_raw(heap_realloc(
+        default_heap(),
+        heap_flags,
+        hmem.as_raw() as *mut u8,
+        new_size,
+    ) as isize)
 }
 
 /// Reallocates a global memory object.
@@ -1190,21 +1207,74 @@ pub unsafe fn local_realloc(_hmem: HLOCAL, _new_size: usize, _flags: u32) -> HLO
 /// obtained by calling `GetLastError`.
 ///
 /// # Notes
-/// Since our `GlobalAlloc` implementation doesn't actually support movable memory, we ignore the flags and just allocate a new block of memory,
-/// copy the data, and free the old block. This means that the function always returns a new handle, and the old handle is always freed,
-/// regardless of the flags.
-pub unsafe fn global_realloc(_hmem: HGLOBAL, _new_size: usize, _flags: u32) -> HGLOBAL {
-    // Since our `GlobalAlloc` implementation doesn't actually support movable memory, we ignore the flags and just allocate a new block of memory.
-    global_free(_hmem);
-    global_alloc(0, _new_size)
+/// Since our `GlobalAlloc` implementation doesn't actually support movable memory, the realloc runs through the heap seam: the block's
+/// bytes are copied into the resized block, and the old handle is retired when the block has to move. The flags choose only whether
+/// the grown tail is zeroed.
+pub unsafe fn global_realloc(hmem: HGLOBAL, new_size: usize, flags: u32) -> HGLOBAL {
+    // The mirror of `local_realloc`: the heap seam copies the block's bytes
+    // into the smaller or grown block, and the flags choose only whether the
+    // grown tail is zeroed.
+    let heap_flags = if flags & GMEM_ZEROINIT != 0 {
+        HEAP_ZERO_MEMORY
+    } else {
+        0
+    };
+    HGLOBAL::from_raw(heap_realloc(
+        default_heap(),
+        heap_flags,
+        hmem.as_raw() as *mut u8,
+        new_size,
+    ) as isize)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The region table is a process-wide static, so the region tests take it
-    /// one at a time.
+    /// The Windows 95 notepad loads its caption parts with `LoadStringA` into
+    /// one `LocalAlloc` block and shrinks the block with `LocalReAlloc`
+    /// before reading those strings back off it (issue #131): the smaller
+    /// block must carry the bytes the guest wrote.
+    #[test]
+    fn local_realloc_into_a_smaller_block_carries_the_written_bytes() {
+        let block = unsafe { local_alloc(LMEM_FIXED, 64) };
+        assert!(!block.is_null());
+        unsafe { std::ptr::write_bytes(block.as_raw() as *mut u8, 0x42, 64) };
+
+        let smaller = unsafe { local_realloc(block, 16, LMEM_MOVEABLE | LMEM_ZEROINIT) };
+        assert!(!smaller.is_null(), "the shrinking realloc answers a block");
+
+        let carried = unsafe { std::slice::from_raw_parts(smaller.as_raw() as *const u8, 16) };
+        assert!(
+            carried.iter().all(|&b| b == 0x42),
+            "a shrinking LocalReAlloc must carry the written bytes into the smaller block"
+        );
+        unsafe {
+            local_free(smaller);
+        }
+    }
+
+    /// The `GlobalReAlloc` mirror of the `LocalReAlloc` seam: a shrinking
+    /// realloc carries the written bytes into the smaller block.
+    #[test]
+    fn global_realloc_into_a_smaller_block_carries_the_written_bytes() {
+        let block = unsafe { global_alloc(GMEM_FIXED, 64) };
+        assert!(!block.is_null());
+        unsafe { std::ptr::write_bytes(block.as_raw() as *mut u8, 0x42, 64) };
+
+        let smaller = unsafe { global_realloc(block, 16, GMEM_ZEROINIT) };
+        assert!(!smaller.is_null(), "the shrinking realloc answers a block");
+
+        let carried = unsafe { std::slice::from_raw_parts(smaller.as_raw() as *const u8, 16) };
+        assert!(
+            carried.iter().all(|&b| b == 0x42),
+            "a shrinking GlobalReAlloc must carry the written bytes into the smaller block"
+        );
+        unsafe {
+            global_free(smaller);
+        }
+    }
+
     static REGION_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]

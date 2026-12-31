@@ -4,9 +4,27 @@
 // a zero height — hangs an EDIT control off it, and answers both the caption
 // and the edit control's text row back to the harness. The harness watches
 // the X display while this runs to see the caption reach the screen.
+//
+// The caption is built on the caption chain the real NOTEPAD.exe runs (issue
+// #131): LoadStringA loads the caption parts into one LocalAlloc block, a
+// shrinking LocalReAlloc trims the block after the parts are loaded, and the
+// concat helpers build the caption back out of the trimmed block — exactly
+// the order that stalled the real guest when LocalReAlloc answered without
+// carrying the loaded strings. The chain's lines are the names the probe
+// gives the first stage that fails on the caption path, in a log line or a
+// test failure.
 
 #include <windows.h>
 #include "rine_test.h"
+
+// The string flags the notepad passes its string block with: LMEM_MOVEABLE |
+// LMEM_ZEROINIT (0x42). rine's LocalAlloc simplification hands the handle
+// back as the block itself, so the fixture treats it that way.
+#define NOTEPAD_STRING_FLAGS 0x42
+// The block the notepad loads its caption parts into, and the size it trims
+// the block down to before building the caption from the parts.
+#define NOTEPAD_BLOCK_SIZE 4096
+#define NOTEPAD_TRIMMED_SIZE 2471
 
 LRESULT CALLBACK ProbeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     return DefWindowProc(hwnd, msg, wParam, lParam);
@@ -51,9 +69,73 @@ int main(void) {
         return 1;
     }
 
-    /* The notepad opens its window first and answers its frame after:
-     * show the frame, pump a first beat so the first paint lands, then
-     * set the edit row and the caption. */
+    /* The caption rides the chain the real NOTEPAD.exe runs: the caption
+     * parts load out of the fixture's own string table into one LocalAlloc
+     * block, the block is trimmed by a shrinking LocalReAlloc, and the parts
+     * are concatenated back out of the trimmed block. A trimming realloc
+     * that drops the block's bytes leaves every part empty — the first stall
+     * the first-frame probe names. */
+    char *block = (char *)LocalAlloc(NOTEPAD_STRING_FLAGS, NOTEPAD_BLOCK_SIZE);
+    if (!block) {
+        puts("FAIL: LocalAlloc string block");
+        return 1;
+    }
+
+    char *part1 = block + 74;
+    char *part2 = part1 + 40;
+    if (LoadStringA(wc.hInstance, 11, part1, 40) != 15 ||
+        strcmp(part1, "Notepad Caption") != 0) {
+        puts("FAIL: LoadStringA first caption part");
+        return 1;
+    }
+    if (LoadStringA(wc.hInstance, 12, part2, 40) != 7 || strcmp(part2, " Answer") != 0) {
+        puts("FAIL: LoadStringA second caption part");
+        return 1;
+    }
+    puts("PASS: the caption parts loaded into the LocalAlloc block");
+
+    char *trimmed =
+        (char *)LocalReAlloc((HLOCAL)block, NOTEPAD_TRIMMED_SIZE, NOTEPAD_STRING_FLAGS);
+    if (!trimmed) {
+        puts("FAIL: LocalReAlloc trimmed the string block");
+        return 1;
+    }
+    if (strcmp(trimmed + 74, "Notepad Caption") != 0 ||
+        strcmp(trimmed + 74 + 40, " Answer") != 0) {
+        puts("FAIL: the trimmed block lost the loaded caption parts, "
+             "a shrinking LocalReAlloc must carry them");
+        return 1;
+    }
+    puts("PASS: the shrinking LocalReAlloc carried the loaded strings");
+
+    char title[128] = {0};
+    lstrcpyA(title, trimmed + 74);
+    lstrcatA(title, trimmed + 74 + 40);
+    if (strcmp(title, "Notepad Caption Answer") != 0) {
+        printf("FAIL: the caption chain built \"%s\"\n", title);
+        return 1;
+    }
+    puts("PASS: the parts concatenated into a caption");
+    LocalFree((HLOCAL)trimmed);
+
+    /* The notepad answers its frame after opening it: the caption answers
+     * what the chain built, then the frame shows, pumps a first beat so the
+     * first paint lands, and the edit row follows. The caption is set before
+     * ShowWindow because the real notepad does it there: the window host
+     * carries a caption set before the frame maps into the title the display
+     * shows. */
+    if (!SetWindowTextA(hwnd, title)) {
+        puts("FAIL: SetWindowTextA");
+        return 1;
+    }
+    char caption[128] = {0};
+    GetWindowTextA(hwnd, caption, sizeof(caption));
+    if (strcmp(caption, "Notepad Caption Answer") != 0) {
+        printf("FAIL: GetWindowTextA answered \"%s\"\n", caption);
+        return 1;
+    }
+    puts("PASS: SetWindowTextA rewrote the caption");
+
     ShowWindow(hwnd, SW_SHOW);
 
     MSG msg;
@@ -83,21 +165,6 @@ int main(void) {
         return 1;
     }
     puts("PASS: WM_GETTEXT read the edit row back");
-
-    /* The caption answers what the guest set: SetWindowTextA rewrites the
-     * window text the title bar shows, and the caption probe reads it back
-     * in-process while the harness watches the display for it. */
-    if (!SetWindowTextA(hwnd, "Notepad Caption Answer")) {
-        puts("FAIL: SetWindowTextA");
-        return 1;
-    }
-    char caption[64] = {0};
-    GetWindowTextA(hwnd, caption, sizeof(caption));
-    if (strcmp(caption, "Notepad Caption Answer") != 0) {
-        printf("FAIL: GetWindowTextA answered \"%s\"\n", caption);
-        return 1;
-    }
-    puts("PASS: SetWindowTextA rewrote the caption");
 
     /* Pump the rest of the beat so the harness watches the caption on
      * the display and the invalidated edit control paints its row. */
