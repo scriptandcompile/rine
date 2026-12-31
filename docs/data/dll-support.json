@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-31T00:56:03.604220+00:00",
+  "generatedAt": "2026-12-31T20:24:23.821939+00:00",
   "generator": "scripts/generate-dll-support.py",
   "statusOrder": [
     "implemented",
@@ -1586,8 +1586,8 @@
           },
           "x86": {
             "status": "implemented",
-            "symbol": "memory::GetProcessHeap",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::heap::GetProcessHeap",
+            "source": "kernel32 - memory/heap.rs"
           }
         },
         {
@@ -1898,8 +1898,8 @@
           },
           "x86": {
             "status": "partial",
-            "symbol": "memory::GlobalAlloc",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::global::GlobalAlloc",
+            "source": "kernel32 - memory/global.rs"
           }
         },
         {
@@ -1911,8 +1911,8 @@
           },
           "x86": {
             "status": "partial",
-            "symbol": "memory::GlobalFree",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::global::GlobalFree",
+            "source": "kernel32 - memory/global.rs"
           }
         },
         {
@@ -1924,8 +1924,8 @@
           },
           "x86": {
             "status": "partial",
-            "symbol": "memory::GlobalLock",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::global::GlobalLock",
+            "source": "kernel32 - memory/global.rs"
           }
         },
         {
@@ -1937,8 +1937,8 @@
           },
           "x86": {
             "status": "partial",
-            "symbol": "memory::GlobalReAlloc",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::global::GlobalReAlloc",
+            "source": "kernel32 - memory/global.rs"
           }
         },
         {
@@ -1950,8 +1950,8 @@
           },
           "x86": {
             "status": "stubbed",
-            "symbol": "memory::GlobalUnlock",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::global::GlobalUnlock",
+            "source": "kernel32 - memory/global.rs"
           }
         },
         {
@@ -1963,8 +1963,8 @@
           },
           "x86": {
             "status": "partial",
-            "symbol": "memory::HeapAlloc",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::heap::HeapAlloc",
+            "source": "kernel32 - memory/heap.rs"
           }
         },
         {
@@ -1976,8 +1976,8 @@
           },
           "x86": {
             "status": "partial",
-            "symbol": "memory::HeapCreate",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::heap::HeapCreate",
+            "source": "kernel32 - memory/heap.rs"
           }
         },
         {
@@ -1989,8 +1989,8 @@
           },
           "x86": {
             "status": "implemented",
-            "symbol": "memory::HeapDestroy",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::heap::HeapDestroy",
+            "source": "kernel32 - memory/heap.rs"
           }
         },
         {
@@ -2002,8 +2002,8 @@
           },
           "x86": {
             "status": "partial",
-            "symbol": "memory::HeapFree",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::heap::HeapFree",
+            "source": "kernel32 - memory/heap.rs"
           }
         },
         {
@@ -2015,8 +2015,8 @@
           },
           "x86": {
             "status": "partial",
-            "symbol": "memory::HeapReAlloc",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::heap::HeapReAlloc",
+            "source": "kernel32 - memory/heap.rs"
           }
         },
         {
@@ -2028,8 +2028,8 @@
           },
           "x86": {
             "status": "partial",
-            "symbol": "memory::HeapSize",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::heap::HeapSize",
+            "source": "kernel32 - memory/heap.rs"
           }
         },
         {
@@ -2145,8 +2145,8 @@
           },
           "x86": {
             "status": "partial",
-            "symbol": "memory::LocalAlloc",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::local::LocalAlloc",
+            "source": "kernel32 - memory/local.rs"
           }
         },
         {
@@ -2158,8 +2158,8 @@
           },
           "x86": {
             "status": "partial",
-            "symbol": "memory::LocalFree",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::local::LocalFree",
+            "source": "kernel32 - memory/local.rs"
           }
         },
         {
@@ -2171,8 +2171,8 @@
           },
           "x86": {
             "status": "partial",
-            "symbol": "memory::LocalLock",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::local::LocalLock",
+            "source": "kernel32 - memory/local.rs"
           }
         },
         {
@@ -2184,8 +2184,8 @@
           },
           "x86": {
             "status": "partial",
-            "symbol": "memory::LocalReAlloc",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::local::LocalReAlloc",
+            "source": "kernel32 - memory/local.rs"
           }
         },
         {
@@ -2197,8 +2197,8 @@
           },
           "x86": {
             "status": "stubbed",
-            "symbol": "memory::LocalUnlock",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::local::LocalUnlock",
+            "source": "kernel32 - memory/local.rs"
           }
         },
         {
@@ -2691,8 +2691,8 @@
           },
           "x86": {
             "status": "partial",
-            "symbol": "memory::VirtualAlloc",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::virtual_memory::VirtualAlloc",
+            "source": "kernel32 - memory/virtual_memory.rs"
           }
         },
         {
@@ -2704,8 +2704,8 @@
           },
           "x86": {
             "status": "partial",
-            "symbol": "memory::VirtualFree",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::virtual_memory::VirtualFree",
+            "source": "kernel32 - memory/virtual_memory.rs"
           }
         },
         {
@@ -2717,8 +2717,8 @@
           },
           "x86": {
             "status": "partial",
-            "symbol": "memory::VirtualProtect",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::virtual_memory::VirtualProtect",
+            "source": "kernel32 - memory/virtual_memory.rs"
           }
         },
         {
@@ -2730,8 +2730,8 @@
           },
           "x86": {
             "status": "partial",
-            "symbol": "memory::VirtualQuery",
-            "source": "kernel32 - memory.rs"
+            "symbol": "memory::virtual_memory::VirtualQuery",
+            "source": "kernel32 - memory/virtual_memory.rs"
           }
         },
         {
