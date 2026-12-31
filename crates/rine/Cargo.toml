@@ -48,3 +48,6 @@ regex = { workspace = true }
 sha2 = { workspace = true }
 # The version-string test reads a stamp the same build script captured.
 rine-build-stamp = { workspace = true }
+# The window-geometry probe reads the X11 display while a guest holds its
+# window open, to see the size the window opened at.
+x11rb = { version = "0.14", default-features = false }

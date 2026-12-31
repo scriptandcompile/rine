@@ -3749,6 +3749,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "winit 0.28.7",
+ "x11rb 0.14.0",
 ]
 
 [[package]]

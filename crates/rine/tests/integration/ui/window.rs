@@ -1,4 +1,9 @@
-use crate::common::assert_run;
+use std::time::{Duration, Instant};
+
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+
+use crate::common::{assert_run, fixture, run_rine};
 
 #[test]
 fn test_window_basic() {
@@ -71,4 +76,144 @@ fn test_window_message_loop() {
          PASS: DestroyWindow dispatched WM_DESTROY\n\
          All window message loop tests passed",
     );
+}
+
+/// The geometry probe opens a visible 320x240 window and pumps the message
+/// queue for a beat. While the probe runs, watch the X11 display from this
+/// test process and check the visible window — the winit client plus
+/// whatever title bar and borders the window manager decorates on top of it
+/// — answers at the 320x240 the guest called `CreateWindowExA` with, on
+/// every window manager from a mutter-class compositor down to a bare Xvfb.
+#[test]
+fn test_window_geometry() {
+    const WIDTH: u32 = 320;
+    const HEIGHT: u32 = 240;
+
+    let exe = fixture("window_geometry");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(run_rine(&exe, &[])).unwrap());
+
+    let mut last_seen = String::from("never mapped");
+    let mut stable_matches = 0;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline && stable_matches < 3 {
+        if let Some((outer, frame)) = probe_window_geometry("Geometry Probe Window") {
+            if outer == (WIDTH, HEIGHT) {
+                stable_matches += 1;
+            } else {
+                stable_matches = 0;
+                last_seen = match frame {
+                    Some((fw, fh)) => format!("{outer:?} with a decorated frame of {fw}x{fh}"),
+                    None => format!("{outer:?}, no decorated frame"),
+                };
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let output = receiver.recv().expect("the probe run ended");
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    assert_eq!(
+        output.status.code().unwrap_or(-1),
+        0,
+        "--- window_geometry ---\nstdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert_eq!(stdout, "All window geometry tests passed");
+    assert_eq!(
+        stable_matches, 3,
+        "window_geometry: the visible window never settled at 320x240 (last seen: {last_seen})"
+    );
+}
+
+/// `(outer, Some(frame))`, where `outer` is the size the screen shows and
+/// `frame` is the title bar and borders the window manager added.
+type ProbeGeometry = ((u32, u32), Option<(u32, u32)>);
+
+/// The size the screen shows for the window named `title`: its winit
+/// client plus whatever title bar and borders the window manager publishes
+/// in `_NET_FRAME_EXTENTS`, as `(outer, Some(frame))`, or `(outer, None)`
+/// when nothing decorates the window.
+fn probe_window_geometry(title: &str) -> Option<ProbeGeometry> {
+    let (conn, screen_num) = x11rb::connect(None).ok()?;
+    let frame_extents_atom = conn
+        .intern_atom(false, b"_NET_FRAME_EXTENTS")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    let name_atom = conn
+        .intern_atom(false, b"_NET_WM_NAME")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+
+    // Breadth-first hunt for the guest's window through the display tree.
+    let title_of = |window: u32| -> Option<String> {
+        let cookie = conn
+            .get_property(false, window, name_atom, AtomEnum::ANY, 0, 1024)
+            .ok()?;
+        let reply = cookie.reply().ok()?;
+        (!reply.value.is_empty()).then(|| String::from_utf8_lossy(&reply.value).into_owned())
+    };
+    let mut probe = None;
+    let mut frontier = vec![conn.setup().roots[screen_num].root];
+    while !frontier.is_empty() && probe.is_none() {
+        let mut next = Vec::new();
+        for parent in frontier {
+            let Some(cookie) = conn.query_tree(parent).ok() else {
+                continue;
+            };
+            let Ok(tree) = cookie.reply() else {
+                continue;
+            };
+            for child in tree.children {
+                if title_of(child).as_deref() == Some(title) {
+                    probe = Some(child);
+                    break;
+                }
+                next.push(child);
+            }
+            if probe.is_some() {
+                break;
+            }
+        }
+        frontier = next;
+    }
+    let probe = probe?;
+
+    let geometry = conn.get_geometry(probe).ok()?.reply().ok()?;
+    let client = (u32::from(geometry.width), u32::from(geometry.height));
+
+    // The decorated frame is the difference between the winit client
+    // `fit_outer_sizes` leaves behind and the whole window the screen
+    // shows; no property means no window manager decorated this window.
+    let Ok(cookie) = conn.get_property(false, probe, frame_extents_atom, AtomEnum::ANY, 0, 4)
+    else {
+        return Some((client, None));
+    };
+    let Ok(property) = cookie.reply() else {
+        return Some((client, None));
+    };
+    if property.value.len() != 16 {
+        return Some((client, None));
+    }
+    let cards: Vec<i32> = property
+        .value
+        .chunks(4)
+        .map(|bytes| {
+            let Ok(card): Result<[u8; 4], _> = bytes.try_into() else {
+                return 0;
+            };
+            i32::from_ne_bytes(card)
+        })
+        .collect();
+    // `left, right, top, bottom` as the window manager publishes them;
+    // the whole window on screen is the winit client plus that frame.
+    let frame = (
+        u32::try_from(cards[0].max(0) + cards[1].max(0)).unwrap_or(0),
+        u32::try_from(cards[2].max(0) + cards[3].max(0)).unwrap_or(0),
+    );
+    Some(((client.0 + frame.0, client.1 + frame.1), Some(frame)))
 }

@@ -42,6 +42,14 @@ struct WinitBackendState {
     last_reported_size: HashMap<HWND, (u32, u32)>,
     last_reported_pos: HashMap<HWND, (i32, i32)>,
     ready_for_windows: bool,
+    // Windows still owed a winit client that opens at the width/height the
+    // guest asked for. Win32 spells `CreateWindowEx` width/height as the
+    // whole window, and the window manager adds a title bar and borders on
+    // top of the winit client; the fit shrinks the client by the decorated
+    // frame and records that frame in `frame_extents` so the guest-side
+    // window/client numbers keep answering at the requested size.
+    pending_outer_fit: Vec<(HWND, i32, i32, u32)>,
+    frame_extents: HashMap<HWND, (i32, i32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -72,6 +80,8 @@ impl NativeBackend {
                 // In pump mode, some platforms may not deliver `resumed()` before
                 // we first need to materialize queued windows.
                 ready_for_windows: true,
+                pending_outer_fit: Vec::new(),
+                frame_extents: HashMap::new(),
             },
         }
     }
@@ -104,6 +114,10 @@ impl NativeBackend {
         self.state.last_unsolicited_clear.remove(&hwnd);
         self.state.last_reported_size.remove(&hwnd);
         self.state.last_reported_pos.remove(&hwnd);
+        self.state
+            .pending_outer_fit
+            .retain(|(pending, ..)| *pending != hwnd);
+        self.state.frame_extents.remove(&hwnd);
         if let Some(window) = self.state.windows.remove(&hwnd) {
             self.state.reverse.remove(&window.id());
             debug_log_backend(format!("destroy_window hwnd={:#x}", hwnd.as_raw()));
@@ -144,11 +158,32 @@ impl NativeBackend {
         self.request_redraw(hwnd);
     }
 
-    pub(super) fn set_window_rect(&self, hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
+    pub(super) fn set_window_rect(&mut self, hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
         if let Some(window) = self.state.windows.get(&hwnd) {
             window.set_outer_position(LogicalPosition::new(x as f64, y as f64));
-            let _ = window
-                .request_inner_size(LogicalSize::new(width.max(1) as f64, height.max(1) as f64));
+            // The guest sizes itself on the whole window, so once the
+            // decorated frame is known the winit client takes that frame
+            // away again.
+            let (frame_w, frame_h) = self
+                .state
+                .frame_extents
+                .get(&hwnd)
+                .copied()
+                .unwrap_or((0, 0));
+            let _ = window.request_inner_size(LogicalSize::new(
+                (width.max(1) - frame_w).max(1) as f64,
+                (height.max(1) - frame_h).max(1) as f64,
+            ));
+        }
+
+        if let Some((_, pending_w, pending_h, _)) = self
+            .state
+            .pending_outer_fit
+            .iter_mut()
+            .find(|(pending, ..)| *pending == hwnd)
+        {
+            *pending_w = width.max(1);
+            *pending_h = height.max(1);
         }
     }
 
@@ -168,6 +203,10 @@ impl NativeBackend {
 fn should_create_native_host_window(state: &WindowState) -> bool {
     (state.style & window_style::WS_CHILD) == 0
 }
+
+/// How many pumps a window that never gains a decorated frame waits before
+/// its winit client keeps the requested size as-is.
+const OUTER_FIT_ATTEMPTS: u32 = 8;
 
 impl WindowBackend for NativeBackend {
     fn create_window(&mut self, hwnd: HWND, state: &WindowState) {
@@ -210,15 +249,15 @@ impl WinitBackendState {
         hwnd: HWND,
         state: &WindowState,
     ) -> Result<(), String> {
-        let width = state.rect.right.saturating_sub(state.rect.left).max(1) as f64;
-        let height = state.rect.bottom.saturating_sub(state.rect.top).max(1) as f64;
+        let width = state.rect.right.saturating_sub(state.rect.left).max(1);
+        let height = state.rect.bottom.saturating_sub(state.rect.top).max(1);
 
         let window = event_loop
             .create_window(
                 Window::default_attributes()
                     .with_title(state.title.clone())
                     .with_visible(state.visible)
-                    .with_inner_size(LogicalSize::new(width, height))
+                    .with_inner_size(LogicalSize::new(width as f64, height as f64))
                     .with_position(LogicalPosition::new(
                         state.rect.left as f64,
                         state.rect.top as f64,
@@ -229,6 +268,7 @@ impl WinitBackendState {
         let id = window.id();
         self.reverse.insert(id, hwnd);
         self.windows.insert(hwnd, window);
+        self.pending_outer_fit.push((hwnd, width, height, 0));
 
         if let Some(background) = class_background_for_name(&state.class_name) {
             self.class_backgrounds.insert(hwnd, background);
@@ -272,6 +312,51 @@ impl WinitBackendState {
     fn take_pending_paint(&mut self, hwnd: HWND) -> bool {
         self.pending_paint_messages.remove(&hwnd)
     }
+
+    /// Shrink a freshly opened window's winit client until the decorated
+    /// window the screen shows answers at the width/height the guest called
+    /// `CreateWindowEx` with. The window manager only reports its title bar
+    /// and borders (`_NET_FRAME_EXTENTS`) once it has mapped and reparented
+    /// the window, so each attempt reads that property and windows that
+    /// never gain one — a bare X run without a window manager — keep the
+    /// client at the requested size after a few beats.
+    fn fit_outer_sizes(&mut self) {
+        if self.pending_outer_fit.is_empty() {
+            return;
+        }
+
+        let mut remaining = Vec::new();
+        let pending = std::mem::take(&mut self.pending_outer_fit);
+        for (hwnd, width, height, attempts) in pending {
+            let Some(window) = self.windows.get(&hwnd) else {
+                continue;
+            };
+
+            // The window manager has not decorated the window until the
+            // first move or size comes back from winit; no property to read
+            // is worth a connect until then.
+            let mapped = self.last_reported_pos.contains_key(&hwnd)
+                || self.last_reported_size.contains_key(&hwnd);
+            if !mapped {
+                remaining.push((hwnd, width, height, attempts));
+                continue;
+            }
+
+            let Some((frame_w, frame_h)) = net_frame_extents(window) else {
+                if attempts + 1 < OUTER_FIT_ATTEMPTS {
+                    remaining.push((hwnd, width, height, attempts + 1));
+                }
+                continue;
+            };
+
+            let _ = window.request_inner_size(LogicalSize::new(
+                (width - frame_w).max(1) as f64,
+                (height - frame_h).max(1) as f64,
+            ));
+            self.frame_extents.insert(hwnd, (frame_w, frame_h));
+        }
+        self.pending_outer_fit = remaining;
+    }
 }
 
 struct WinitPumpApp<'a> {
@@ -291,6 +376,7 @@ impl ApplicationHandler for WinitPumpApp<'_> {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.state.flush_pending_windows(event_loop);
+        self.state.fit_outer_sizes();
     }
 
     fn window_event(
@@ -333,8 +419,19 @@ impl ApplicationHandler for WinitPumpApp<'_> {
                 }
                 self.state.last_reported_size.insert(hwnd, dims);
 
-                let width = i32::try_from(size.width).unwrap_or(i32::MAX);
-                let height = i32::try_from(size.height).unwrap_or(i32::MAX);
+                // A window fitted by `fit_outer_sizes` holds a client that
+                // the decorated frame already carved out of the requested
+                // size; the guest's window rect and client area see the
+                // whole window again, because rine does not separate the
+                // non-client area from the client.
+                let (frame_w, frame_h) = self
+                    .state
+                    .frame_extents
+                    .get(&hwnd)
+                    .copied()
+                    .unwrap_or((0, 0));
+                let width = i32::try_from(size.width).unwrap_or(i32::MAX) + frame_w;
+                let height = i32::try_from(size.height).unwrap_or(i32::MAX) + frame_h;
                 let _ = window_manager().update_window(hwnd, |state| {
                     state.rect.right = state.rect.left.saturating_add(width);
                     state.rect.bottom = state.rect.top.saturating_add(height);
@@ -342,7 +439,7 @@ impl ApplicationHandler for WinitPumpApp<'_> {
                     state.client_rect.bottom = height;
                 });
 
-                let l_param = ((size.height as isize) << 16) | ((size.width as isize) & 0xFFFF);
+                let l_param = ((height as isize) << 16) | ((width as isize) & 0xFFFF);
                 self.out.push(Msg {
                     hwnd,
                     message: window_message::WM_SIZE,
@@ -814,6 +911,72 @@ fn present_composed_frame(parent: HWND, window: &Window) -> bool {
     let _ = conn.free_gc(gc);
     let _ = conn.flush();
     put_ok
+}
+
+/// The title bar and borders the window manager gave an X11 window, as
+/// `(widened_by, heightened_by)`, read from `_NET_FRAME_EXTENTS` once the
+/// window manager has reparented the window it maps.
+#[cfg(target_os = "linux")]
+fn net_frame_extents(window: &Window) -> Option<(i32, i32)> {
+    let Ok(window_handle) = window.window_handle() else {
+        return None;
+    };
+
+    // Xlib hands the id back as a host long; the cast narrows it to X11's
+    // 32-bit id on x86_64 and is redundant on i686, where the type is
+    // already u32 and clippy flags the cast.
+    #[allow(clippy::unnecessary_cast)]
+    let x11_window = match window_handle.as_raw() {
+        RawWindowHandle::Xlib(handle) => handle.window as u32,
+        RawWindowHandle::Xcb(handle) => handle.window.get(),
+        _ => return None,
+    };
+
+    if x11_window == 0 {
+        return None;
+    }
+
+    let Ok((conn, _screen)) = x11rb::connect(None) else {
+        return None;
+    };
+
+    let Ok(atom) = conn.intern_atom(false, b"_NET_FRAME_EXTENTS") else {
+        return None;
+    };
+    let Ok(atom) = atom.reply() else {
+        return None;
+    };
+    // `AtomEnum::ANY` for the property type: read whatever
+    // `_NET_FRAME_EXTENTS` is typed as, and parse the four cards below.
+    let Ok(cookie) = conn.get_property(
+        false,
+        x11_window,
+        atom.atom,
+        x11rb::protocol::xproto::AtomEnum::ANY,
+        0,
+        4,
+    ) else {
+        return None;
+    };
+    let Ok(property) = cookie.reply() else {
+        return None;
+    };
+
+    // `left, right, top, bottom`: the window manager published four, and a
+    // window that answers otherwise is not decorated for us to fit.
+    let Ok(values): Result<[u8; 16], _> = property.value.try_into() else {
+        return None;
+    };
+    let left = i32::from_ne_bytes(values[0..4].try_into().expect("sliced by four"));
+    let right = i32::from_ne_bytes(values[4..8].try_into().expect("sliced by four"));
+    let top = i32::from_ne_bytes(values[8..12].try_into().expect("sliced by four"));
+    let bottom = i32::from_ne_bytes(values[12..16].try_into().expect("sliced by four"));
+    Some((left + right, top + bottom))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn net_frame_extents(_window: &Window) -> Option<(i32, i32)> {
+    None
 }
 
 #[cfg(not(target_os = "linux"))]
