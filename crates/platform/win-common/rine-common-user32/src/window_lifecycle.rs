@@ -158,10 +158,20 @@ pub fn resolve_window_rect(style: u32, x: i32, y: i32, width: i32, height: i32) 
     let (width, height) = if child {
         (width, height)
     } else {
-        (
-            if width == CW_USEDEFAULT { 500 } else { width },
-            if height == CW_USEDEFAULT { 250 } else { height },
-        )
+        // Win16 compatibility: a top-level create with CW_USEDEFAULT *or
+        // zero* for nWidth/nHeight asks for the system's default size; the
+        // Windows 95 notepad creates with a CW width and a zero height.
+        let width = if width == CW_USEDEFAULT || width == 0 {
+            500
+        } else {
+            width
+        };
+        let height = if height == CW_USEDEFAULT || height == 0 {
+            250
+        } else {
+            height
+        };
+        (width, height)
     };
     Rect {
         left,
@@ -677,6 +687,42 @@ mod tests {
             menu: None,
             system_menu: None,
         }
+    }
+
+    #[test]
+    fn resolve_window_rect_maps_system_default_place_and_size() {
+        let cw = i32::MIN;
+        let rect = resolve_window_rect(0, cw, cw, cw, cw);
+        assert_eq!(rect.left, 0);
+        assert_eq!(rect.top, 0);
+        assert_eq!(rect.right, 500);
+        assert_eq!(rect.bottom, 250);
+    }
+
+    #[test]
+    fn resolve_window_rect_maps_win16_zero_size_to_the_default_size() {
+        // The shape the Windows 95 notepad creates its main window with:
+        // CW_USEDEFAULT width, zero height.
+        let cw = i32::MIN;
+        let rect = resolve_window_rect(0, cw, 0, cw, 0);
+        assert_eq!(rect.left, 0);
+        assert_eq!(rect.top, 0);
+        assert_eq!(rect.right, 500);
+        assert_eq!(rect.bottom, 250);
+    }
+
+    #[test]
+    fn resolve_window_rect_hands_a_child_the_sentinel_as_a_plain_value() {
+        let cw = i32::MIN;
+        let style = window_style::WS_CHILD;
+        let rect = resolve_window_rect(style, cw, 5, 30, 40);
+        // The child branch answers the coordinates unchanged; the sentinel
+        // saturates in the rect arithmetic the same way the real window
+        // procedure would hand it through.
+        assert_eq!(rect.left, cw);
+        assert_eq!(rect.top, 5);
+        assert_eq!(rect.right, cw.saturating_add(30));
+        assert_eq!(rect.bottom, 45);
     }
 
     #[test]
